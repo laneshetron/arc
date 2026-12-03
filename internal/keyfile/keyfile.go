@@ -67,6 +67,25 @@ func LoadOrCreateSecret(path string) ([32]byte, error) {
 	return Decode32(string(b))
 }
 
+// CreateSecret writes a new random 32-byte secret to path (mode 0600),
+// refusing if the file exists: for a secret every relay of a store must
+// share, which a relay never makes for itself.
+func CreateSecret(path string) error {
+	var s [32]byte
+	if _, err := rand.Read(s[:]); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(Encode(s[:]) + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // LoadSecret reads a base64 32-byte secret that must already exist.
 func LoadSecret(path string) ([32]byte, error) {
 	b, err := os.ReadFile(path)

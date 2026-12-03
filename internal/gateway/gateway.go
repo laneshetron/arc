@@ -40,13 +40,17 @@ var (
 	ErrInviteExpired = errors.New("gateway: invite expired")
 	ErrDeviceCap     = fmt.Errorf("gateway: account at its device cap: %w", session.ErrCapacity)
 
-	// Version 2 refusals (spec/psk-handshake.md §4.4–4.5). A device that
+	// Version 2 refusals (spec/psk-handshake.md §4.5). A device that
 	// enrolled with a PSK authenticates only under it, so a version 1
 	// session with its token and key is someone who has broken X25519 or
 	// a client that lost its PSK; a version 2 invite redeems only in the
-	// handshake its own PSK keyed.
+	// handshake its own PSK keyed. A version 2 session acts only for the
+	// device or invite whose PSK keyed it: any other credential in it is
+	// ErrPSKOwner, whatever PSK it was.
 	ErrNeedsPSK  = fmt.Errorf("%w: device has a PSK, session has none", ErrBadCredential)
 	ErrInvitePSK = fmt.Errorf("%w: version 2 invite outside its own PSK's session", ErrBadCredential)
+	ErrPSKOwner  = fmt.Errorf("%w: credential is not the owner of the session's PSK", ErrBadCredential)
+	ErrKeyInUse  = fmt.Errorf("%w: a device with a PSK already has this key", ErrBadCredential)
 )
 
 // maxEnrolling bounds the enrollments waiting for their commits, or for
@@ -155,7 +159,9 @@ type Gateway struct {
 	revoke   []Revocation
 	kick     chan struct{}
 
-	st            *accounts.State // the last applied, for enrollments; nil with static accounts
+	st            *accounts.State    // the last applied, for enrollments; nil with static accounts
+	psk           *accounts.PSKIndex // st's PSK lookups, with Config.PSKKey
+	pskProblem    string             // why st's version 2 devices cannot connect, as last logged
 	enrolling     map[enrollKey]*enrollment
 	minting       map[accounts.ID]*pending  // by device: at most one commit in flight each
 	revoking      map[accounts.ID]*pending  // likewise, for REVOKE_REQUEST
@@ -269,6 +275,7 @@ func (g *Gateway) Apply(st *accounts.State) {
 	g.logMintedLocked(st)
 	g.logRevokedLocked(st)
 	g.creds, g.static, g.st = creds, nil, st
+	g.indexPSKsLocked(st)
 	g.revokedTokens = map[[32]byte]time.Time{}
 	for _, t := range st.Revoked {
 		if t.TokenHash != ([32]byte{}) && t.Restored.IsZero() {
@@ -285,6 +292,30 @@ func (g *Gateway) Apply(st *accounts.State) {
 			delete(g.seen, d)
 		}
 	}
+}
+
+// indexPSKsLocked indexes st's version 2 devices and invites, under
+// Config.PSKKey. A store whose version 2 records belong to another key,
+// or a relay with none, serves none of them: their devices cannot
+// connect at all (spec/psk-handshake.md §4.3), which it logs as an error
+// once, when that starts.
+func (g *Gateway) indexPSKsLocked(st *accounts.State) {
+	problem := ""
+	if g.cfg.PSKKey == nil {
+		g.psk = nil
+		if st.PSKKeyID != ([8]byte{}) {
+			problem = "the accounts store has version 2 devices and invites, and this relay has no -psk-key-file"
+		}
+	} else {
+		var err error
+		if g.psk, err = accounts.NewPSKIndex(st, g.cfg.PSKKey); err != nil {
+			problem = "the accounts store's version 2 records belong to another -psk-key-file"
+		}
+	}
+	if problem != g.pskProblem && problem != "" && g.cfg.Log != nil {
+		g.cfg.Log.Error(problem+": its version 2 devices cannot connect", "store_psk_key", fmt.Sprintf("%x", st.PSKKeyID))
+	}
+	g.pskProblem = problem
 }
 
 // logMintedLocked logs the invites devices minted that st has and the
@@ -366,15 +397,16 @@ func (g *Gateway) Authorize(credential, clientStatic []byte, prior *wire.AuthRes
 }
 
 // LookupPSK is session.RelayConfig.LookupPSK: the PSK a version 2
-// handshake names (spec/psk-handshake.md §4.2), from the last applied
-// accounts. It finds none while the relay is not serving accounts.
-func (g *Gateway) LookupPSK(clientStatic []byte, id crypto.PSKID) (crypto.PSK, bool) {
+// handshake names, and its owner (spec/psk-handshake.md §4.2), from the
+// last applied accounts. It finds none while the relay is not serving
+// accounts.
+func (g *Gateway) LookupPSK(clientStatic []byte, id crypto.PSKID) (crypto.PSK, crypto.PSKOwner, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.st == nil || g.cfg.Gate != nil && !g.cfg.Gate() {
-		return crypto.PSK{}, false
+	if g.psk == nil || g.cfg.Gate != nil && !g.cfg.Gate() {
+		return crypto.PSK{}, crypto.PSKOwner{}, false
 	}
-	return g.st.PSKFor(g.cfg.PSKKey, clientStatic, accounts.ID(id), g.now())
+	return g.psk.Lookup(clientStatic, accounts.ID(id), g.now())
 }
 
 // HasPSKs reports whether the gateway can answer version 2 handshakes.
@@ -398,11 +430,16 @@ func (g *Gateway) AuthorizeSession(credential []byte, peer session.Peer, prior *
 	if invite.IsEnrollment(credential) {
 		return g.enrollLocked(credential, peer, prior)
 	}
-	r, err := g.authorizeLocked(credential, peer, prior)
+	r, err := g.authorizeLocked(credential, peer, prior, false)
 	return session.Authorization{Result: r}, err
 }
 
-func (g *Gateway) authorizeLocked(token []byte, peer session.Peer, prior *wire.AuthResult) (wire.AuthResult, error) {
+// authorizeLocked authorizes a token in the session peer describes. With
+// enrolled, the token is the one an enrollment in this session just
+// registered, and the caller has checked that the session may redeem that
+// invite; otherwise a version 2 session must be the token's device's own
+// (spec/psk-handshake.md §4.5).
+func (g *Gateway) authorizeLocked(token []byte, peer session.Peer, prior *wire.AuthResult, enrolled bool) (wire.AuthResult, error) {
 	clientStatic := peer.Static
 	hash := accounts.TokenHash(token)
 	c, ok := g.creds[hash]
@@ -420,8 +457,14 @@ func (g *Gateway) authorizeLocked(token []byte, peer session.Peer, prior *wire.A
 	if c.key != nil && !bytes.Equal(c.key, clientStatic) {
 		return wire.AuthResult{}, ErrWrongKey
 	}
-	if c.psk && !peer.PSK() {
-		return wire.AuthResult{}, ErrNeedsPSK
+	switch {
+	case enrolled:
+	case peer.Version == wire.Version1:
+		if c.psk {
+			return wire.AuthResult{}, ErrNeedsPSK
+		}
+	case peer.Owner.Kind != crypto.DeviceOwner || peer.Owner.ID != [8]byte(c.device):
+		return wire.AuthResult{}, ErrPSKOwner
 	}
 	if prior != nil {
 		l, ok := g.leased[netip.AddrFrom4(prior.IPv4)]
@@ -444,10 +487,12 @@ func (g *Gateway) authorizeLocked(token []byte, peer session.Peer, prior *wire.A
 	if g.cfg.DNS.Is4() {
 		r.DNSv4 = g.cfg.DNS.As4()
 	}
-	if c.mint {
+	// A session an invite's PSK keyed is for enrolling: the device's own
+	// business waits for a session under its own PSK (§4.4).
+	if c.mint && peer.Owner.Kind != crypto.InviteOwner {
 		r.Features |= wire.FeatureInvites
 	}
-	if c.manage {
+	if c.manage && peer.Owner.Kind != crypto.InviteOwner {
 		r.Features |= wire.FeatureDevices
 	}
 	return r, nil
@@ -664,24 +709,29 @@ func (g *Gateway) enrollLocked(credential []byte, peer session.Peer, prior *wire
 	}
 	now := g.now()
 	g.sweepEnrolling(now)
-	i, err := g.st.CheckInvite(accounts.ID(e.ID), e.Secret[:])
+	i, err := g.st.CheckInvite(accounts.ID(e.ID), e.Secret)
 	if err != nil {
 		return session.Authorization{}, ErrUnknownInvite
 	}
-	if i.HasPSK && (!peer.PSK() || peer.PSKID != crypto.PSKID(i.ID)) {
-		// Its secret must cross only a session its own PSK keyed.
-		return session.Authorization{}, ErrInvitePSK
+	switch {
+	case peer.Version == wire.Version1:
+		if i.HasPSK {
+			// Its secret must cross only a session its own PSK keyed.
+			return session.Authorization{}, ErrInvitePSK
+		}
+	case peer.Owner.Kind != crypto.InviteOwner || peer.Owner.ID != [8]byte(i.ID):
+		return session.Authorization{}, ErrPSKOwner
 	}
 	key := enrollKey{invite: i.ID, token: accounts.TokenHash(e.Token), key: [32]byte(clientStatic)}
 	if d := g.st.RedeemedBy(i, e.Token, clientStatic); d != nil {
 		// Made: the client authenticates as the device, and hears which.
 		delete(g.enrolling, key)
-		r, err := g.authorizeLocked(e.Token, peer, prior)
+		r, err := g.authorizeLocked(e.Token, peer, prior, true)
 		if err != nil {
 			return session.Authorization{}, err
 		}
 		enrolled := &wire.Enrolled{DeviceID: d.ID, Name: d.Name}
-		if d.PSK && peer.PSK() {
+		if d.PSK && peer.Owner.Kind == crypto.InviteOwner {
 			// Derived from the device ID, so a repeat carries the same.
 			psk := crypto.DevicePSK(g.cfg.PSKKey, d.ID)
 			enrolled.PSK = &psk
@@ -724,12 +774,12 @@ func (g *Gateway) enrollLocked(credential []byte, peer session.Peer, prior *wire
 	}
 	p := &enrollment{started: now}
 	g.enrolling[key] = p
-	token, static := e.Token, [32]byte(clientStatic)
+	token, static, secret := e.Token, [32]byte(clientStatic), e.Secret
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		err := g.cfg.Commit(ctx, func(st *accounts.State) error {
-			_, err := accounts.Redeem(st, accounts.ID(e.ID), e.Secret[:], token, static[:], e.Name, now)
+			_, err := accounts.Redeem(st, accounts.ID(e.ID), secret, token, static[:], e.Name, now)
 			return err
 		})
 		g.mu.Lock()
@@ -752,6 +802,8 @@ func (g *Gateway) enrollError(err error, i *accounts.Invite) error {
 		return &session.AuthError{Code: wire.CodeInviteExpired, Err: fmt.Errorf("%w (invite %v, account %s)", ErrInviteExpired, i.ID, account)}
 	case errors.Is(err, accounts.ErrInviteUnknown):
 		return ErrUnknownInvite
+	case errors.Is(err, accounts.ErrKeyInUse):
+		return ErrKeyInUse
 	case errors.Is(err, accounts.ErrDeviceCap):
 		return fmt.Errorf("%w (account %s)", ErrDeviceCap, account)
 	}
@@ -795,13 +847,18 @@ func (g *Gateway) mint(addr netip.Addr, s *session.RelaySession, peer session.Pe
 	now := g.now()
 	g.sweepMinting(now)
 	device, request := l.device, accounts.ID(req.RequestID)
-	// An invite minted in a version 2 session is version 2: its secret
-	// crosses only PSK-keyed sessions. One minted in a version 1 session
-	// is not, since its secret crossed X25519 alone (spec/psk-handshake.md
-	// §4.4).
+	// An invite minted in a session the device's own PSK keyed is
+	// version 2: its secret crosses only PSK-keyed sessions. One minted
+	// in a version 1 session is not, since its secret crossed X25519
+	// alone; and a session an invite keyed mints nothing
+	// (spec/psk-handshake.md §4.4–4.5).
 	var pskKey []byte
-	if peer.PSK() {
+	switch {
+	case peer.Version == wire.Version1:
+	case peer.Owner.Kind == crypto.DeviceOwner && peer.Owner.ID == [8]byte(device):
 		pskKey = g.cfg.PSKKey
+	default:
+		return refuse(wire.CodeUnauthorized)
 	}
 	if p := g.minting[device]; p != nil {
 		if !p.done {
@@ -814,7 +871,7 @@ func (g *Gateway) mint(addr netip.Addr, s *session.RelaySession, peer session.Pe
 	}
 	// The committed state decides: a repeat is answered from its
 	// record, a refusal at once; anything else is minted.
-	i, secret, minted, err := accounts.MintInvite(g.st.Clone(), g.cfg.InviteKey, device, request, now)
+	i, secret, minted, err := accounts.MintInvite(g.st.Clone(), g.cfg.InviteKey, pskKey, device, request, now)
 	switch {
 	case err != nil && mintRefusal(err) != 0:
 		return refuse(mintRefusal(err))
@@ -827,12 +884,9 @@ func (g *Gateway) mint(addr netip.Addr, s *session.RelaySession, peer session.Pe
 	}
 	// Apply, given the committed state, logs the mint.
 	g.startCommitLocked(g.minting, device, request, now, func(st *accounts.State) error {
-		i, secret, minted, err := accounts.MintInvite(st, g.cfg.InviteKey, device, request, now)
+		_, _, minted, err := accounts.MintInvite(st, g.cfg.InviteKey, pskKey, device, request, now)
 		if err == nil && !minted {
 			return errNoChange
-		}
-		if err == nil {
-			i.SetPSK(secret, pskKey)
 		}
 		return err
 	})

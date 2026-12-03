@@ -96,101 +96,71 @@ func (s *State) MayMint(d *Device) bool {
 // recomputed (minted reports false), or ErrInviteExpired once it has
 // expired; otherwise it mints one, at the generation of the transaction
 // that commits st, and adds its record. key is the relay's invite key.
-func MintInvite(st *State, key []byte, device, request ID, now time.Time) (i *Invite, secret [16]byte, minted bool, err error) {
+//
+// pskKey is set when the request came in a session the device's own PSK
+// keyed, and then the invite is version 2 (spec/psk-handshake.md §4.4):
+// its secret is 32 bytes, derived from pskKey. A device's sessions are of
+// one kind, fixed by its psk flag, so a pskKey that does not match the
+// flag, or a repeat whose invite is of the other version, is refused as
+// ErrNotPermitted.
+func MintInvite(st *State, key, pskKey []byte, device, request ID, now time.Time) (i *Invite, secret []byte, minted bool, err error) {
 	if len(key) != InviteKeySize {
-		return nil, secret, false, errors.New("accounts: no invite key")
+		return nil, nil, false, errors.New("accounts: no invite key")
 	}
 	if request.IsZero() { // the store's records cannot hold it (Validate)
-		return nil, secret, false, fmt.Errorf("%w: zero request ID", ErrNotPermitted)
+		return nil, nil, false, fmt.Errorf("%w: zero request ID", ErrNotPermitted)
 	}
 	d := st.DeviceByID(device)
 	if d == nil || !st.MayMint(d) {
-		return nil, secret, false, ErrNotPermitted
+		return nil, nil, false, ErrNotPermitted
+	}
+	v2 := pskKey != nil
+	if d.PSK != v2 {
+		return nil, nil, false, fmt.Errorf("%w: a version %d session for a device with psk %v", ErrNotPermitted, map[bool]int{false: 1, true: 2}[v2], d.PSK)
+	}
+	secretOf := func(gen uint64) []byte {
+		if v2 {
+			s := crypto.MintedInviteSecret(pskKey, device, request, gen)
+			return s[:]
+		}
+		_, s := DeriveInvite(key, device, request, gen)
+		return s[:]
 	}
 	if i := st.MintedBy(device, request); i != nil {
 		if !now.Before(i.Expires) {
-			return nil, secret, false, ErrInviteExpired
+			return nil, nil, false, ErrInviteExpired
 		}
-		id, secret := DeriveInvite(key, device, request, i.Gen)
-		if h := sha256.Sum256(secret[:]); id != i.ID || h != i.SecretHash {
-			return nil, [16]byte{}, false, ErrInviteKeyChanged
+		if i.HasPSK != v2 {
+			return nil, nil, false, fmt.Errorf("%w: the invite this request minted is of another version", ErrNotPermitted)
+		}
+		id, _ := DeriveInvite(key, device, request, i.Gen)
+		secret := secretOf(i.Gen)
+		if h := sha256.Sum256(secret); id != i.ID || h != i.SecretHash {
+			return nil, nil, false, ErrInviteKeyChanged
 		}
 		return i, secret, false, nil
 	}
 	a := st.AccountByID(d.Account)
 	switch {
 	case len(d.Lineage) >= MaxLineage:
-		return nil, secret, false, ErrLineageFull
+		return nil, nil, false, ErrLineageFull
 	case len(st.DevicesOf(a.ID)) >= a.MaxDevices:
-		return nil, secret, false, ErrDeviceCap
+		return nil, nil, false, ErrDeviceCap
 	case st.Outstanding(a.ID, now) >= MaxOutstanding:
-		return nil, secret, false, ErrInviteCap
+		return nil, nil, false, ErrInviteCap
 	}
 	gen := st.Generation + 1 // the transaction committing st (Writer.Commit)
-	id, secret := DeriveInvite(key, device, request, gen)
-	i = &Invite{ID: id, Account: a.ID, SecretHash: sha256.Sum256(secret[:]), Front: FrontVerifier(secret[:]),
+	id, _ := DeriveInvite(key, device, request, gen)
+	secret = secretOf(gen)
+	i = &Invite{ID: id, Account: a.ID, SecretHash: sha256.Sum256(secret), Front: FrontVerifier(secret),
 		Expires: now.Add(MintedInviteTTL).UTC().Truncate(time.Second), By: device, Request: request, Gen: gen}
+	if v2 {
+		if err := st.setPSK(i, secret, pskKey); err != nil {
+			return nil, nil, false, fmt.Errorf("%w: %w", ErrNotPermitted, err)
+		}
+	}
 	st.Invites = append(st.Invites, i)
 	return i, secret, true, st.Validate()
-}
-
-// SetPSK makes i a version 2 invite (spec/psk-handshake.md §4.3): it
-// stores the enroll PSK of its secret, wrapped under the relay's psk_key.
-// A nil pskKey leaves it version 1.
-func (i *Invite) SetPSK(secret [16]byte, pskKey []byte) {
-	if pskKey == nil {
-		return
-	}
-	psk, wrap := crypto.EnrollPSK(secret[:]), crypto.InvitePSKWrap(pskKey, i.ID)
-	for j := range psk {
-		i.WrappedPSK[j] = psk[j] ^ wrap[j]
-	}
-	i.HasPSK = true
-}
-
-// PSK unwraps a version 2 invite's enroll PSK.
-func (i *Invite) PSK(pskKey []byte) (crypto.PSK, bool) {
-	var psk crypto.PSK
-	if !i.HasPSK || pskKey == nil {
-		return psk, false
-	}
-	wrap := crypto.InvitePSKWrap(pskKey, i.ID)
-	for j := range psk {
-		psk[j] = i.WrappedPSK[j] ^ wrap[j]
-	}
-	return psk, true
-}
-
-// PSKFor is the PSK a version 2 handshake from the Noise static key
-// static names by id (spec/psk-handshake.md §4.2): with a zero id, the
-// device PSK of the device bound to that key, if it enrolled with one;
-// otherwise the enroll PSK of invite id, while it can still be redeemed,
-// or, once redeemed, for the device it enrolled, so that a repeated
-// enrollment completes.
-func (s *State) PSKFor(pskKey, static []byte, id ID, now time.Time) (crypto.PSK, bool) {
-	if pskKey == nil || len(static) != 32 {
-		return crypto.PSK{}, false
-	}
-	if id.IsZero() {
-		for _, d := range s.Devices {
-			if d.PSK && bytes.Equal(d.Key, static) {
-				return crypto.DevicePSK(pskKey, d.ID), true
-			}
-		}
-		return crypto.PSK{}, false
-	}
-	i := s.InviteByID(id)
-	if i == nil {
-		return crypto.PSK{}, false
-	}
-	if i.Redeemed.IsZero() {
-		if !now.Before(i.Expires) {
-			return crypto.PSK{}, false
-		}
-	} else if d := s.DeviceByID(i.Redeemed); d == nil || !bytes.Equal(d.Key, static) {
-		return crypto.PSK{}, false
-	}
-	return i.PSK(pskKey)
 }
 
 // InviteByID returns the invite, or nil.
@@ -215,18 +185,28 @@ func (s *State) DeviceByID(id ID) *Device {
 
 // AddInvite adds an operator invite to account, lasting ttl, and returns
 // it with its secret, which is never stored: only its hash is (§3.1).
-func AddInvite(st *State, account string, ttl time.Duration, now time.Time) (*Invite, [16]byte, error) {
-	var secret [16]byte
+// With pskKey it is a version 2 invite (spec/psk-handshake.md §4.3): a
+// 32-byte secret, and its enroll PSK stored wrapped.
+func AddInvite(st *State, account string, ttl time.Duration, now time.Time, pskKey []byte) (*Invite, []byte, error) {
 	a := st.AccountByName(account)
 	if a == nil {
-		return nil, secret, fmt.Errorf("no account %s", account)
+		return nil, nil, fmt.Errorf("no account %s", account)
 	}
 	if ttl <= 0 {
 		ttl = DefaultInviteTTL
 	}
-	rand.Read(secret[:])
-	i := &Invite{ID: NewID(), Account: a.ID, SecretHash: sha256.Sum256(secret[:]), Front: FrontVerifier(secret[:]),
+	secret := make([]byte, 16)
+	if pskKey != nil {
+		secret = make([]byte, 32)
+	}
+	rand.Read(secret)
+	i := &Invite{ID: NewID(), Account: a.ID, SecretHash: sha256.Sum256(secret), Front: FrontVerifier(secret),
 		Expires: now.Add(ttl).UTC().Truncate(time.Second)}
+	if pskKey != nil {
+		if err := st.setPSK(i, secret, pskKey); err != nil {
+			return nil, nil, err
+		}
+	}
 	st.Invites = append(st.Invites, i)
 	return i, secret, st.Validate()
 }
@@ -286,6 +266,10 @@ func Redeem(st *State, id ID, secret, token, key []byte, name string, now time.T
 	for _, d := range st.Devices {
 		if d.TokenHash == h {
 			return nil, errors.New("accounts: token already registered")
+		}
+		if i.HasPSK && d.PSK && bytes.Equal(d.Key, key) {
+			// The PSK lookup is by key (spec/psk-handshake.md §4.3).
+			return nil, ErrKeyInUse
 		}
 	}
 	d := &Device{ID: NewID(), Account: a.ID, Name: uniqueName(st, a.ID, name), TokenHash: h, Front: FrontVerifier(token),

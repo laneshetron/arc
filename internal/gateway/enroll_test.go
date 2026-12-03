@@ -23,7 +23,7 @@ type enrollFixture struct {
 	g      *Gateway
 	w      *accounts.Writer
 	invite *accounts.Invite
-	secret [16]byte
+	secret []byte
 	mu     sync.Mutex
 	now    time.Time
 }
@@ -47,7 +47,7 @@ func newEnrollFixture(t *testing.T) *enrollFixture {
 		if _, err := accounts.AddAccount(st, "alexei", false, 0); err != nil {
 			return err
 		}
-		f.invite, f.secret, err = accounts.AddInvite(st, "alexei", time.Hour, f.now)
+		f.invite, f.secret, err = accounts.AddInvite(st, "alexei", time.Hour, f.now, nil)
 		return err
 	})
 	if err != nil {
@@ -163,9 +163,9 @@ func TestEnrollStoreDown(t *testing.T) {
 func TestEnrollFloodOneInvite(t *testing.T) {
 	f := newEnrollFixture(t)
 	var other *accounts.Invite
-	var otherSecret [16]byte
+	var otherSecret []byte
 	err := f.w.Commit(context.Background(), func(st *accounts.State) (err error) {
-		other, otherSecret, err = accounts.AddInvite(st, "alexei", time.Hour, f.now)
+		other, otherSecret, err = accounts.AddInvite(st, "alexei", time.Hour, f.now, nil)
 		return err
 	})
 	if err != nil {

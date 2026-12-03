@@ -30,16 +30,14 @@ type Authorizer func(credential []byte, peer Peer, prior *wire.AuthResult) (Auth
 
 // A Peer is what the handshake established about the client: its Noise
 // static key, and for version 2 (spec/psk-handshake.md) the PSK ID it
-// named, under whose PSK the session's keys were derived.
+// named and the owner of the PSK the session's keys were derived under:
+// the one device or invite the session may act for (§4.5).
 type Peer struct {
 	Static  []byte
 	Version uint8
 	PSKID   crypto.PSKID
+	Owner   crypto.PSKOwner
 }
-
-// PSK reports whether the session's keys depend on a PSK as well as
-// X25519.
-func (p Peer) PSK() bool { return p.Version == wire.Version2 }
 
 // An Authorization is an Authorizer's verdict on a credential the client
 // may use: the session configuration for AUTH_RESULT and, for an
@@ -372,7 +370,7 @@ func (r *Relay) handleInit(now time.Time, from netip.AddrPort, b []byte) {
 	s := &RelaySession{
 		relay:      r,
 		state:      StateAuthenticating,
-		peer:       Peer{Static: res.ClientStatic, Version: res.Version, PSKID: res.PSKID},
+		peer:       Peer{Static: res.ClientStatic, Version: res.Version, PSKID: res.PSKID, Owner: res.Owner},
 		decoy:      res.Decoy,
 		created:    now,
 		resp:       res.Resp.Append(nil),

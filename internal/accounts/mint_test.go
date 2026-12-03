@@ -20,7 +20,7 @@ func enrollRoot(t *testing.T, st *State, maxDevices int) *Device {
 	if _, err := AddAccount(st, "alexei", false, maxDevices); err != nil {
 		t.Fatal(err)
 	}
-	i, secret, err := AddInvite(st, "alexei", time.Hour, t0)
+	i, secret, err := AddInvite(st, "alexei", time.Hour, t0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func newTestToken() []byte {
 // new device redeem it.
 func mintAndEnroll(t *testing.T, st *State, minter *Device, name string, now time.Time) *Device {
 	t.Helper()
-	i, secret, minted, err := MintInvite(st, testInviteKey, minter.ID, NewID(), now)
+	i, secret, minted, err := MintInvite(st, testInviteKey, nil, minter.ID, NewID(), now)
 	if err != nil || !minted {
 		t.Fatalf("%s mints: %v", minter.Name, err)
 	}
@@ -58,7 +58,7 @@ func TestMintInvite(t *testing.T) {
 	st := &State{Generation: 10}
 	root := enrollRoot(t, st, 5)
 	req := NewID()
-	i, secret, minted, err := MintInvite(st, testInviteKey, root.ID, req, t0)
+	i, secret, minted, err := MintInvite(st, testInviteKey, nil, root.ID, req, t0)
 	if err != nil || !minted || i.By != root.ID || i.Request != req || i.Gen != 11 || !i.Expires.Equal(t0.Add(MintedInviteTTL)) {
 		t.Fatalf("mint: %+v %v %v", i, minted, err)
 	}
@@ -73,19 +73,19 @@ func TestMintInvite(t *testing.T) {
 		t.Error("the secret is in the file")
 	}
 	// A repeat is the same invite, recomputed from the record.
-	i2, secret2, minted, err := MintInvite(back, testInviteKey, root.ID, req, t0.Add(time.Hour))
-	if err != nil || minted || i2.ID != i.ID || secret2 != secret {
+	i2, secret2, minted, err := MintInvite(back, testInviteKey, nil, root.ID, req, t0.Add(time.Hour))
+	if err != nil || minted || i2.ID != i.ID || !bytes.Equal(secret2, secret) {
 		t.Fatalf("repeat: %+v %v %v", i2, minted, err)
 	}
 	if _, err := back.CheckInvite(i.ID, secret[:]); err != nil {
 		t.Errorf("the derived secret does not match the record: %v", err)
 	}
 	// With another invite key, the repeat cannot be recomputed.
-	if _, _, _, err := MintInvite(back, bytes.Repeat([]byte{7}, InviteKeySize), root.ID, req, t0); !errors.Is(err, ErrInviteKeyChanged) {
+	if _, _, _, err := MintInvite(back, bytes.Repeat([]byte{7}, InviteKeySize), nil, root.ID, req, t0); !errors.Is(err, ErrInviteKeyChanged) {
 		t.Errorf("another key: %v", err)
 	}
 	// Past its expiry, the repeat is refused, never reissued.
-	if _, _, _, err := MintInvite(back, testInviteKey, root.ID, req, t0.Add(MintedInviteTTL)); !errors.Is(err, ErrInviteExpired) {
+	if _, _, _, err := MintInvite(back, testInviteKey, nil, root.ID, req, t0.Add(MintedInviteTTL)); !errors.Is(err, ErrInviteExpired) {
 		t.Errorf("repeat past expiry: %v", err)
 	}
 	// Once the record is pruned, the same request mints afresh, at a new
@@ -93,8 +93,8 @@ func TestMintInvite(t *testing.T) {
 	late := t0.Add(MintedInviteTTL + TombstoneLife + time.Hour)
 	back.Prune(late)
 	back.Generation += 5
-	i3, secret3, minted, err := MintInvite(back, testInviteKey, root.ID, req, late)
-	if err != nil || !minted || i3.ID == i.ID || secret3 == secret {
+	i3, secret3, minted, err := MintInvite(back, testInviteKey, nil, root.ID, req, late)
+	if err != nil || !minted || i3.ID == i.ID || bytes.Equal(secret3, secret) {
 		t.Fatalf("after the record is gone: %+v %v %v", i3, minted, err)
 	}
 }
@@ -105,15 +105,15 @@ func TestMintRefusals(t *testing.T) {
 
 	// Two outstanding invites, then no more.
 	for range MaxOutstanding {
-		if _, _, _, err := MintInvite(st, testInviteKey, root.ID, NewID(), t0); err != nil {
+		if _, _, _, err := MintInvite(st, testInviteKey, nil, root.ID, NewID(), t0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, _, err := MintInvite(st, testInviteKey, root.ID, NewID(), t0); !errors.Is(err, ErrInviteCap) {
+	if _, _, _, err := MintInvite(st, testInviteKey, nil, root.ID, NewID(), t0); !errors.Is(err, ErrInviteCap) {
 		t.Errorf("third outstanding: %v", err)
 	}
 	// Expired ones no longer count.
-	if _, _, _, err := MintInvite(st, testInviteKey, root.ID, NewID(), t0.Add(MintedInviteTTL)); err != nil {
+	if _, _, _, err := MintInvite(st, testInviteKey, nil, root.ID, NewID(), t0.Add(MintedInviteTTL)); err != nil {
 		t.Errorf("after the others expired: %v", err)
 	}
 
@@ -121,7 +121,7 @@ func TestMintRefusals(t *testing.T) {
 	st2 := &State{}
 	r2 := enrollRoot(t, st2, 2)
 	mintAndEnroll(t, st2, r2, "phone", t0)
-	if _, _, _, err := MintInvite(st2, testInviteKey, r2.ID, NewID(), t0); !errors.Is(err, ErrDeviceCap) {
+	if _, _, _, err := MintInvite(st2, testInviteKey, nil, r2.ID, NewID(), t0); !errors.Is(err, ErrDeviceCap) {
 		t.Errorf("at the cap: %v", err)
 	}
 
@@ -136,12 +136,12 @@ func TestMintRefusals(t *testing.T) {
 			legacy = d
 		}
 	}
-	if _, _, _, err := MintInvite(st, testInviteKey, legacy.ID, NewID(), t0); !errors.Is(err, ErrNotPermitted) {
+	if _, _, _, err := MintInvite(st, testInviteKey, nil, legacy.ID, NewID(), t0); !errors.Is(err, ErrNotPermitted) {
 		t.Errorf("legacy device: %v", err)
 	}
 	// Nor may an account's devices with invites=no.
 	st.AccountByName("alexei").Invites = false
-	if _, _, _, err := MintInvite(st, testInviteKey, root.ID, NewID(), t0.Add(48*time.Hour)); !errors.Is(err, ErrNotPermitted) {
+	if _, _, _, err := MintInvite(st, testInviteKey, nil, root.ID, NewID(), t0.Add(48*time.Hour)); !errors.Is(err, ErrNotPermitted) {
 		t.Errorf("invites=no: %v", err)
 	}
 }
@@ -161,7 +161,7 @@ func TestLineage(t *testing.T) {
 		}
 		chain = append(chain, d)
 	}
-	if _, _, _, err := MintInvite(st, testInviteKey, d.ID, NewID(), t0.Add(time.Hour)); !errors.Is(err, ErrLineageFull) {
+	if _, _, _, err := MintInvite(st, testInviteKey, nil, d.ID, NewID(), t0.Add(time.Hour)); !errors.Is(err, ErrLineageFull) {
 		t.Errorf("a device with %d lineage entries minted: %v", len(d.Lineage), err)
 	}
 	if _, err := Parse(st.Marshal(), t0); err != nil {
@@ -211,13 +211,13 @@ func TestRotate(t *testing.T) {
 	st := &State{}
 	root := enrollRoot(t, st, 5)
 	mintAndEnroll(t, st, root, "phone", t0)
-	if _, _, _, err := MintInvite(st, testInviteKey, root.ID, NewID(), t0); err != nil {
+	if _, _, _, err := MintInvite(st, testInviteKey, nil, root.ID, NewID(), t0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := AddAccount(st, "bob", false, 2); err != nil {
 		t.Fatal(err)
 	}
-	bobInvite, _, _ := AddInvite(st, "bob", time.Hour, t0)
+	bobInvite, _, _ := AddInvite(st, "bob", time.Hour, t0, nil)
 	st.AccountByName("alexei").MaxDevices = 4
 	if _, err := Rotate(st, "alexei", t0); err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ func TestMintRecordsReload(t *testing.T) {
 	}
 	mint := func(request ID) error {
 		return w.Commit(ctx, func(st *State) error {
-			_, _, _, err := MintInvite(st, testInviteKey, root.ID, request, c.Now())
+			_, _, _, err := MintInvite(st, testInviteKey, nil, root.ID, request, c.Now())
 			return err
 		})
 	}

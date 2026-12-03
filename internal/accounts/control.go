@@ -66,7 +66,7 @@ func (r *InviteRequest) template(relayKey []byte) (*invite.Invite, error) {
 		return nil, errors.New("invite: the relay address must be IPv4 (clients reach relays over IPv4 only)")
 	}
 	v := &invite.Invite{Addr: addr, UDPPort: r.UDPPort, TLSPort: r.TLSPort, Fingerprint: r.Fingerprint, ServerName: r.ServerName,
-		RelayKey: [32]byte(relayKey)}
+		RelayKey: [32]byte(relayKey), Secret: make([]byte, invite.SecretLen(false))} // the secret is the invite's own, later
 	if r.UDPPort != 0 {
 		v.Carriers |= invite.CarrierUDP
 	}
@@ -146,9 +146,8 @@ func Do(ctx context.Context, w *Writer, req Request, now time.Time) Response {
 			fallthrough
 		case "invite":
 			var i *Invite
-			var secret [16]byte
-			if i, secret, err = AddInvite(st, arg(0), req.Invite.TTL, now); err == nil {
-				i.SetPSK(secret, req.PSKKey)
+			var secret []byte
+			if i, secret, err = AddInvite(st, arg(0), req.Invite.TTL, now, req.PSKKey); err == nil {
 				inv = tmpl
 				inv.ID, inv.Secret, inv.PSK = i.ID, secret, i.HasPSK
 				out += fmt.Sprintf("invite %v for account %s, single use, expires %s\n", i.ID, arg(0), stamp(i.Expires))

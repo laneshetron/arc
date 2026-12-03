@@ -114,7 +114,8 @@ func inviteCmd(args []string) error {
 // written forgets the request: until then a rerun repeats the request,
 // and the relay answers it with the same invite.
 func printInvite(p *profile, tmpl *invite.Invite, answer *wire.Invite) error {
-	tmpl.ID, tmpl.Secret = answer.ID, answer.Secret
+	tmpl.ID = answer.ID
+	tmpl.SetSecret(answer.Secret) // its length is the invite's version
 	if err := tmpl.Validate(); err != nil {
 		return fmt.Errorf("the relay's invite: %w", err)
 	}

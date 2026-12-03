@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net/netip"
@@ -212,13 +213,25 @@ type InviteRequest struct {
 // secret and its expiry (Unix seconds); otherwise a code (CAPACITY,
 // INVITE_EXPIRED, UNAUTHORIZED) and every other field zero. Relay to
 // client only.
+//
+// The secret's length is the invite's version: 16 bytes for version 1,
+// 32 for version 2 (spec/psk-handshake.md §4.4), 53 bytes in all where
+// version 1 is 37. A refusal has no secret and is 37 bytes.
 type Invite struct {
 	RequestID [8]byte
 	Status    ErrorCode
 	ID        [8]byte
-	Secret    [16]byte
+	Secret    []byte
 	Expires   uint32
 }
+
+// Invite secret lengths, by invite version.
+const (
+	InviteSecretLen  = 16
+	InviteSecret2Len = 32
+	inviteFrameLen   = 8 + 1 + 8 + InviteSecretLen + 4
+	inviteFrame2Len  = 8 + 1 + 8 + InviteSecret2Len + 4
+)
 
 // DevicesRequest asks the relay for the session's account's devices
 // (§10.1). Client to relay only, with FeatureDevices.
@@ -527,7 +540,11 @@ func (i Invite) appendValue(b []byte) []byte {
 	b = append(b, i.RequestID[:]...)
 	b = append(b, byte(i.Status))
 	b = append(b, i.ID[:]...)
-	b = append(b, i.Secret[:]...)
+	if len(i.Secret) == 0 {
+		b = append(b, make([]byte, InviteSecretLen)...)
+	} else {
+		b = append(b, i.Secret...)
+	}
 	return binary.BigEndian.AppendUint32(b, i.Expires)
 }
 
@@ -858,16 +875,20 @@ func parseValue(t FrameType, v []byte) (Frame, error) {
 		return InviteRequest{RequestID: [8]byte(v)}, nil
 
 	case FrameInvite:
-		if len(v) != 37 {
+		if len(v) != inviteFrameLen && len(v) != inviteFrame2Len {
 			return nil, errFrameSize
 		}
-		i := Invite{RequestID: [8]byte(v[:8]), Status: ErrorCode(v[8]), ID: [8]byte(v[9:17]), Secret: [16]byte(v[17:33]),
-			Expires: binary.BigEndian.Uint32(v[33:37])}
+		n := len(v) - 4
+		i := Invite{RequestID: [8]byte(v[:8]), Status: ErrorCode(v[8]), ID: [8]byte(v[9:17]),
+			Secret: bytes.Clone(v[17:n]), Expires: binary.BigEndian.Uint32(v[n:])}
 		if i.RequestID == [8]byte{} {
 			return nil, errInviteRequestID
 		}
-		if i.Status != 0 && (i.ID != [8]byte{} || i.Secret != [16]byte{} || i.Expires != 0) {
-			return nil, errInviteFields
+		if i.Status != 0 {
+			if len(v) != inviteFrameLen || i.ID != [8]byte{} || !allZero(i.Secret) || i.Expires != 0 {
+				return nil, errInviteFields
+			}
+			i.Secret = nil
 		}
 		return i, nil
 
@@ -1139,6 +1160,15 @@ func validDeviceName(s string) bool {
 	}
 	for _, c := range []byte(s) {
 		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
 			return false
 		}
 	}

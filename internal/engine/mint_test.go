@@ -99,7 +99,7 @@ func TestMintAcrossRestart(t *testing.T) {
 		if _, err := accounts.AddAccount(st, "alexei", false, 0); err != nil {
 			return err
 		}
-		i, secret, err := accounts.AddInvite(st, "alexei", time.Hour, time.Now())
+		i, secret, err := accounts.AddInvite(st, "alexei", time.Hour, time.Now(), nil)
 		if err != nil {
 			return err
 		}

@@ -208,6 +208,15 @@ func (a *AttemptLog) unestablished(s *session.RelaySession, err error) {
 	case errors.Is(err, gateway.ErrInvitePSK):
 		a.line(slog.LevelInfo, "handshake rejected: version 2 invite outside its own psk", args...)
 		return
+	case errors.Is(err, gateway.ErrPSKOwner):
+		// A credential that is not the one device or invite whose PSK
+		// keyed the session (spec/psk-handshake.md §4.5): someone holding
+		// one PSK presenting another's credential.
+		a.line(slog.LevelWarn, "handshake rejected: credential is not the psk's owner", args...)
+		return
+	case errors.Is(err, gateway.ErrKeyInUse):
+		a.line(slog.LevelInfo, "handshake rejected: a device with a psk already has this key", args...)
+		return
 	case errors.Is(err, gateway.ErrUnknownInvite):
 		a.line(slog.LevelInfo, "handshake rejected: unknown invite", args...)
 		return

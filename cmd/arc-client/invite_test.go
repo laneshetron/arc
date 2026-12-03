@@ -22,7 +22,7 @@ func TestPrintInvite(t *testing.T) {
 	tmpl := func() *invite.Invite {
 		return &invite.Invite{Carriers: invite.CarrierUDP, Addr: netip.MustParseAddr("203.0.113.7"), UDPPort: 4433}
 	}
-	answer := &wire.Invite{RequestID: req, ID: [8]byte{1}, Secret: [16]byte{2}, Expires: uint32(time.Now().Add(time.Hour).Unix())}
+	answer := &wire.Invite{RequestID: req, ID: [8]byte{1}, Secret: make([]byte, 16), Expires: uint32(time.Now().Add(time.Hour).Unix())}
 	stdout := os.Stdout
 	t.Cleanup(func() { os.Stdout = stdout })
 
