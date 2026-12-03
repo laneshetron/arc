@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/laneshetron/arc/internal/crypto"
 )
 
 // Invite lifetimes and caps (§3.6).
@@ -132,6 +134,65 @@ func MintInvite(st *State, key []byte, device, request ID, now time.Time) (i *In
 	return i, secret, true, st.Validate()
 }
 
+// SetPSK makes i a version 2 invite (spec/psk-handshake.md §4.3): it
+// stores the enroll PSK of its secret, wrapped under the relay's psk_key.
+// A nil pskKey leaves it version 1.
+func (i *Invite) SetPSK(secret [16]byte, pskKey []byte) {
+	if pskKey == nil {
+		return
+	}
+	psk, wrap := crypto.EnrollPSK(secret[:]), crypto.InvitePSKWrap(pskKey, i.ID)
+	for j := range psk {
+		i.WrappedPSK[j] = psk[j] ^ wrap[j]
+	}
+	i.HasPSK = true
+}
+
+// PSK unwraps a version 2 invite's enroll PSK.
+func (i *Invite) PSK(pskKey []byte) (crypto.PSK, bool) {
+	var psk crypto.PSK
+	if !i.HasPSK || pskKey == nil {
+		return psk, false
+	}
+	wrap := crypto.InvitePSKWrap(pskKey, i.ID)
+	for j := range psk {
+		psk[j] = i.WrappedPSK[j] ^ wrap[j]
+	}
+	return psk, true
+}
+
+// PSKFor is the PSK a version 2 handshake from the Noise static key
+// static names by id (spec/psk-handshake.md §4.2): with a zero id, the
+// device PSK of the device bound to that key, if it enrolled with one;
+// otherwise the enroll PSK of invite id, while it can still be redeemed,
+// or, once redeemed, for the device it enrolled, so that a repeated
+// enrollment completes.
+func (s *State) PSKFor(pskKey, static []byte, id ID, now time.Time) (crypto.PSK, bool) {
+	if pskKey == nil || len(static) != 32 {
+		return crypto.PSK{}, false
+	}
+	if id.IsZero() {
+		for _, d := range s.Devices {
+			if d.PSK && bytes.Equal(d.Key, static) {
+				return crypto.DevicePSK(pskKey, d.ID), true
+			}
+		}
+		return crypto.PSK{}, false
+	}
+	i := s.InviteByID(id)
+	if i == nil {
+		return crypto.PSK{}, false
+	}
+	if i.Redeemed.IsZero() {
+		if !now.Before(i.Expires) {
+			return crypto.PSK{}, false
+		}
+	} else if d := s.DeviceByID(i.Redeemed); d == nil || !bytes.Equal(d.Key, static) {
+		return crypto.PSK{}, false
+	}
+	return i.PSK(pskKey)
+}
+
 // InviteByID returns the invite, or nil.
 func (s *State) InviteByID(id ID) *Invite {
 	for _, i := range s.Invites {
@@ -228,7 +289,7 @@ func Redeem(st *State, id ID, secret, token, key []byte, name string, now time.T
 		}
 	}
 	d := &Device{ID: NewID(), Account: a.ID, Name: uniqueName(st, a.ID, name), TokenHash: h, Front: FrontVerifier(token),
-		Key: bytes.Clone(key), Via: i.ID, Created: now.UTC().Truncate(time.Second)}
+		Key: bytes.Clone(key), Via: i.ID, Created: now.UTC().Truncate(time.Second), PSK: i.HasPSK}
 	if !i.By.IsZero() {
 		// The minter's lineage, then the minter (§3.1). Its revocation
 		// cancelled its unredeemed invites, so it is here.

@@ -307,7 +307,14 @@ func checkFrameFields(t *testing.T, fr Frame, fields map[string]any) {
 			t.Errorf("REVOKE_RESULT = %+v", v)
 		}
 	case Enrolled:
-		if hex.EncodeToString(v.DeviceID[:]) != fields["device_id_hex"] || v.Name != fields["name"] {
+		psk, wantPSK := "", fields["psk_hex"]
+		if wantPSK == nil {
+			wantPSK = "" // absent: no PSK
+		}
+		if v.PSK != nil {
+			psk = hex.EncodeToString(v.PSK[:])
+		}
+		if hex.EncodeToString(v.DeviceID[:]) != fields["device_id_hex"] || v.Name != fields["name"] || psk != wantPSK {
 			t.Errorf("ENROLLED = %+v", v)
 		}
 	case NewPath:

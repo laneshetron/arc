@@ -64,11 +64,14 @@ func (f *enrollFixture) credential(token []byte, name string) []byte {
 	return e.Credential()
 }
 
+// v1 is the Peer of a version 1 session from key.
+func v1(key []byte) session.Peer { return session.Peer{Static: key, Version: wire.Version1} }
+
 // enroll repeats AUTH, as a client does, until it is answered.
 func (f *enrollFixture) enroll(cred, key []byte) (session.Authorization, error) {
 	f.t.Helper()
 	for range 500 {
-		a, err := f.g.AuthorizeSession(cred, key, nil)
+		a, err := f.g.AuthorizeSession(cred, v1(key), nil)
 		if !errors.Is(err, session.ErrAuthPending) {
 			return a, err
 		}
@@ -84,7 +87,7 @@ func TestEnroll(t *testing.T) {
 	cred := f.credential(token, "laptop")
 
 	// The first AUTH starts the commit and is left unanswered.
-	if _, err := f.g.AuthorizeSession(cred, key, nil); !errors.Is(err, session.ErrAuthPending) {
+	if _, err := f.g.AuthorizeSession(cred, v1(key), nil); !errors.Is(err, session.ErrAuthPending) {
 		t.Fatalf("first AUTH: %v", err)
 	}
 	a, err := f.enroll(cred, key)
@@ -128,7 +131,7 @@ func TestEnrollRefusals(t *testing.T) {
 	key := bytes.Repeat([]byte{7}, 32)
 	// A wrong secret is an unknown invite, like a wrong token.
 	bad := &invite.Enrollment{ID: f.invite.ID, Token: invite.NewToken()}
-	if _, err := f.g.AuthorizeSession(bad.Credential(), key, nil); !errors.Is(err, ErrUnknownInvite) || !errors.Is(err, ErrBadCredential) {
+	if _, err := f.g.AuthorizeSession(bad.Credential(), v1(key), nil); !errors.Is(err, ErrUnknownInvite) || !errors.Is(err, ErrBadCredential) {
 		t.Errorf("wrong secret: %v", err)
 	}
 	f.advance(2 * time.Hour)
@@ -187,7 +190,7 @@ func TestEnrollFloodOneInvite(t *testing.T) {
 	}
 
 	first, firstCred := bytes.Repeat([]byte{1}, 32), f.credential(invite.NewToken(), "first")
-	if _, err := f.g.AuthorizeSession(firstCred, first, nil); !errors.Is(err, session.ErrAuthPending) {
+	if _, err := f.g.AuthorizeSession(firstCred, v1(first), nil); !errors.Is(err, session.ErrAuthPending) {
 		t.Fatalf("first redemption: %v", err)
 	}
 	select {
@@ -197,7 +200,7 @@ func TestEnrollFloodOneInvite(t *testing.T) {
 	}
 	for n := range 2 * maxEnrolling {
 		key := bytes.Repeat([]byte{byte(n + 2)}, 32)
-		if _, err := f.g.AuthorizeSession(f.credential(invite.NewToken(), "flood"), key, nil); !errors.Is(err, session.ErrAuthPending) {
+		if _, err := f.g.AuthorizeSession(f.credential(invite.NewToken(), "flood"), v1(key), nil); !errors.Is(err, session.ErrAuthPending) {
 			t.Fatalf("flood %d: %v", n, err)
 		}
 	}

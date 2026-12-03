@@ -43,6 +43,10 @@ type Invite struct {
 	Secret      [16]byte
 	Fingerprint string // the -tls-fingerprint choice, or ""
 	ServerName  string // TLS: the cover host; front: the front's own domain
+	// PSK marks a version 2 invite: its relay holds the invite's enroll
+	// PSK, and enrollment runs the version 2 handshake under it
+	// (spec/psk-handshake.md §4.4). The layout is the same.
+	PSK bool
 }
 
 // Validate checks the rules both sides apply (§3.3).
@@ -83,7 +87,11 @@ func (v *Invite) String() string {
 	if err := v.Validate(); err != nil {
 		panic(err)
 	}
-	b := []byte{1, v.Carriers}
+	version := byte(1)
+	if v.PSK {
+		version = 2
+	}
+	b := []byte{version, v.Carriers}
 	if a := v.Addr.Unmap(); a.Is4() {
 		b = append(b, 4)
 		b = append(b, a.AsSlice()...)
@@ -122,10 +130,11 @@ func Parse(s string) (*Invite, error) {
 		return nil, errors.New("invite: checksum mismatch (mistyped or truncated?)")
 	}
 	r := reader{b: b[:len(b)-2]}
-	if r.u8() != 1 {
+	version := r.u8()
+	if version != 1 && version != 2 {
 		return nil, errors.New("invite: unsupported version")
 	}
-	v := &Invite{Carriers: r.u8()}
+	v := &Invite{Carriers: r.u8(), PSK: version == 2}
 	switch r.u8() {
 	case 4:
 		v.Addr = netip.AddrFrom4([4]byte(r.bytes(4)))

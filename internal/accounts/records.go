@@ -80,6 +80,10 @@ type Device struct {
 	Lineage   []ID     // oldest first, ending with its minter
 	Via       ID       // the invite it enrolled with, for audit
 	Created   time.Time
+	// PSK: the device enrolled through a version 2 invite, so it holds
+	// a device PSK and authenticates only in version 2 sessions
+	// (spec/psk-handshake.md §4.4–4.5). Its PSK is derived, not stored.
+	PSK bool
 }
 
 // record is the device's line in the file.
@@ -94,6 +98,9 @@ func (d *Device) record() string {
 		fmt.Fprintf(&b, " via=%v", d.Via)
 	}
 	fmt.Fprintf(&b, " created=%s", stamp(d.Created))
+	if d.PSK {
+		b.WriteString(" psk")
+	}
 	return b.String()
 }
 
@@ -124,6 +131,10 @@ type Invite struct {
 	Request    ID // the minting request, with By
 	Gen        uint64
 	Redeemed   ID // the device it enrolled
+	// WrappedPSK, if HasPSK, is the invite's enroll PSK XOR the relay's
+	// wrap for its ID (spec/psk-handshake.md §4.3): a version 2 invite.
+	WrappedPSK [32]byte
+	HasPSK     bool
 }
 
 // A Tombstone remembers a revoked device until Until.
@@ -361,7 +372,11 @@ func (s *State) Marshal() []byte {
 		b.WriteByte('\n')
 	}
 	for _, i := range s.Invites {
-		fmt.Fprintf(&b, "invite %v %v %x front=%x expires=%s", i.ID, i.Account, i.SecretHash, i.Front, stamp(i.Expires))
+		fmt.Fprintf(&b, "invite %v %v %x front=%x", i.ID, i.Account, i.SecretHash, i.Front)
+		if i.HasPSK {
+			fmt.Fprintf(&b, " psk=%x", i.WrappedPSK)
+		}
+		fmt.Fprintf(&b, " expires=%s", stamp(i.Expires))
 		if !i.By.IsZero() {
 			fmt.Fprintf(&b, " by=%v req=%v gen=%d", i.By, i.Request, i.Gen)
 		}
@@ -540,6 +555,8 @@ func (s *State) parseRecord(line string) error {
 		if err == nil {
 			d.Created, err = parseStamp(opts["created"])
 		}
+		d.PSK = flags["psk"]
+		delete(flags, "psk")
 		s.Devices = append(s.Devices, d)
 	case "invite":
 		if len(pos) != 3 {
@@ -551,6 +568,9 @@ func (s *State) parseRecord(line string) error {
 		}
 		if err == nil {
 			err = hexInto(i.Front[:], opts["front"], "front")
+		}
+		if v, ok := opts["psk"]; ok && err == nil {
+			i.HasPSK, err = true, hexInto(i.WrappedPSK[:], v, "psk")
 		}
 		if err == nil {
 			i.Expires, err = parseStamp(opts["expires"])

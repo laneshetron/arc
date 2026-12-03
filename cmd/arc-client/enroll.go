@@ -62,6 +62,11 @@ func enroll(args []string) error {
 	if inv.Carriers&invite.CarrierFront != 0 {
 		return errors.New("this invite is for the relay's HTTPS front, which enrollment does not support yet")
 	}
+	if inv.PSK {
+		// The relay redeems it only in a version 2 handshake, which this
+		// client does not speak yet (spec/psk-handshake.md §4.4).
+		return errors.New("this is a version 2 invite (with a pre-shared key), which this client cannot redeem yet; use a newer arc-client")
+	}
 	if !inv.Addr.Unmap().Is4() {
 		return fmt.Errorf("this invite's relay address %v is IPv6, which arc-client does not support yet", inv.Addr)
 	}

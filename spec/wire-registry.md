@@ -43,7 +43,7 @@ All other type values are reserved: drop them silently.
 | `0x15` | `MAX_DATA` | 8 (`max:u64`) | yes |
 | `0x16` | `STREAM_RESET` | 14 (`stream_id:u32; code:u16; final:u64`) | yes |
 | `0x17` | `DIAGNOSTICS_OPEN` | 4 (`stream_id:u32`) | yes |
-| `0x18` | `ENROLLED` | 10–41 (`device_id[8]; len:u8; name`, name 1–32 bytes) | yes |
+| `0x18` | `ENROLLED` | 10–41 (`device_id[8]; len:u8; name`, name 1–32 bytes), or 42–73 in a version 2 session (then `device_psk[32]` follows) | yes |
 | `0x19` | `INVITE_REQUEST` | 8 (`request_id[8]`) | yes |
 | `0x1A` | `INVITE` | 37 (`request_id[8]; status:u8; invite_id[8]; secret[16]; expires:u32`) | yes |
 | `0x1B` | `DEVICES_REQUEST` | 8 (`request_id[8]`) | yes |

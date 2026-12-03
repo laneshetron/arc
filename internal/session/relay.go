@@ -26,7 +26,20 @@ import (
 // with its own code. ErrAuthPending leaves the AUTH unanswered, for an
 // Authorizer that is still deciding: the client repeats AUTH (§9.2), and
 // the Authorizer answers a repeat once it can.
-type Authorizer func(credential, clientStatic []byte, prior *wire.AuthResult) (Authorization, error)
+type Authorizer func(credential []byte, peer Peer, prior *wire.AuthResult) (Authorization, error)
+
+// A Peer is what the handshake established about the client: its Noise
+// static key, and for version 2 (spec/psk-handshake.md) the PSK ID it
+// named, under whose PSK the session's keys were derived.
+type Peer struct {
+	Static  []byte
+	Version uint8
+	PSKID   crypto.PSKID
+}
+
+// PSK reports whether the session's keys depend on a PSK as well as
+// X25519.
+func (p Peer) PSK() bool { return p.Version == wire.Version2 }
 
 // An Authorization is an Authorizer's verdict on a credential the client
 // may use: the session configuration for AUTH_RESULT and, for an
@@ -58,6 +71,9 @@ type RelayConfig struct {
 	// see crypto.RelayConfig. Without it the relay drops version 2 INITs
 	// unanswered, before any work, as it does an unknown version.
 	LookupPSK func(clientStatic []byte, id crypto.PSKID) (crypto.PSK, crypto.PSKOwner, bool)
+	// RequirePSK drops version 1 INITs unanswered (spec/psk-handshake.md
+	// §4.5), once every device that matters has a PSK.
+	RequirePSK bool
 
 	// Cookies are required once this many handshakes are pending
 	// (default 64), or always if AlwaysRequireCookie is set (§9.3).
@@ -213,7 +229,8 @@ type RelaySession struct {
 	relay         *Relay
 	state         State
 	conn          *conn
-	clientStatic  []byte
+	peer          Peer
+	decoy         bool // answered under a random PSK: no client can complete it
 	credential    []byte
 	result        wire.AuthResult
 	enrolled      *wire.Enrolled // what ENROLLED said, for a duplicate AUTH
@@ -296,7 +313,7 @@ func (r *Relay) handleInit(now time.Time, from netip.AddrPort, b []byte) {
 	if err != nil {
 		return
 	}
-	if init.Version == wire.Version2 && r.cfg.LookupPSK == nil {
+	if init.Version == wire.Version2 && r.cfg.LookupPSK == nil || init.Version == wire.Version1 && r.cfg.RequirePSK {
 		return
 	}
 	key := initKey{addr: from, cid: init.SenderCID, msg1: init.NoiseMsg1, v: init.Version}
@@ -353,13 +370,14 @@ func (r *Relay) handleInit(now time.Time, from netip.AddrPort, b []byte) {
 		}
 	}
 	s := &RelaySession{
-		relay:        r,
-		state:        StateAuthenticating,
-		clientStatic: res.ClientStatic,
-		created:      now,
-		resp:         res.Resp.Append(nil),
-		initKey:      key,
-		nextPathID:   1,
+		relay:      r,
+		state:      StateAuthenticating,
+		peer:       Peer{Static: res.ClientStatic, Version: res.Version, PSKID: res.PSKID},
+		decoy:      res.Decoy,
+		created:    now,
+		resp:       res.Resp.Append(nil),
+		initKey:    key,
+		nextPathID: 1,
 	}
 	s.conn = newConn(res.Keys, now)
 	s.conn.primary, s.conn.pathFor, s.conn.emit = s.primary, s.pathFor, s.emit
@@ -739,7 +757,7 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	if s.state == StateActive {
 		prior = &s.result
 	}
-	auth, err := r.cfg.Authorize(credential, s.clientStatic, prior)
+	auth, err := r.cfg.Authorize(credential, s.peer, prior)
 	result := auth.Result
 	if errors.Is(err, ErrAuthPending) {
 		return true // the client repeats AUTH
@@ -949,8 +967,11 @@ func (s *RelaySession) onRevokeRequest(f wire.RevokeRequest) {
 // Enrolled returns the device the session's enrollment credential
 // enrolled (or re-enrolled, for a repeat), or nil for a token's session.
 func (s *RelaySession) Enrolled() *wire.Enrolled { return s.enrolled }
-func (s *RelaySession) ClientStatic() []byte     { return s.clientStatic }
-func (s *RelaySession) Stats() Stats             { return s.conn.stats }
+func (s *RelaySession) ClientStatic() []byte     { return s.peer.Static }
+
+// Peer returns what the handshake established about the client.
+func (s *RelaySession) Peer() Peer   { return s.peer }
+func (s *RelaySession) Stats() Stats { return s.conn.stats }
 
 // Handshake describes how the session began: the address its
 // HANDSHAKE_INIT came from, when it arrived, how many times the client
@@ -959,7 +980,8 @@ func (s *RelaySession) Stats() Stats             { return s.conn.stats }
 // resends of a handshake that never completed suggest the relay's replies
 // were not reaching the client.
 func (s *RelaySession) Handshake() HandshakeInfo {
-	return HandshakeInfo{From: s.initKey.addr, Started: s.created, Resends: s.initResends, Established: s.established}
+	return HandshakeInfo{From: s.initKey.addr, Started: s.created, Resends: s.initResends, Established: s.established,
+		Version: s.peer.Version, Decoy: s.decoy}
 }
 
 // HandshakeInfo is what RelaySession.Handshake reports.
@@ -968,6 +990,11 @@ type HandshakeInfo struct {
 	Started     time.Time
 	Resends     int
 	Established time.Time
+	// Version is the handshake's; Decoy reports a version 2 handshake
+	// the relay had no PSK for, answered so that no one can complete it
+	// (spec/psk-handshake.md §4.2).
+	Version uint8
+	Decoy   bool
 }
 
 // Paths describes the session's joined paths.

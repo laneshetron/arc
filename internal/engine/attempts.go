@@ -190,7 +190,24 @@ func (a *AttemptLog) unestablished(s *session.RelaySession, err error) {
 	from, carrier := a.source(h.From)
 	args := []any{"client", from, "carrier", carrier, "seconds", seconds(time.Since(h.Started)),
 		"init_resends", h.Resends, "reason", err}
+	if h.Version > 1 {
+		args = append(args, "version", h.Version)
+	}
 	switch {
+	case h.Decoy:
+		// A version 2 handshake naming a device or invite the relay has
+		// no PSK for, answered so that no one could complete it
+		// (spec/psk-handshake.md §4.2).
+		a.line(slog.LevelInfo, "handshake rejected: unknown psk", args...)
+		return
+	case errors.Is(err, gateway.ErrNeedsPSK):
+		// The device's token and key, in a session without its PSK: a
+		// client that lost its PSK, or someone who broke X25519.
+		a.line(slog.LevelWarn, "handshake rejected: device has a psk, session is version 1", args...)
+		return
+	case errors.Is(err, gateway.ErrInvitePSK):
+		a.line(slog.LevelInfo, "handshake rejected: version 2 invite outside its own psk", args...)
+		return
 	case errors.Is(err, gateway.ErrUnknownInvite):
 		a.line(slog.LevelInfo, "handshake rejected: unknown invite", args...)
 		return

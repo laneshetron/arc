@@ -32,6 +32,10 @@ type Request struct {
 	// RelayKey is the relay's static public key, which an invite pins.
 	// Control.Serve sets it to the running relay's.
 	RelayKey []byte `json:"relay_key,omitempty"`
+	// PSKKey, the relay's psk_key, makes invites version 2
+	// (spec/psk-handshake.md §4.3). It never crosses the socket: the
+	// relay's Control sets it, or the command does, acting as the writer.
+	PSKKey []byte `json:"-"`
 }
 
 // An InviteRequest says how an invite's holder reaches the relay
@@ -144,8 +148,9 @@ func Do(ctx context.Context, w *Writer, req Request, now time.Time) Response {
 			var i *Invite
 			var secret [16]byte
 			if i, secret, err = AddInvite(st, arg(0), req.Invite.TTL, now); err == nil {
+				i.SetPSK(secret, req.PSKKey)
 				inv = tmpl
-				inv.ID, inv.Secret = i.ID, secret
+				inv.ID, inv.Secret, inv.PSK = i.ID, secret, i.HasPSK
 				out += fmt.Sprintf("invite %v for account %s, single use, expires %s\n", i.ID, arg(0), stamp(i.Expires))
 			}
 		case "revoke":
@@ -183,6 +188,9 @@ type Control struct {
 	// RelayKey is the running relay's static public key, which invites
 	// it hands out pin.
 	RelayKey []byte
+	// PSKKey is the running relay's psk_key, if it has one: its invites
+	// are version 2.
+	PSKKey []byte
 }
 
 func (c Control) socket() string { return filepath.Join(c.Dir, "control.sock") }
@@ -249,7 +257,7 @@ func (c Control) Serve(ctx context.Context, w *Writer) error {
 				json.NewEncoder(conn).Encode(Response{Error: "bad request: " + err.Error()})
 				return
 			}
-			req.RelayKey = c.RelayKey
+			req.RelayKey, req.PSKKey = c.RelayKey, c.PSKKey
 			json.NewEncoder(conn).Encode(Do(ctx, w, req, time.Now()))
 		}()
 	}

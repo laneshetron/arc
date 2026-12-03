@@ -184,6 +184,13 @@ func List(st *State) string {
 			if d.Key != nil {
 				key = fmt.Sprintf("key %x", d.Key[:8])
 			}
+			// Which devices still need re-enrolling before -require-psk
+			// (spec/psk-handshake.md §4.5).
+			if d.PSK {
+				key += ", psk"
+			} else {
+				key += ", no psk"
+			}
 			fmt.Fprintf(tw, "  %s%s\t%v\t%s, created %s\n", strings.Repeat("  ", len(d.Lineage)), d.Name, d.ID, key, stamp(d.Created))
 		}
 		for _, i := range st.Invites {
@@ -191,6 +198,9 @@ func List(st *State) string {
 				continue
 			}
 			state := "unredeemed, expires " + stamp(i.Expires)
+			if i.HasPSK {
+				state = "psk, " + state
+			}
 			if !i.Redeemed.IsZero() {
 				state = fmt.Sprintf("redeemed by %v", i.Redeemed)
 			}

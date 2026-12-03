@@ -350,6 +350,16 @@
       }
     },
     {
+      "name": "ENROLLED v2",
+      "type": 24,
+      "frame_hex": "18002fd1d2d3d4d5d6d7d8066c6170746f70707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+      "fields": {
+        "device_id_hex": "d1d2d3d4d5d6d7d8",
+        "name": "laptop",
+        "psk_hex": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f"
+      }
+    },
+    {
       "name": "INVITE_REQUEST",
       "type": 25,
       "frame_hex": "190008e1e2e3e4e5e6e7e8",
@@ -714,6 +724,10 @@
     {
       "name": "enrolled name invalid",
       "hex": "18000c000000000000000003612062"
+    },
+    {
+      "name": "enrolled truncated psk",
+      "hex": "18002e0000000000000000066c6170746f7000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "name": "invite_request wrong size",

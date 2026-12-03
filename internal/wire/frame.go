@@ -188,9 +188,13 @@ type DiagOpen struct {
 // Enrolled tells a client that enrolled with an invite the device it
 // became: its ID and the name the relay chose (§9.2). Relay to client
 // only, and only after an enrollment credential.
+//
+// In a version 2 session it also carries the device's PSK, which the
+// client uses for every handshake after (spec/psk-handshake.md §4.4).
 type Enrolled struct {
 	DeviceID [8]byte
 	Name     string
+	PSK      *[32]byte
 }
 
 // MaxDeviceName is the longest device name in ENROLLED.
@@ -510,7 +514,11 @@ func (o DiagOpen) appendValue(b []byte) []byte {
 func (e Enrolled) appendValue(b []byte) []byte {
 	b = append(b, e.DeviceID[:]...)
 	b = append(b, byte(len(e.Name)))
-	return append(b, e.Name...)
+	b = append(b, e.Name...)
+	if e.PSK != nil {
+		b = append(b, e.PSK[:]...)
+	}
+	return b
 }
 
 func (r InviteRequest) appendValue(b []byte) []byte { return append(b, r.RequestID[:]...) }
@@ -821,10 +829,20 @@ func parseValue(t FrameType, v []byte) (Frame, error) {
 		return o, nil
 
 	case FrameEnrolled:
-		if len(v) < 10 || int(v[8]) != len(v)-9 || len(v)-9 > MaxDeviceName {
+		// device_id[8] u8 len name [psk[32]]: the name's length says
+		// whether the PSK follows.
+		if len(v) < 10 {
 			return nil, errFrameSize
 		}
-		e := Enrolled{DeviceID: [8]byte(v[:8]), Name: string(v[9:])}
+		n := int(v[8])
+		if n == 0 || n > MaxDeviceName || (len(v) != 9+n && len(v) != 9+n+32) {
+			return nil, errFrameSize
+		}
+		e := Enrolled{DeviceID: [8]byte(v[:8]), Name: string(v[9 : 9+n])}
+		if len(v) == 9+n+32 {
+			psk := [32]byte(v[9+n:])
+			e.PSK = &psk
+		}
 		if !validDeviceName(e.Name) {
 			return nil, errEnrolledName
 		}

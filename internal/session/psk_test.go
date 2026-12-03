@@ -107,3 +107,25 @@ func TestPSKWrongKeyNeverEstablishes(t *testing.T) {
 		})
 	}
 }
+
+// TestRequirePSKDropsVersion1: with RequirePSK the relay answers only
+// version 2, and a version 1 client hears nothing at all.
+func TestRequirePSKDropsVersion1(t *testing.T) {
+	psk := crypto.PSK{1, 2, 3}
+	rc := pskRelayConfig(psk)
+	rc.RequirePSK = true
+	n := newNetwork(t, 703, rc, ClientConfig{})
+	answered := 0
+	n.tap = func(toRelay bool, d []byte) {
+		if !toRelay {
+			answered++
+		}
+	}
+	n.runFor(3 * time.Second)
+	if st := n.relay.Stats(); answered != 0 || st.Handshakes != 0 {
+		t.Errorf("version 1 client: relay answered %d, stats %+v", answered, st)
+	}
+
+	n = newNetwork(t, 704, rc, ClientConfig{PSK: &psk})
+	n.establish()
+}

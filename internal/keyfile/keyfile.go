@@ -67,6 +67,19 @@ func LoadOrCreateSecret(path string) ([32]byte, error) {
 	return Decode32(string(b))
 }
 
+// LoadSecret reads a base64 32-byte secret that must already exist.
+func LoadSecret(path string) ([32]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	s, err := Decode32(string(b))
+	if err != nil {
+		return s, fmt.Errorf("%s: %w", path, err)
+	}
+	return s, nil
+}
+
 // ReadLines returns the non-empty, non-comment lines of a file.
 func ReadLines(path string) ([]string, error) {
 	b, err := os.ReadFile(path)

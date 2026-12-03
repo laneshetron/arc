@@ -282,6 +282,9 @@ def build():
         ("DIAGNOSTICS_OPEN", F["DIAGNOSTICS_OPEN"], struct.pack("!I", 5), {"stream_id": 5}),
         ("ENROLLED", F["ENROLLED"], bytes.fromhex("d1d2d3d4d5d6d7d8") + bytes([6]) + b"laptop",
          {"device_id_hex": "d1d2d3d4d5d6d7d8", "name": "laptop"}),
+        # In a version 2 session, with the device PSK (psk-handshake.md section 4.4).
+        ("ENROLLED v2", F["ENROLLED"], bytes.fromhex("d1d2d3d4d5d6d7d8") + bytes([6]) + b"laptop" + bytes(range(0x70, 0x90)),
+         {"device_id_hex": "d1d2d3d4d5d6d7d8", "name": "laptop", "psk_hex": bytes(range(0x70, 0x90)).hex()}),
         ("INVITE_REQUEST", F["INVITE_REQUEST"], bytes.fromhex("e1e2e3e4e5e6e7e8"), {"request_id_hex": "e1e2e3e4e5e6e7e8"}),
         ("INVITE", F["INVITE"], bytes.fromhex("e1e2e3e4e5e6e7e8") + bytes([0]) + bytes.fromhex("f1f2f3f4f5f6f7f8") +
          bytes(range(0x10, 0x20)) + struct.pack("!I", 1_800_000_000),
@@ -431,6 +434,7 @@ def build():
         {"name": "enrolled name length mismatch", "hex": frame(0x18, bytes(8) + bytes([5]) + b"abc").hex()},
         {"name": "enrolled name too long", "hex": frame(0x18, bytes(8) + bytes([33]) + b"a" * 33).hex()},
         {"name": "enrolled name invalid", "hex": frame(0x18, bytes(8) + bytes([3]) + b"a b").hex()},
+        {"name": "enrolled truncated psk", "hex": frame(0x18, bytes(8) + bytes([6]) + b"laptop" + bytes(31)).hex()},
         {"name": "invite_request wrong size", "hex": frame(0x19, bytes(7)).hex()},
         {"name": "invite wrong size", "hex": frame(0x1A, bytes(36)).hex()},
         {"name": "invite_request zero request_id", "hex": frame(0x19, bytes(8)).hex()},
