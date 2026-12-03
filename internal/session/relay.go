@@ -57,7 +57,7 @@ type RelayConfig struct {
 	// LookupPSK enables version 2 handshakes (spec/psk-handshake.md §4.2);
 	// see crypto.RelayConfig. Without it the relay drops version 2 INITs
 	// unanswered, before any work, as it does an unknown version.
-	LookupPSK func(clientStatic []byte, id crypto.PSKID) (crypto.PSK, bool)
+	LookupPSK func(clientStatic []byte, id crypto.PSKID) (crypto.PSK, crypto.PSKOwner, bool)
 
 	// Cookies are required once this many handshakes are pending
 	// (default 64), or always if AlwaysRequireCookie is set (§9.3).

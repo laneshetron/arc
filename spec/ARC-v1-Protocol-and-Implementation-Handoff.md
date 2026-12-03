@@ -255,7 +255,7 @@ Plaintext = concatenated frame TLVs
 
 ### 9.1 Required cipher suite
 
-ARC/1 MUST use the established **`Noise_IK_25519_ChaChaPoly_SHA256`** handshake pattern for version 1, and **`Noise_IKpsk2_25519_ChaChaPoly_SHA256`** for version 2, whose pre-shared key keeps sessions confidential and both sides authenticated even if X25519 is broken (`psk-handshake.md`). The relay picks the PSK after reading message 1, from the client's static key and the `psk_id` it carries; the rest of this section applies to both versions.
+ARC/1 MUST use the established **`Noise_IK_25519_ChaChaPoly_SHA256`** handshake pattern for version 1, and **`Noise_IKpsk2_25519_ChaChaPoly_SHA256`** for version 2, whose pre-shared key keeps sessions confidential and both sides authenticated even if X25519 is broken (`psk-handshake.md`). The relay picks the PSK after reading message 1, from the client's static key and the `psk_id` it carries, and with it the session's owner, one device or one invite, which bounds what the session may authorize (`psk-handshake.md` §4.5); the rest of this section applies to both versions.
 
 Each relay has a persistent X25519 static key pair. A client MUST obtain the relay static public key from trusted configuration or another authenticated provisioning mechanism. IK requires the initiator to know the responder's static key, so the pin is **built into the handshake**: if the configured key is wrong, the relay cannot decrypt message 1 and the client cannot decrypt message 2. No separate "verify the pin" step exists for an implementation to forget.
 

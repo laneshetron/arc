@@ -70,7 +70,9 @@ func benchConfigs() map[string]struct {
 	client, _ := GenerateStaticKey(nil)
 	relay, _ := GenerateStaticKey(nil)
 	psk := PSK{1}
-	lookup := func([]byte, PSKID) (PSK, bool) { return psk, true }
+	lookup := func([]byte, PSKID) (PSK, PSKOwner, bool) {
+		return psk, PSKOwner{Kind: DeviceOwner, ID: [8]byte{1}}, true
+	}
 	return map[string]struct {
 		c ClientConfig
 		r RelayConfig

@@ -13,8 +13,8 @@ import (
 // under PSK ID zero (spec/psk-handshake.md §4.2).
 func pskRelayConfig(psk crypto.PSK) RelayConfig {
 	rc := defaultRelayConfig()
-	rc.LookupPSK = func(static []byte, id crypto.PSKID) (crypto.PSK, bool) {
-		return psk, id == crypto.PSKID{} && bytes.Equal(static, clientKey.Public)
+	rc.LookupPSK = func(static []byte, id crypto.PSKID) (crypto.PSK, crypto.PSKOwner, bool) {
+		return psk, crypto.PSKOwner{Kind: crypto.DeviceOwner, ID: [8]byte{1}}, id == crypto.PSKID{} && bytes.Equal(static, clientKey.Public)
 	}
 	return rc
 }
@@ -74,7 +74,9 @@ func TestPSKWrongKeyNeverEstablishes(t *testing.T) {
 		{"relay has another PSK", pskRelayConfig(crypto.PSK{2})},
 		{"relay has none for this client", func() RelayConfig {
 			rc := defaultRelayConfig()
-			rc.LookupPSK = func([]byte, crypto.PSKID) (crypto.PSK, bool) { return crypto.PSK{}, false }
+			rc.LookupPSK = func([]byte, crypto.PSKID) (crypto.PSK, crypto.PSKOwner, bool) {
+				return crypto.PSK{}, crypto.PSKOwner{}, false
+			}
 			return rc
 		}()},
 	} {

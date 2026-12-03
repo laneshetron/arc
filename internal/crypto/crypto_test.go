@@ -41,6 +41,10 @@ type fixtures struct {
 		InviteSecret string `json:"invite_secret_hex"`
 		EnrollPSK    string `json:"enroll_psk_hex"`
 		Wrap         string `json:"invite_psk_wrap_hex"`
+		KeyID        string `json:"psk_key_id_hex"`
+		RequestID    string `json:"request_id_hex"`
+		Gen          uint64 `json:"gen"`
+		MintedSecret string `json:"minted_invite_secret_hex"`
 	} `json:"psk_derivations"`
 	DataAEAD struct {
 		Key       string `json:"key_hex"`
@@ -150,8 +154,8 @@ func checkHandshakeVector(t *testing.T, f handshakeVector) {
 	if f.PSK != "" {
 		psk, id := PSK(unhex(t, f.PSK)), PSKID(unhex(t, f.PSKID))
 		cc.PSK, cc.PSKID = &psk, id
-		rc.LookupPSK = func(static []byte, got PSKID) (PSK, bool) {
-			return psk, got == id && bytes.Equal(static, clientStatic.Public)
+		rc.LookupPSK = func(static []byte, got PSKID) (PSK, PSKOwner, bool) {
+			return psk, PSKOwner{InviteOwner, id}, got == id && bytes.Equal(static, clientStatic.Public)
 		}
 	}
 	ch, err := NewClientHandshake(cc)
@@ -204,6 +208,57 @@ func TestPSKDerivationVectors(t *testing.T) {
 	if got := InvitePSKWrap(key, [8]byte(unhex(t, f.InviteID))); hex.EncodeToString(got[:]) != f.Wrap {
 		t.Errorf("InvitePSKWrap = %x", got)
 	}
+	if got := PSKKeyID(key); hex.EncodeToString(got[:]) != f.KeyID {
+		t.Errorf("PSKKeyID = %x", got)
+	}
+	got := MintedInviteSecret(key, [8]byte(unhex(t, f.DeviceID)), [8]byte(unhex(t, f.RequestID)), f.Gen)
+	if hex.EncodeToString(got[:]) != f.MintedSecret {
+		t.Errorf("MintedInviteSecret = %x", got)
+	}
+}
+
+// TestHandshakePSKOwner: the relay reports whose PSK keyed the session,
+// and refuses an owner its PSK ID cannot have: a device for an invite's
+// ID, an invite for the device ID, or another invite's ID.
+func TestHandshakePSKOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		id    PSKID
+		owner PSKOwner
+		ok    bool
+	}{
+		{"device", PSKID{}, PSKOwner{DeviceOwner, [8]byte{5}}, true},
+		{"invite", PSKID{1}, PSKOwner{InviteOwner, [8]byte{1}}, true},
+		{"device for an invite ID", PSKID{1}, PSKOwner{DeviceOwner, [8]byte{5}}, false},
+		{"invite for the device ID", PSKID{}, PSKOwner{InviteOwner, [8]byte{}}, false},
+		{"another invite", PSKID{1}, PSKOwner{InviteOwner, [8]byte{2}}, false},
+		{"no owner", PSKID{}, PSKOwner{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := GenerateStaticKey(nil)
+			relay, _ := GenerateStaticKey(nil)
+			psk := PSK{3}
+			ch, err := NewClientHandshake(ClientConfig{Static: client, RelayPublic: relay.Public, PSK: &psk, PSKID: tc.id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc := RelayConfig{Static: relay, LookupPSK: func([]byte, PSKID) (PSK, PSKOwner, bool) { return psk, tc.owner, true }}
+			init := ch.Init(nil)
+			rr, err := RespondHandshake(rc, &init, wire.CID{}, wire.Token{})
+			if !tc.ok {
+				if err == nil {
+					t.Fatalf("answered with owner %+v", rr.Owner)
+				}
+				return
+			}
+			if err != nil || rr.Owner != tc.owner {
+				t.Fatalf("owner %+v, %v; want %+v", rr.Owner, err, tc.owner)
+			}
+			if _, err := ch.Finish(&rr.Resp); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 // pskPair returns a version 2 client handshake under psk, and the PSK
@@ -217,8 +272,8 @@ func pskPair(t *testing.T, psk, relayPSK PSK) (*ClientHandshake, RelayConfig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ch, RelayConfig{Static: relay, LookupPSK: func(static []byte, got PSKID) (PSK, bool) {
-		return relayPSK, got == id && bytes.Equal(static, client.Public)
+	return ch, RelayConfig{Static: relay, LookupPSK: func(static []byte, got PSKID) (PSK, PSKOwner, bool) {
+		return relayPSK, PSKOwner{InviteOwner, id}, got == id && bytes.Equal(static, client.Public)
 	}}
 }
 
@@ -229,7 +284,7 @@ func TestHandshakePSK(t *testing.T) {
 		t.Fatalf("INIT version %d, %d bytes", init.Version, len(init.Append(nil)))
 	}
 	rr, err := RespondHandshake(rc, &init, wire.CID{7}, wire.Token{8})
-	if err != nil || rr.Decoy || rr.Version != wire.Version2 || rr.PSKID != (PSKID{1}) {
+	if err != nil || rr.Decoy || rr.Version != wire.Version2 || rr.PSKID != (PSKID{1}) || rr.Owner != (PSKOwner{InviteOwner, [8]byte{1}}) {
 		t.Fatalf("relay: %+v, %v", rr, err)
 	}
 	cr, err := ch.Finish(&rr.Resp)
@@ -272,13 +327,13 @@ func TestHandshakeWrongPSK(t *testing.T) {
 func TestHandshakeUnknownPSKIsADecoy(t *testing.T) {
 	ch, rc := pskPair(t, PSK{7}, PSK{7})
 	lookup := rc.LookupPSK
-	rc.LookupPSK = func(static []byte, id PSKID) (PSK, bool) {
-		psk, _ := lookup(static, id)
-		return psk, false // found nothing, though psk is the client's
+	rc.LookupPSK = func(static []byte, id PSKID) (PSK, PSKOwner, bool) {
+		psk, owner, _ := lookup(static, id)
+		return psk, owner, false // found nothing, though psk is the client's
 	}
 	init := ch.Init(nil)
 	rr, err := RespondHandshake(rc, &init, wire.CID{}, wire.Token{})
-	if err != nil || !rr.Decoy {
+	if err != nil || !rr.Decoy || rr.Owner != (PSKOwner{}) {
 		t.Fatalf("decoy: %+v, %v", rr, err)
 	}
 	if _, err := ch.Finish(&rr.Resp); err == nil {

@@ -10,6 +10,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
 
@@ -65,6 +66,38 @@ func EnrollPSK(inviteSecret []byte) PSK {
 // store it in the invite's record (§4.3).
 func InvitePSKWrap(pskKey []byte, inviteID [8]byte) [32]byte {
 	return hmacSum(pskKey, []byte("ARC/1 invite psk wrap"), inviteID[:])
+}
+
+// PSKKeyID identifies a psk_key without revealing it: the accounts store
+// records it, so a relay with another key refuses the store's version 2
+// records instead of silently failing them (§4.3).
+func PSKKeyID(pskKey []byte) [8]byte {
+	h := hmacSum(pskKey, []byte("ARC/1 psk key id"))
+	return [8]byte(h[:8])
+}
+
+// MintedInviteSecret is the 32-byte secret of a version 2 invite a device
+// minted, derived from psk_key so that a repeat of the request recomputes
+// it (§4.1).
+func MintedInviteSecret(pskKey []byte, deviceID, requestID [8]byte, gen uint64) [32]byte {
+	return hmacSum(pskKey, []byte("ARC/1 minted invite secret"), deviceID[:], requestID[:], binary.BigEndian.AppendUint64(nil, gen))
+}
+
+// PSKKind says what a version 2 session's PSK belongs to.
+type PSKKind uint8
+
+const (
+	NoOwner     PSKKind = iota // version 1, or a decoy
+	DeviceOwner                // a device's PSK: psk_id zero
+	InviteOwner                // an invite's enroll PSK: psk_id the invite's ID
+)
+
+// A PSKOwner is the one device or invite whose PSK keyed a version 2
+// session. The session authorizes only what that owner may do
+// (spec/psk-handshake.md §4.5); its version alone authorizes nothing.
+type PSKOwner struct {
+	Kind PSKKind
+	ID   [8]byte // the device's ID, or the invite's
 }
 
 func hmacSum(key []byte, parts ...[]byte) (out [32]byte) {
@@ -214,14 +247,18 @@ type RelayConfig struct {
 	// LookupPSK finds the PSK a version 2 handshake names, once message 1
 	// has given the client's static key and the PSK ID. Without it the
 	// relay refuses version 2 (ErrVersion), as a relay that predates it
-	// would.
-	LookupPSK func(clientStatic []byte, id PSKID) (PSK, bool)
+	// would. With the PSK it returns its owner: for a zero ID a device,
+	// otherwise the invite the ID names.
+	LookupPSK func(clientStatic []byte, id PSKID) (PSK, PSKOwner, bool)
 }
 
 // ErrVersion is returned for an unknown version, or for version 2 at a
 // relay that has no PSKs (no RelayConfig.LookupPSK). The caller drops the
 // INIT silently.
 var ErrVersion = errors.New("crypto: handshake version not enabled")
+
+// errOwner: LookupPSK named an owner the PSK ID cannot have.
+var errOwner = errors.New("crypto: PSK owner does not match its PSK ID")
 
 // RelayResult is the outcome of answering a HANDSHAKE_INIT.
 type RelayResult struct {
@@ -233,10 +270,12 @@ type RelayResult struct {
 	// it: the response was made under a random PSK instead, so that no
 	// one can complete the session, and an unauthenticated prober cannot
 	// tell an unknown device or invite from a known one by whether the
-	// relay answers (spec/psk-handshake.md §4.2).
+	// relay answers (spec/psk-handshake.md §4.2). Owner is whose PSK
+	// keyed the session; it is NoOwner for version 1 and for a decoy.
 	Version uint8
 	PSKID   PSKID
 	Decoy   bool
+	Owner   PSKOwner
 }
 
 // RespondHandshake processes a HANDSHAKE_INIT and produces the
@@ -274,12 +313,19 @@ func RespondHandshake(cfg RelayConfig, init *wire.HandshakeInit, relayCID wire.C
 			return res, errPayload
 		}
 		res.PSKID = PSKID(payload)
-		psk, ok := cfg.LookupPSK(hs.PeerStatic(), res.PSKID)
-		if !ok {
+		psk, owner, ok := cfg.LookupPSK(hs.PeerStatic(), res.PSKID)
+		switch {
+		case !ok:
 			res.Decoy = true
 			if _, err := io.ReadFull(r, psk[:]); err != nil {
 				return res, err
 			}
+		case res.PSKID == PSKID{} && owner.Kind == DeviceOwner,
+			res.PSKID != PSKID{} && owner.Kind == InviteOwner && owner.ID == res.PSKID:
+			res.Owner = owner
+		default:
+			clear(psk[:])
+			return res, errOwner
 		}
 		err := hs.SetPresharedKey(psk[:])
 		clear(psk[:])

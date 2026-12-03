@@ -23,14 +23,18 @@
     "device_id_hex": "d1d2d3d4d5d6d7d8",
     "device_psk_hex": "3164f820465720ac59d9f52749edf52376e99095777bc72e210af813efa39cc8",
     "invite_id_hex": "e1e2e3e4e5e6e7e8",
-    "invite_secret_hex": "606162636465666768696a6b6c6d6e6f",
-    "enroll_psk_hex": "6d45cad3760da2ce94c8683a3ba4f58d4f68774bb82c3bfdb581946cd13f28ea",
+    "invite_secret_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "enroll_psk_hex": "b6024616305b6643eddddacf26399c408063d4ad1436cea8a20c78210620b23e",
     "invite_psk_wrap_hex": "6d8c1c3739bab88ca64e1d4588135cfc5df4eed9ae820e721e26b6d4197aafa7",
-    "invite_psk_wrapped_hex": "00c9d6e44fb71a423286757fb3b7a971129c999216ae358faba722b8c845874d"
+    "invite_psk_wrapped_hex": "db8e5a2109e1decf4b93c78aae2ac0bcdd973a74bab4c0dabc2acef51f5a1d99",
+    "psk_key_id_hex": "c123ead8a97e57ff",
+    "request_id_hex": "f1f2f3f4f5f6f7f8",
+    "gen": 7,
+    "minted_invite_secret_hex": "bf7c9bc7bdc09d82ab82c6b5f579954aad705d7d858e073f27151c98f6663df3"
   },
   "handshake_ikpsk2": {
     "pattern": "Noise_IKpsk2_25519_ChaChaPoly_SHA256",
-    "psk_hex": "6d45cad3760da2ce94c8683a3ba4f58d4f68774bb82c3bfdb581946cd13f28ea",
+    "psk_hex": "b6024616305b6643eddddacf26399c408063d4ad1436cea8a20c78210620b23e",
     "psk_id_hex": "e1e2e3e4e5e6e7e8",
     "client_static_private_hex": "1111111111111111111111111111111111111111111111111111111111111111",
     "client_static_public_hex": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
@@ -41,9 +45,9 @@
     "prologue_hex": "4152432f3102c1c2c3c4c5c6c7c8",
     "msg2_payload_hex": "a1a2a3a4a5a6a7a8303132333435363738393a3b3c3d3e3f",
     "handshake_init_hex": "0102c1c2c3c4c5c6c7c8000000000000000000000000000000000faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f205156c495be4bebdeef78b586df34c1d534ed3e55c51732d85c86d61168dc533e3fa0b55effe13bbfd30b6d0de6e35983de87fb5ebd9e4acd11ca1062592b9e3cdafcdc4cc418458c",
-    "handshake_resp_hex": "02c1c2c3c4c5c6c7c8ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b6f4fa30ea04452ff009187eb40d6ab4cfbd8ee66f6c2f12b86d362501da697de9dca0e5ac194bb08",
-    "client_to_relay_key_hex": "09854d819ef18b4c76dcc824cb3be2a71f7314c55e25ad91ea60da26cd0c4375",
-    "relay_to_client_key_hex": "87474fd4c25f0712c9aa9e313e8d427297042b1a278a2073224a6e67174c0827"
+    "handshake_resp_hex": "02c1c2c3c4c5c6c7c8ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6bdaaccf251b43c64171acf95d0b3ba2a76075eea0634deb091f73b798bd588a929d1d4266ff225ac9",
+    "client_to_relay_key_hex": "7c9e053bc0dcef007d5fbc24919b2d54b0a0d14464c3bc6a66702708dd2b8047",
+    "relay_to_client_key_hex": "ad3c05b20457da194480b6ff31782ee4dddecfc613379b8f1a3b349ff10a183a"
   },
   "packets": {
     "handshake_init": {

@@ -82,8 +82,10 @@ Other bits are sent as zero and ignored on receipt.
 | Handshake, version 1 | `Noise_IK_25519_ChaChaPoly_SHA256` |
 | Handshake, version 2 | `Noise_IKpsk2_25519_ChaChaPoly_SHA256`; message 1 payload `psk_id[8]` (`psk-handshake.md` §4.2) |
 | Device PSK | `HMAC-SHA256(psk_key, "ARC/1 device psk" ‖ device_id)` |
-| Enrollment PSK | `HMAC-SHA256(invite_secret, "ARC/1 enroll psk")` |
+| Enrollment PSK | `HMAC-SHA256(invite_secret, "ARC/1 enroll psk")`; a version 2 invite's secret is 32 bytes |
 | Invite PSK wrap | `HMAC-SHA256(psk_key, "ARC/1 invite psk wrap" ‖ invite_id)`, XORed with the enrollment PSK in the invite record |
+| PSK key ID | `HMAC-SHA256(psk_key, "ARC/1 psk key id")[0:8]`, in the accounts store's header |
+| Minted version 2 invite secret | `HMAC-SHA256(psk_key, "ARC/1 minted invite secret" ‖ device_id ‖ request_id ‖ u64 gen)` |
 | Prologue | `"ARC/1" ‖ version ‖ sender_cid` |
 | DATA nonce | `u32_be(path_id) ‖ u64_le(packet_number)` |
 | DATA AAD | the 18 header bytes |

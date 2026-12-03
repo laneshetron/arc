@@ -108,9 +108,11 @@ def hmac_sha256(key, msg):
 def psk_derivations():
     """spec/psk-handshake.md section 4.1."""
     psk_key, device_id = bytes(range(0x50, 0x70)), bytes.fromhex("d1d2d3d4d5d6d7d8")
-    invite_id, secret = bytes.fromhex("e1e2e3e4e5e6e7e8"), bytes(range(0x60, 0x70))
+    # A version 2 invite's secret is 32 bytes.
+    invite_id, secret = bytes.fromhex("e1e2e3e4e5e6e7e8"), bytes(range(0x60, 0x80))
     enroll = hmac_sha256(secret, b"ARC/1 enroll psk")
     wrap = hmac_sha256(psk_key, b"ARC/1 invite psk wrap" + invite_id)
+    request_id, gen = bytes.fromhex("f1f2f3f4f5f6f7f8"), 7
     return {
         "psk_key_hex": psk_key.hex(),
         "device_id_hex": device_id.hex(),
@@ -120,6 +122,11 @@ def psk_derivations():
         "enroll_psk_hex": enroll.hex(),
         "invite_psk_wrap_hex": wrap.hex(),
         "invite_psk_wrapped_hex": bytes(a ^ b for a, b in zip(enroll, wrap)).hex(),
+        "psk_key_id_hex": hmac_sha256(psk_key, b"ARC/1 psk key id")[:8].hex(),
+        "request_id_hex": request_id.hex(),
+        "gen": gen,
+        "minted_invite_secret_hex": hmac_sha256(
+            psk_key, b"ARC/1 minted invite secret" + device_id + request_id + gen.to_bytes(8, "big")).hex(),
     }
 
 
