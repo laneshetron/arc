@@ -48,7 +48,7 @@ func PeekType(b []byte) (PacketType, error) {
 	var ok bool
 	switch t {
 	case TypeHandshakeInit:
-		ok = len(b) == HandshakeInitLen
+		ok = len(b) == HandshakeInitLen || len(b) == HandshakeInit2Len
 	case TypeHandshakeResp:
 		ok = len(b) == HandshakeRespLen
 	case TypeCookieReply:
@@ -79,12 +79,24 @@ func expectType(b []byte, want PacketType) error {
 	return nil
 }
 
-// HandshakeInit is the client's first handshake packet (§8.1).
+// HandshakeInit is the client's first handshake packet (§8.1). Its Noise
+// message is longer in version 2 (spec/psk-handshake.md §4.2); NoiseMsg1
+// holds the longest, and Msg1 returns the part the version uses.
 type HandshakeInit struct {
 	Version   uint8
 	SenderCID CID
 	Cookie    [CookieLen]byte
-	NoiseMsg1 [NoiseMsg1Len]byte
+	NoiseMsg1 [NoiseMsg1V2Len]byte
+}
+
+// Msg1 returns the Noise message 1 bytes for the packet's version.
+func (p *HandshakeInit) Msg1() []byte { return p.NoiseMsg1[:noiseMsg1Len(p.Version)] }
+
+func noiseMsg1Len(version uint8) int {
+	if version == Version2 {
+		return NoiseMsg1V2Len
+	}
+	return NoiseMsg1Len
 }
 
 func ParseHandshakeInit(b []byte) (HandshakeInit, error) {
@@ -92,8 +104,15 @@ func ParseHandshakeInit(b []byte) (HandshakeInit, error) {
 	if err := expectType(b, TypeHandshakeInit); err != nil {
 		return p, err
 	}
-	if b[1] != Version1 {
+	switch b[1] {
+	case Version1, Version2:
+	default:
 		return p, errUnknownVersion
+	}
+	// The size must be the one this version has: a version 1 INIT padded
+	// to version 2's size, or the reverse, is malformed.
+	if len(b) != 26+noiseMsg1Len(b[1]) {
+		return p, errPacketLen
 	}
 	p.Version = b[1]
 	copy(p.SenderCID[:], b[2:10])
@@ -106,7 +125,7 @@ func (p *HandshakeInit) Append(b []byte) []byte {
 	b = append(b, byte(TypeHandshakeInit), p.Version)
 	b = append(b, p.SenderCID[:]...)
 	b = append(b, p.Cookie[:]...)
-	return append(b, p.NoiseMsg1[:]...)
+	return append(b, p.Msg1()...)
 }
 
 // Prologue returns the Noise prologue for this handshake (§9.1).

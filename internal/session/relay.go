@@ -54,6 +54,10 @@ type RelayConfig struct {
 	Static      crypto.StaticKey
 	ResetSecret [32]byte // persist across restarts (§14.7)
 	Authorize   Authorizer
+	// LookupPSK enables version 2 handshakes (spec/psk-handshake.md §4.2);
+	// see crypto.RelayConfig. Without it the relay drops version 2 INITs
+	// unanswered, before any work, as it does an unknown version.
+	LookupPSK func(clientStatic []byte, id crypto.PSKID) (crypto.PSK, crypto.PSKOwner, bool)
 
 	// Cookies are required once this many handshakes are pending
 	// (default 64), or always if AlwaysRequireCookie is set (§9.3).
@@ -171,7 +175,8 @@ type RelayStats struct {
 type initKey struct {
 	addr netip.AddrPort
 	cid  wire.CID
-	msg1 [wire.NoiseMsg1Len]byte
+	msg1 [wire.NoiseMsg1V2Len]byte // version 1 INITs leave the tail zero
+	v    uint8
 }
 
 // Relay terminates ARC sessions arriving on its carriers. It is not safe
@@ -291,7 +296,10 @@ func (r *Relay) handleInit(now time.Time, from netip.AddrPort, b []byte) {
 	if err != nil {
 		return
 	}
-	key := initKey{addr: from, cid: init.SenderCID, msg1: init.NoiseMsg1}
+	if init.Version == wire.Version2 && r.cfg.LookupPSK == nil {
+		return
+	}
+	key := initKey{addr: from, cid: init.SenderCID, msg1: init.NoiseMsg1, v: init.Version}
 	if s := r.inits[key]; s != nil {
 		// A retransmitted INIT: resend the cached response without new DH.
 		r.stats.RespRetransmits++
@@ -327,7 +335,7 @@ func (r *Relay) handleInit(now time.Time, from netip.AddrPort, b []byte) {
 		return
 	}
 	r.stats.Handshakes++
-	res, err := crypto.RespondHandshake(crypto.RelayConfig{Static: r.cfg.Static, Rand: r.cfg.Rand},
+	res, err := crypto.RespondHandshake(crypto.RelayConfig{Static: r.cfg.Static, Rand: r.cfg.Rand, LookupPSK: r.cfg.LookupPSK},
 		&init, relayCID, crypto.ResetToken(r.cfg.ResetSecret, relayCID))
 	if err != nil {
 		r.stats.HandshakeFailures++
