@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -46,7 +47,7 @@ func newMintFixture(t *testing.T) *mintFixture {
 func (f *mintFixture) ask(id [8]byte) wire.Invite {
 	f.t.Helper()
 	for range 500 {
-		if a, ok := f.g.mint(f.addr, nil, wire.InviteRequest{RequestID: id}); ok {
+		if a, ok := f.g.mint(f.addr, nil, v1(f.key), wire.InviteRequest{RequestID: id}); ok {
 			return a
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -59,7 +60,7 @@ func TestMint(t *testing.T) {
 	f := newMintFixture(t)
 	req := [8]byte{1}
 	// The first request starts the commit and is left unanswered.
-	if a, ok := f.g.mint(f.addr, nil, wire.InviteRequest{RequestID: req}); ok {
+	if a, ok := f.g.mint(f.addr, nil, v1(f.key), wire.InviteRequest{RequestID: req}); ok {
 		t.Fatalf("answered before the commit: %+v", a)
 	}
 	a := f.ask(req)
@@ -70,7 +71,7 @@ func TestMint(t *testing.T) {
 		t.Fatalf("the answer is not the stored invite: %v", err)
 	}
 	// Repeated, the same invite.
-	if again := f.ask(req); again != a {
+	if again := f.ask(req); !reflect.DeepEqual(again, a) {
 		t.Errorf("repeat: %+v, want %+v", again, a)
 	}
 	// Past its expiry, the repeat is refused.
@@ -91,11 +92,11 @@ func TestMintOnePerDevice(t *testing.T) {
 		once.Do(func() { <-release })
 		return commit(ctx, fn)
 	}
-	if _, ok := f.g.mint(f.addr, nil, wire.InviteRequest{RequestID: [8]byte{1}}); ok {
+	if _, ok := f.g.mint(f.addr, nil, v1(f.key), wire.InviteRequest{RequestID: [8]byte{1}}); ok {
 		t.Fatal("first request answered at once")
 	}
 	for n := range 100 {
-		if _, ok := f.g.mint(f.addr, nil, wire.InviteRequest{RequestID: [8]byte{2, byte(n)}}); ok {
+		if _, ok := f.g.mint(f.addr, nil, v1(f.key), wire.InviteRequest{RequestID: [8]byte{2, byte(n)}}); ok {
 			t.Fatal("a second request answered while the first commits")
 		}
 	}
@@ -135,7 +136,7 @@ func TestMintStoreDown(t *testing.T) {
 		return commit(ctx, fn)
 	}
 	for range 50 {
-		if a, ok := f.g.mint(f.addr, nil, wire.InviteRequest{RequestID: [8]byte{1}}); ok {
+		if a, ok := f.g.mint(f.addr, nil, v1(f.key), wire.InviteRequest{RequestID: [8]byte{1}}); ok {
 			t.Fatalf("answered with the store down: %+v", a)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -230,7 +231,7 @@ func TestMintAuditIndeterminate(t *testing.T) {
 		}
 		return err
 	}
-	if _, ok := f.g.mint(f.addr, nil, wire.InviteRequest{RequestID: [8]byte{1}}); ok {
+	if _, ok := f.g.mint(f.addr, nil, v1(f.key), wire.InviteRequest{RequestID: [8]byte{1}}); ok {
 		t.Fatal("answered before the commit")
 	}
 	for done := false; !done; time.Sleep(5 * time.Millisecond) {

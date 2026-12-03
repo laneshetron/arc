@@ -309,7 +309,10 @@ Client                                          Relay
 
 ```text
 "\x00ARC-ENROLL1" || invite_id[8] || secret[16] || u8 len || token || u8 len || device_name
+"\x00ARC-ENROLL2" || invite_id[8] || secret[32] || u8 len || token || u8 len || device_name
 ```
+
+The second form redeems a version 2 invite, whose secret is 32 bytes, and only in a version 2 session that invite's own PSK keyed (`psk-handshake.md` §4.4–4.5).
 
 - Tokens are printable ASCII, so the leading zero byte tells the two apart. A token registered by enrollment authenticates only a handshake from the static key it enrolled with.
 - An unknown invite or wrong secret is `AUTH_FAILED`, like a wrong token. An invite another device redeemed is `INVITE_USED`, and one past its expiry `INVITE_EXPIRED`, in both `AUTH_RESULT.status` and `CLOSE`. An account at its device cap is `CAPACITY`.
@@ -394,7 +397,7 @@ frame_value:  frame_length bytes
 | `17` | `DIAGNOSTICS_OPEN` | 4 bytes: `stream_id:u32` (§11.4) | Client → relay, if negotiated | Yes |
 | `18` | `ENROLLED` | `device_id:8B; len:u8; name` (name 1–32 bytes of letters, digits, `.`, `_`, `-`; §9.2) | Relay → client, only after an enrollment credential | Yes |
 | `19` | `INVITE_REQUEST` | 8 bytes: `request_id:8B` (below) | Client → relay, with features bit 4 | Yes |
-| `1A` | `INVITE` | 37 bytes: `request_id:8B; status:u8; invite_id:8B; secret:16B; expires:u32` (below) | Relay → client, answering `INVITE_REQUEST` | Yes |
+| `1A` | `INVITE` | 37 bytes: `request_id:8B; status:u8; invite_id:8B; secret:16B; expires:u32` (below), or 53 with a version 2 invite's 32-byte secret (`psk-handshake.md` §4.4) | Relay → client, answering `INVITE_REQUEST` | Yes |
 | `1B` | `DEVICES_REQUEST` | 8 bytes: `request_id:8B` (below) | Client → relay, with features bit 5 | Yes |
 | `1C` | `DEVICES` | `request_id:8B; status:u8; n:u8;` n × `device_id:8B; parent:8B; created:u32; last_seen:u32; key:8B; len:u8; name` (below) | Relay → client, answering `DEVICES_REQUEST` | Yes |
 | `1D` | `REVOKE_REQUEST` | 17 bytes: `request_id:8B; device_id:8B; flags:u8` (below) | Client → relay, with features bit 5 | Yes |

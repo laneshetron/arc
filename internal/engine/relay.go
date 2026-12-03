@@ -98,6 +98,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		attempts = NewAttemptLog(log)
 	}
 	cfg.Session.Authorize = cfg.Gateway.AuthorizeSession
+	if cfg.Gateway.HasPSKs() {
+		cfg.Session.LookupPSK = cfg.Gateway.LookupPSK
+	}
 	cfg.Session.Invites = cfg.Gateway.MintInvite
 	cfg.Session.Devices, cfg.Session.Revoke = cfg.Gateway.ListDevices, cfg.Gateway.RevokeDevice
 	cfg.Session.Diagnostics = cfg.Diagnostics != nil

@@ -38,7 +38,7 @@ func TestRevokeFromAnotherDevice(t *testing.T) {
 			return err
 		}
 		for _, name := range []string{"laptop", "desktop"} {
-			i, secret, err := accounts.AddInvite(st, "alexei", time.Hour, enrolled)
+			i, secret, err := accounts.AddInvite(st, "alexei", time.Hour, enrolled, nil)
 			if err != nil {
 				return err
 			}

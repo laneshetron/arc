@@ -40,9 +40,30 @@ type Invite struct {
 	FrontPort   uint16
 	RelayKey    [32]byte // the relay's static public key, pinned
 	ID          [8]byte
-	Secret      [16]byte
+	Secret      []byte // SecretLen(PSK) bytes
 	Fingerprint string // the -tls-fingerprint choice, or ""
 	ServerName  string // TLS: the cover host; front: the front's own domain
+	// PSK marks a version 2 invite: its relay holds the invite's enroll
+	// PSK, and enrollment runs the version 2 handshake under it
+	// (spec/psk-handshake.md §4.4). Its secret is 32 bytes; the rest of
+	// the layout is the same.
+	PSK bool
+}
+
+// SecretLen is the length of an invite's secret: 32 bytes for a version 2
+// invite (spec/psk-handshake.md §4.1), 16 for version 1.
+func SecretLen(psk bool) int {
+	if psk {
+		return 32
+	}
+	return 16
+}
+
+// SetSecret sets v's secret, and its version from the secret's length: a
+// 32-byte secret is a version 2 invite's (spec/psk-handshake.md §4.4), as
+// the relay's INVITE frame says by its length.
+func (v *Invite) SetSecret(secret []byte) {
+	v.Secret, v.PSK = bytes.Clone(secret), len(secret) == SecretLen(true)
 }
 
 // Validate checks the rules both sides apply (§3.3).
@@ -58,6 +79,8 @@ func (v *Invite) Validate() error {
 		return errors.New("invite: server name too long")
 	case !v.Addr.IsValid() || v.Addr.Zone() != "":
 		return errors.New("invite: no relay address")
+	case len(v.Secret) != SecretLen(v.PSK):
+		return errors.New("invite: secret of the wrong length for its version")
 	case v.Carriers&CarrierUDP != 0 && v.UDPPort == 0,
 		v.Carriers&CarrierTLS != 0 && v.TLSPort == 0,
 		v.Carriers&CarrierFront != 0 && v.FrontPort == 0:
@@ -83,7 +106,11 @@ func (v *Invite) String() string {
 	if err := v.Validate(); err != nil {
 		panic(err)
 	}
-	b := []byte{1, v.Carriers}
+	version := byte(1)
+	if v.PSK {
+		version = 2
+	}
+	b := []byte{version, v.Carriers}
 	if a := v.Addr.Unmap(); a.Is4() {
 		b = append(b, 4)
 		b = append(b, a.AsSlice()...)
@@ -101,7 +128,7 @@ func (v *Invite) String() string {
 	}
 	b = append(b, v.RelayKey[:]...)
 	b = append(b, v.ID[:]...)
-	b = append(b, v.Secret[:]...)
+	b = append(b, v.Secret...)
 	b = append(b, byte(fingerprintNumber(v.Fingerprint)), byte(len(v.ServerName)))
 	b = append(b, v.ServerName...)
 	b = binary.BigEndian.AppendUint16(b, crc16(b))
@@ -122,10 +149,11 @@ func Parse(s string) (*Invite, error) {
 		return nil, errors.New("invite: checksum mismatch (mistyped or truncated?)")
 	}
 	r := reader{b: b[:len(b)-2]}
-	if r.u8() != 1 {
+	version := r.u8()
+	if version != 1 && version != 2 {
 		return nil, errors.New("invite: unsupported version")
 	}
-	v := &Invite{Carriers: r.u8()}
+	v := &Invite{Carriers: r.u8(), PSK: version == 2}
 	switch r.u8() {
 	case 4:
 		v.Addr = netip.AddrFrom4([4]byte(r.bytes(4)))
@@ -145,7 +173,7 @@ func Parse(s string) (*Invite, error) {
 	}
 	copy(v.RelayKey[:], r.bytes(32))
 	copy(v.ID[:], r.bytes(8))
-	copy(v.Secret[:], r.bytes(16))
+	v.Secret = bytes.Clone(r.bytes(SecretLen(v.PSK)))
 	fp := int(r.u8())
 	v.ServerName = string(r.bytes(int(r.u8())))
 	if r.err || len(r.b) != 0 {
@@ -203,9 +231,14 @@ func NewToken() []byte {
 	return []byte(base64.RawURLEncoding.EncodeToString(b[:]))
 }
 
-// enrollMagic begins an enrollment credential. Its leading zero byte
-// cannot begin a token, which is printable ASCII.
-const enrollMagic = "\x00ARC-ENROLL1"
+// enrollMagic begins an enrollment credential, and enrollMagic2 one for
+// a version 2 invite, whose secret is 32 bytes (spec/psk-handshake.md
+// §4.4). Their leading zero byte cannot begin a token, which is printable
+// ASCII.
+const (
+	enrollMagic  = "\x00ARC-ENROLL1"
+	enrollMagic2 = "\x00ARC-ENROLL2"
+)
 
 // MaxDeviceName is the longest device name.
 const MaxDeviceName = 32
@@ -215,15 +248,20 @@ const MaxDeviceName = 32
 // proposes for the device.
 type Enrollment struct {
 	ID     [8]byte
-	Secret [16]byte
+	Secret []byte // 16 bytes, or 32 for a version 2 invite
 	Token  []byte
 	Name   string
 }
 
-// Credential encodes e as an AUTH credential.
+// Credential encodes e as an AUTH credential: the version 2 form if its
+// secret is 32 bytes.
 func (e *Enrollment) Credential() []byte {
-	b := append([]byte(enrollMagic), e.ID[:]...)
-	b = append(b, e.Secret[:]...)
+	magic := enrollMagic
+	if len(e.Secret) == SecretLen(true) {
+		magic = enrollMagic2
+	}
+	b := append([]byte(magic), e.ID[:]...)
+	b = append(b, e.Secret...)
 	b = append(b, byte(len(e.Token)))
 	b = append(b, e.Token...)
 	b = append(b, byte(len(e.Name)))
@@ -231,7 +269,9 @@ func (e *Enrollment) Credential() []byte {
 }
 
 // IsEnrollment reports whether an AUTH credential is an enrollment.
-func IsEnrollment(credential []byte) bool { return bytes.HasPrefix(credential, []byte(enrollMagic)) }
+func IsEnrollment(credential []byte) bool {
+	return bytes.HasPrefix(credential, []byte(enrollMagic)) || bytes.HasPrefix(credential, []byte(enrollMagic2))
+}
 
 // ParseEnrollment decodes an enrollment credential. It checks the
 // layout only; the token's and name's syntax are the relay's to judge.
@@ -242,7 +282,7 @@ func ParseEnrollment(credential []byte) (*Enrollment, error) {
 	r := reader{b: credential[len(enrollMagic):]}
 	e := &Enrollment{}
 	copy(e.ID[:], r.bytes(8))
-	copy(e.Secret[:], r.bytes(16))
+	e.Secret = bytes.Clone(r.bytes(SecretLen(bytes.HasPrefix(credential, []byte(enrollMagic2)))))
 	e.Token = bytes.Clone(r.bytes(int(r.u8())))
 	e.Name = string(r.bytes(int(r.u8())))
 	if r.err || len(r.b) != 0 || len(e.Token) == 0 || len(e.Name) > MaxDeviceName {

@@ -15,7 +15,7 @@ func TestPendingAuthAndEnrolled(t *testing.T) {
 	calls := 0
 	enrolled := &wire.Enrolled{DeviceID: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, Name: "laptop"}
 	rc := defaultRelayConfig()
-	rc.Authorize = func(c, k []byte, prior *wire.AuthResult) (Authorization, error) {
+	rc.Authorize = func(c []byte, k Peer, prior *wire.AuthResult) (Authorization, error) {
 		calls++
 		if calls < 3 {
 			return Authorization{}, ErrAuthPending
@@ -59,7 +59,7 @@ func TestInviteRefusals(t *testing.T) {
 		want error
 	}{{wire.CodeInviteUsed, ErrInviteUsed}, {wire.CodeInviteExpired, ErrInviteExpired}} {
 		rc := defaultRelayConfig()
-		rc.Authorize = func([]byte, []byte, *wire.AuthResult) (Authorization, error) {
+		rc.Authorize = func([]byte, Peer, *wire.AuthResult) (Authorization, error) {
 			return Authorization{}, &AuthError{Code: tc.code, Err: errors.New("refused")}
 		}
 		n := newNetwork(t, 402, rc, ClientConfig{})

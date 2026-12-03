@@ -80,6 +80,10 @@ type Device struct {
 	Lineage   []ID     // oldest first, ending with its minter
 	Via       ID       // the invite it enrolled with, for audit
 	Created   time.Time
+	// PSK: the device enrolled through a version 2 invite, so it holds
+	// a device PSK and authenticates only in version 2 sessions
+	// (spec/psk-handshake.md §4.4–4.5). Its PSK is derived, not stored.
+	PSK bool
 }
 
 // record is the device's line in the file.
@@ -94,6 +98,9 @@ func (d *Device) record() string {
 		fmt.Fprintf(&b, " via=%v", d.Via)
 	}
 	fmt.Fprintf(&b, " created=%s", stamp(d.Created))
+	if d.PSK {
+		b.WriteString(" psk")
+	}
 	return b.String()
 }
 
@@ -124,6 +131,10 @@ type Invite struct {
 	Request    ID // the minting request, with By
 	Gen        uint64
 	Redeemed   ID // the device it enrolled
+	// WrappedPSK, if HasPSK, is the invite's enroll PSK XOR the relay's
+	// wrap for its ID (spec/psk-handshake.md §4.3): a version 2 invite.
+	WrappedPSK [32]byte
+	HasPSK     bool
 }
 
 // A Tombstone remembers a revoked device until Until.
@@ -151,15 +162,18 @@ func (l Lease) Held(t time.Time) bool { return l.Holder != "" && t.Before(l.Expi
 type State struct {
 	Generation uint64
 	Lease      Lease
-	Accounts   []*Account
-	Devices    []*Device
-	Invites    []*Invite
-	Revoked    []*Tombstone
+	// PSKKeyID identifies the psk_key the store's version 2 records
+	// belong to, once it has any (spec/psk-handshake.md §4.3).
+	PSKKeyID [8]byte
+	Accounts []*Account
+	Devices  []*Device
+	Invites  []*Invite
+	Revoked  []*Tombstone
 }
 
 // Clone returns a deep copy, for a transaction to change.
 func (s *State) Clone() *State {
-	c := &State{Generation: s.Generation, Lease: s.Lease}
+	c := &State{Generation: s.Generation, Lease: s.Lease, PSKKeyID: s.PSKKeyID}
 	for _, a := range s.Accounts {
 		x := *a
 		c.Accounts = append(c.Accounts, &x)
@@ -283,6 +297,7 @@ func (s *State) Validate() error {
 		}
 	}
 	tokens := map[[32]byte]bool{}
+	pskKeys := map[[32]byte]bool{}
 	devNames := map[string]bool{}
 	count := map[ID]int{}
 	for _, d := range s.Devices {
@@ -309,6 +324,19 @@ func (s *State) Validate() error {
 		if d.Key != nil && len(d.Key) != 32 {
 			return fmt.Errorf("device %v: key of %d bytes", d.ID, len(d.Key))
 		}
+		if d.PSK {
+			// Found by key (spec/psk-handshake.md §4.3), so bound, and
+			// alone with its key among devices with PSKs.
+			switch {
+			case d.Key == nil:
+				return fmt.Errorf("device %v: a PSK but no key", d.ID)
+			case pskKeys[[32]byte(d.Key)]:
+				return fmt.Errorf("account %s: two devices with PSKs share a key", a.Name)
+			case s.PSKKeyID == [8]byte{}:
+				return fmt.Errorf("device %v: a PSK, but no psk_key in the header", d.ID)
+			}
+			pskKeys[[32]byte(d.Key)] = true
+		}
 		if len(d.Lineage) > MaxLineage {
 			return fmt.Errorf("device %v: lineage of %d, at most %d", d.ID, len(d.Lineage), MaxLineage)
 		}
@@ -326,6 +354,9 @@ func (s *State) Validate() error {
 		ids[i.ID] = true
 		if s.AccountByID(i.Account) == nil {
 			return fmt.Errorf("invite %v: no account %v", i.ID, i.Account)
+		}
+		if i.HasPSK && s.PSKKeyID == [8]byte{} {
+			return fmt.Errorf("invite %v: a PSK, but no psk_key in the header", i.ID)
 		}
 		// Marshal writes by= and req= together, and Parse refuses a zero ID.
 		if i.By.IsZero() != i.Request.IsZero() {
@@ -348,7 +379,11 @@ func (s *State) Marshal() []byte {
 	if s.Lease.Holder != "" {
 		lease = s.Lease.Holder + "," + s.Lease.Token + "," + stamp(s.Lease.Expires)
 	}
-	fmt.Fprintf(&b, "%s generation=%d lease=%s\n", header, s.Generation, lease)
+	fmt.Fprintf(&b, "%s generation=%d lease=%s", header, s.Generation, lease)
+	if s.PSKKeyID != ([8]byte{}) {
+		fmt.Fprintf(&b, " psk_key=%x", s.PSKKeyID)
+	}
+	b.WriteByte('\n')
 	for _, a := range s.Accounts {
 		fmt.Fprintf(&b, "account %v %s", a.ID, a.Name)
 		if a.RelayAccess {
@@ -361,7 +396,11 @@ func (s *State) Marshal() []byte {
 		b.WriteByte('\n')
 	}
 	for _, i := range s.Invites {
-		fmt.Fprintf(&b, "invite %v %v %x front=%x expires=%s", i.ID, i.Account, i.SecretHash, i.Front, stamp(i.Expires))
+		fmt.Fprintf(&b, "invite %v %v %x front=%x", i.ID, i.Account, i.SecretHash, i.Front)
+		if i.HasPSK {
+			fmt.Fprintf(&b, " psk=%x", i.WrappedPSK)
+		}
+		fmt.Fprintf(&b, " expires=%s", stamp(i.Expires))
 		if !i.By.IsZero() {
 			fmt.Fprintf(&b, " by=%v req=%v gen=%d", i.By, i.Request, i.Gen)
 		}
@@ -452,6 +491,10 @@ func (s *State) parseHeader(line string) error {
 				return err
 			}
 			s.Lease = Lease{Holder: parts[0], Token: parts[1], Expires: t}
+		case "psk_key":
+			if err := hexInto(s.PSKKeyID[:], v, "psk_key"); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("unknown header field %q", k)
 		}
@@ -540,6 +583,8 @@ func (s *State) parseRecord(line string) error {
 		if err == nil {
 			d.Created, err = parseStamp(opts["created"])
 		}
+		d.PSK = flags["psk"]
+		delete(flags, "psk")
 		s.Devices = append(s.Devices, d)
 	case "invite":
 		if len(pos) != 3 {
@@ -551,6 +596,9 @@ func (s *State) parseRecord(line string) error {
 		}
 		if err == nil {
 			err = hexInto(i.Front[:], opts["front"], "front")
+		}
+		if v, ok := opts["psk"]; ok && err == nil {
+			i.HasPSK, err = true, hexInto(i.WrappedPSK[:], v, "psk")
 		}
 		if err == nil {
 			i.Expires, err = parseStamp(opts["expires"])

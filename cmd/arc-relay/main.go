@@ -79,6 +79,8 @@ func main() {
 		err = genkey()
 	case "pubkey":
 		err = pubkey()
+	case "gensecret":
+		err = gensecret(os.Args[2:])
 	case "gencert":
 		err = gencert(os.Args[2:])
 	case "run":
@@ -95,7 +97,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [flags] | accounts [flags] COMMAND")
+	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gensecret FILE | gencert [flags] | run [flags] | accounts [flags] COMMAND")
 	os.Exit(2)
 }
 
@@ -105,6 +107,19 @@ func genkey() error {
 		return err
 	}
 	fmt.Println(keyfile.Encode(k.Private))
+	return nil
+}
+
+// gensecret makes a psk_key file (spec/psk-handshake.md §4.1): once, for
+// every relay that serves an accounts store, which never makes its own.
+func gensecret(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: arc-relay gensecret FILE")
+	}
+	if err := keyfile.CreateSecret(args[0]); err != nil {
+		return fmt.Errorf("gensecret: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "wrote %s: copy it, with the relay's key, to every relay that serves the accounts store, and pass it as -psk-key-file\n", args[0])
 	return nil
 }
 
@@ -153,6 +168,8 @@ func run(args []string) error {
 	keyFile := fs.String("key-file", "relay.key", "relay static private key (from genkey)")
 	resetFile := fs.String("reset-secret-file", "reset.secret", "stateless reset secret; created if missing, keep it across restarts")
 	inviteKeyFile := fs.String("invite-key-file", "", "with -accounts-store: lets enrolled devices mint invites to their accounts, derived from this secret (created if missing). Keep it with the relay's key, across restarts and on every relay that serves the store: a relay with another key cannot answer a device's repeated request (default: off)")
+	pskKeyFile := fs.String("psk-key-file", "", "with -accounts-store: enables the version 2 handshake, with a pre-shared key that keeps sessions confidential and authenticated even if X25519 is broken (spec/psk-handshake.md). Device PSKs are derived from this secret, made once by arc-relay gensecret and never created here, and invites become version 2. Keep it with the relay's key, on every relay that serves the store; the store records which key it belongs to, and a relay with another serves none of its version 2 devices. Replacing it makes every device re-enroll (default: off)")
+	requirePSK := fs.Bool("require-psk", false, "with -psk-key-file: drop version 1 handshakes, so only devices with a PSK connect. Turn on once arc-relay accounts list shows no device without one that you need")
 	storeURL := fs.String("accounts-store", "", "keep accounts in this store instead of reading -tokens-file once: s3://BUCKET/KEY (credentials and AWS_REGION from the environment or instance role) or file:PATH. The relay then changes accounts while it runs (arc-relay accounts), and authenticates only while it holds the store's writer lease; an empty store is seeded from -tokens-file, if it exists")
 	controlDir := fs.String("accounts-control", defaultControlDir, "with -accounts-store: directory for the control socket and the writer lock")
 	holder := fs.String("accounts-holder", defaultHolder(), "with -accounts-store: this relay's name in the writer lease, for operators")
@@ -267,8 +284,22 @@ func run(args []string) error {
 			}
 			gwCfg.InviteKey = k[:]
 		}
+		if *pskKeyFile != "" {
+			// Never created here: a relay that came up with a key of its
+			// own would strand every version 2 device (§4.1).
+			k, err := keyfile.LoadSecret(*pskKeyFile)
+			if err != nil {
+				return fmt.Errorf("-psk-key-file: %w (make it once with arc-relay gensecret, and copy it to every relay)", err)
+			}
+			gwCfg.PSKKey = k[:]
+		}
 	} else if *inviteKeyFile != "" {
 		return errors.New("-invite-key-file needs -accounts-store")
+	} else if *pskKeyFile != "" {
+		return errors.New("-psk-key-file needs -accounts-store")
+	}
+	if *requirePSK && gwCfg.PSKKey == nil {
+		return errors.New("-require-psk needs -psk-key-file")
 	}
 	if gwCfg.HostAddrs, err = hostAddrs(); err != nil {
 		return err
@@ -285,7 +316,7 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if writer != nil {
-		ctl := accounts.Control{Dir: *controlDir, RelayKey: static.Public}
+		ctl := accounts.Control{Dir: *controlDir, RelayKey: static.Public, PSKKey: gwCfg.PSKKey}
 		unlock, err := ctl.Lock()
 		if err != nil {
 			return fmt.Errorf("-accounts-control %s: %w", *controlDir, err)
@@ -366,7 +397,7 @@ func run(args []string) error {
 	rcfg := engine.RelayConfig{
 		Session: session.RelayConfig{
 			Static: static, ResetSecret: resetSecret, IdleTimeout: gwCfg.Idle + 10*time.Second,
-			NoRedundancy: *noRedundancy, NoFEC: *noFEC, NoStreams: *noStreams,
+			NoRedundancy: *noRedundancy, NoFEC: *noFEC, NoStreams: *noStreams, RequirePSK: *requirePSK,
 			MaxSessions: *maxSessions, MaxPending: *maxPending, HandshakesPerSecond: *handshakeRate, HandshakesPerSource: *sourceRate,
 		},
 		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: *status,

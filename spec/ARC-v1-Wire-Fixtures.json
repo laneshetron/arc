@@ -350,6 +350,16 @@
       }
     },
     {
+      "name": "ENROLLED v2",
+      "type": 24,
+      "frame_hex": "18002fd1d2d3d4d5d6d7d8066c6170746f70707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+      "fields": {
+        "device_id_hex": "d1d2d3d4d5d6d7d8",
+        "name": "laptop",
+        "psk_hex": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f"
+      }
+    },
+    {
       "name": "INVITE_REQUEST",
       "type": 25,
       "frame_hex": "190008e1e2e3e4e5e6e7e8",
@@ -370,6 +380,18 @@
       }
     },
     {
+      "name": "INVITE v2",
+      "type": 26,
+      "frame_hex": "1a0035e1e2e3e4e5e6e7e800f1f2f3f4f5f6f7f8101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f6b49d200",
+      "fields": {
+        "request_id_hex": "e1e2e3e4e5e6e7e8",
+        "status": 0,
+        "invite_id_hex": "f1f2f3f4f5f6f7f8",
+        "secret_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "expires": 1800000000
+      }
+    },
+    {
       "name": "INVITE_REFUSED",
       "type": 26,
       "frame_hex": "1a0025e1e2e3e4e5e6e7e80500000000000000000000000000000000000000000000000000000000",
@@ -377,7 +399,7 @@
         "request_id_hex": "e1e2e3e4e5e6e7e8",
         "status": 5,
         "invite_id_hex": "0000000000000000",
-        "secret_hex": "00000000000000000000000000000000",
+        "secret_hex": "",
         "expires": 0
       }
     },
@@ -716,12 +738,24 @@
       "hex": "18000c000000000000000003612062"
     },
     {
+      "name": "enrolled truncated psk",
+      "hex": "18002e0000000000000000066c6170746f7000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
       "name": "invite_request wrong size",
       "hex": "19000700000000000000"
     },
     {
       "name": "invite wrong size",
       "hex": "1a0024000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "invite between sizes",
+      "hex": "1a002d010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "invite refusal at version 2 size",
+      "hex": "1a00350100000000000000050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "name": "invite_request zero request_id",

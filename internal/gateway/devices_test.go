@@ -30,9 +30,9 @@ func newManageFixture(t *testing.T) *manageFixture {
 	t.Helper()
 	f := &manageFixture{mintFixture: newMintFixture(t), desktopKey: bytes.Repeat([]byte{9}, 32), desktopToken: invite.NewToken()}
 	var inv *accounts.Invite
-	var secret [16]byte
+	var secret []byte
 	if err := f.w.Commit(context.Background(), func(st *accounts.State) (err error) {
-		inv, secret, err = accounts.AddInvite(st, "alexei", time.Hour, f.now)
+		inv, secret, err = accounts.AddInvite(st, "alexei", time.Hour, f.now, nil)
 		return err
 	}); err != nil {
 		t.Fatal(err)

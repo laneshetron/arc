@@ -20,7 +20,7 @@ import (
 func TestProfileFromInvite(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "p")
 	inv := &invite.Invite{Carriers: invite.CarrierUDP | invite.CarrierTLS, Addr: netip.MustParseAddr("203.0.113.7"),
-		UDPPort: 4433, TLSPort: 443, ServerName: "s3.amazonaws.com", Fingerprint: "chrome", ID: [8]byte{1}, Secret: [16]byte{2}}
+		UDPPort: 4433, TLSPort: 443, ServerName: "s3.amazonaws.com", Fingerprint: "chrome", ID: [8]byte{1}, Secret: make([]byte, 16)}
 	p, _, token, err := prepareProfile(dir, inv)
 	if err != nil {
 		t.Fatal(err)

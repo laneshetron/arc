@@ -63,6 +63,7 @@ func accountsCmd(args []string) error {
 	inviteCover := fs.String("tls-cover", "", "invite: the host name the TLS carrier poses as (required with -tls-port)")
 	inviteFP := fs.String("tls-fingerprint", "", "invite: shape the TLS ClientHello as this browser's: chrome, edge, safari, ios, or firefox")
 	inviteTTL := fs.Duration("ttl", accounts.DefaultInviteTTL, "invite: how long the invite lasts")
+	pskKeyFile := fs.String("psk-key-file", "", "invite, with no relay running: the relay's -psk-key-file, to make a version 2 invite (spec/psk-handshake.md); without it the invite is version 1")
 	relayKey := fs.String("relay-key", "", "invite, with no relay running: the relay's static public key (base64)")
 	descendants := fs.Bool("descendants", false, "revoke: also revoke every device enrolled through the device's invites, and theirs in turn")
 	maxDevices := fs.Int("max-devices", 0, fmt.Sprintf("add: the account's device cap (default %d, at most %d)", accounts.DefaultMaxDevices, accounts.MaxDevicesLimit))
@@ -143,6 +144,15 @@ flags:`)
 	defer unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if *pskKeyFile != "" {
+		// Never created here: a key the relay does not have would make
+		// invites no relay can complete.
+		k, err := keyfile.LoadSecret(*pskKeyFile)
+		if err != nil {
+			return fmt.Errorf("-psk-key-file: %w", err)
+		}
+		req.PSKKey = k[:]
+	}
 	w := &accounts.Writer{Store: store, Holder: "cli-" + defaultHolder(), TokenFile: ctl.TokenFile()}
 	if req.Op == "takeover" {
 		if err := w.Takeover(ctx); err != nil {

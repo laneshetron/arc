@@ -732,7 +732,7 @@ func TestRedeem(t *testing.T) {
 	if _, err := AddAccount(st, "alexei", false, 2); err != nil {
 		t.Fatal(err)
 	}
-	i, secret, err := AddInvite(st, "alexei", time.Hour, t0)
+	i, secret, err := AddInvite(st, "alexei", time.Hour, t0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +760,7 @@ func TestRedeem(t *testing.T) {
 		t.Error("redemption lost in the file")
 	}
 
-	i2, s2, _ := AddInvite(st, "alexei", time.Hour, t0)
+	i2, s2, _ := AddInvite(st, "alexei", time.Hour, t0, nil)
 	if _, err := Redeem(st, i2.ID, s2[:], []byte(strings.Repeat("v", 43)), key, "laptop", t0.Add(time.Hour)); !errors.Is(err, ErrInviteExpired) {
 		t.Errorf("expired: %v", err)
 	}
@@ -769,7 +769,7 @@ func TestRedeem(t *testing.T) {
 	if err != nil || d2.Name != "laptop-2" {
 		t.Fatalf("clashing name: %+v %v", d2, err)
 	}
-	i3, s3, _ := AddInvite(st, "alexei", time.Hour, t0)
+	i3, s3, _ := AddInvite(st, "alexei", time.Hour, t0, nil)
 	if _, err := Redeem(st, i3.ID, s3[:], []byte(strings.Repeat("w", 43)), key, "", t0); !errors.Is(err, ErrDeviceCap) {
 		t.Errorf("past the cap: %v", err)
 	}

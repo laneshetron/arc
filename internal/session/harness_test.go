@@ -124,7 +124,7 @@ func mustKey(seed byte) crypto.StaticKey {
 	return k
 }
 
-func testAuthorizer(credential, _ []byte, _ *wire.AuthResult) (Authorization, error) {
+func testAuthorizer(credential []byte, _ Peer, _ *wire.AuthResult) (Authorization, error) {
 	if string(credential) != "good" {
 		return Authorization{}, errors.New("bad credential")
 	}

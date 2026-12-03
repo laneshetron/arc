@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net/netip"
@@ -188,9 +189,13 @@ type DiagOpen struct {
 // Enrolled tells a client that enrolled with an invite the device it
 // became: its ID and the name the relay chose (§9.2). Relay to client
 // only, and only after an enrollment credential.
+//
+// In a version 2 session it also carries the device's PSK, which the
+// client uses for every handshake after (spec/psk-handshake.md §4.4).
 type Enrolled struct {
 	DeviceID [8]byte
 	Name     string
+	PSK      *[32]byte
 }
 
 // MaxDeviceName is the longest device name in ENROLLED.
@@ -208,13 +213,25 @@ type InviteRequest struct {
 // secret and its expiry (Unix seconds); otherwise a code (CAPACITY,
 // INVITE_EXPIRED, UNAUTHORIZED) and every other field zero. Relay to
 // client only.
+//
+// The secret's length is the invite's version: 16 bytes for version 1,
+// 32 for version 2 (spec/psk-handshake.md §4.4), 53 bytes in all where
+// version 1 is 37. A refusal has no secret and is 37 bytes.
 type Invite struct {
 	RequestID [8]byte
 	Status    ErrorCode
 	ID        [8]byte
-	Secret    [16]byte
+	Secret    []byte
 	Expires   uint32
 }
+
+// Invite secret lengths, by invite version.
+const (
+	InviteSecretLen  = 16
+	InviteSecret2Len = 32
+	inviteFrameLen   = 8 + 1 + 8 + InviteSecretLen + 4
+	inviteFrame2Len  = 8 + 1 + 8 + InviteSecret2Len + 4
+)
 
 // DevicesRequest asks the relay for the session's account's devices
 // (§10.1). Client to relay only, with FeatureDevices.
@@ -510,7 +527,11 @@ func (o DiagOpen) appendValue(b []byte) []byte {
 func (e Enrolled) appendValue(b []byte) []byte {
 	b = append(b, e.DeviceID[:]...)
 	b = append(b, byte(len(e.Name)))
-	return append(b, e.Name...)
+	b = append(b, e.Name...)
+	if e.PSK != nil {
+		b = append(b, e.PSK[:]...)
+	}
+	return b
 }
 
 func (r InviteRequest) appendValue(b []byte) []byte { return append(b, r.RequestID[:]...) }
@@ -519,7 +540,11 @@ func (i Invite) appendValue(b []byte) []byte {
 	b = append(b, i.RequestID[:]...)
 	b = append(b, byte(i.Status))
 	b = append(b, i.ID[:]...)
-	b = append(b, i.Secret[:]...)
+	if len(i.Secret) == 0 {
+		b = append(b, make([]byte, InviteSecretLen)...)
+	} else {
+		b = append(b, i.Secret...)
+	}
 	return binary.BigEndian.AppendUint32(b, i.Expires)
 }
 
@@ -821,10 +846,20 @@ func parseValue(t FrameType, v []byte) (Frame, error) {
 		return o, nil
 
 	case FrameEnrolled:
-		if len(v) < 10 || int(v[8]) != len(v)-9 || len(v)-9 > MaxDeviceName {
+		// device_id[8] u8 len name [psk[32]]: the name's length says
+		// whether the PSK follows.
+		if len(v) < 10 {
 			return nil, errFrameSize
 		}
-		e := Enrolled{DeviceID: [8]byte(v[:8]), Name: string(v[9:])}
+		n := int(v[8])
+		if n == 0 || n > MaxDeviceName || (len(v) != 9+n && len(v) != 9+n+32) {
+			return nil, errFrameSize
+		}
+		e := Enrolled{DeviceID: [8]byte(v[:8]), Name: string(v[9 : 9+n])}
+		if len(v) == 9+n+32 {
+			psk := [32]byte(v[9+n:])
+			e.PSK = &psk
+		}
 		if !validDeviceName(e.Name) {
 			return nil, errEnrolledName
 		}
@@ -840,16 +875,20 @@ func parseValue(t FrameType, v []byte) (Frame, error) {
 		return InviteRequest{RequestID: [8]byte(v)}, nil
 
 	case FrameInvite:
-		if len(v) != 37 {
+		if len(v) != inviteFrameLen && len(v) != inviteFrame2Len {
 			return nil, errFrameSize
 		}
-		i := Invite{RequestID: [8]byte(v[:8]), Status: ErrorCode(v[8]), ID: [8]byte(v[9:17]), Secret: [16]byte(v[17:33]),
-			Expires: binary.BigEndian.Uint32(v[33:37])}
+		n := len(v) - 4
+		i := Invite{RequestID: [8]byte(v[:8]), Status: ErrorCode(v[8]), ID: [8]byte(v[9:17]),
+			Secret: bytes.Clone(v[17:n]), Expires: binary.BigEndian.Uint32(v[n:])}
 		if i.RequestID == [8]byte{} {
 			return nil, errInviteRequestID
 		}
-		if i.Status != 0 && (i.ID != [8]byte{} || i.Secret != [16]byte{} || i.Expires != 0) {
-			return nil, errInviteFields
+		if i.Status != 0 {
+			if len(v) != inviteFrameLen || i.ID != [8]byte{} || !allZero(i.Secret) || i.Expires != 0 {
+				return nil, errInviteFields
+			}
+			i.Secret = nil
 		}
 		return i, nil
 
@@ -1121,6 +1160,15 @@ func validDeviceName(s string) bool {
 	}
 	for _, c := range []byte(s) {
 		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
 			return false
 		}
 	}
