@@ -32,7 +32,12 @@ type ClientConfig struct {
 	Static      crypto.StaticKey
 	RelayPublic []byte // pinned relay static key
 	Credential  []byte
-	Rand        io.Reader // nil uses crypto/rand
+	// PSK makes every handshake version 2 under it, named to the relay by
+	// PSKID (spec/psk-handshake.md §4.2). A client with a PSK never
+	// handshakes without it (§4.5).
+	PSK   *crypto.PSK
+	PSKID crypto.PSKID
+	Rand  io.Reader // nil uses crypto/rand
 
 	// PathTimeout is how long a path may go without receiving anything
 	// before the client abandons it, unless it is the last path. Default
@@ -308,6 +313,7 @@ func (c *Client) startHandshake(now time.Time) error {
 	}
 	hs, err := crypto.NewClientHandshake(crypto.ClientConfig{
 		Static: c.cfg.Static, RelayPublic: c.cfg.RelayPublic, SenderCID: cid, Rand: c.cfg.Rand,
+		PSK: c.cfg.PSK, PSKID: c.cfg.PSKID,
 	})
 	if err != nil {
 		return err

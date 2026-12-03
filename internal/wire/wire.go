@@ -19,9 +19,13 @@ type AssocID [8]byte
 
 const (
 	Version1 = 0x01
+	// Version2 is the handshake with a pre-shared key
+	// (spec/psk-handshake.md §4.2). Only HANDSHAKE_INIT differs.
+	Version2 = 0x02
 
 	MaxPacketSize     = 16384
-	HandshakeInitLen  = 122
+	HandshakeInitLen  = 122 // version 1
+	HandshakeInit2Len = 130 // version 2
 	HandshakeRespLen  = 81
 	CookieReplyLen    = 25
 	StatelessResetLen = 25
@@ -29,7 +33,9 @@ const (
 	AEADTagLen        = 16
 	FrameHeaderLen    = 3
 	MinDataLen        = DataHeaderLen + FrameHeaderLen + AEADTagLen
-	NoiseMsg1Len      = 96
+	NoiseMsg1Len      = 96  // version 1: e, encrypted s, encrypted empty payload
+	NoiseMsg1V2Len    = 104 // version 2: as version 1, plus an 8-byte psk_id payload
+	PSKIDLen          = 8
 	NoiseMsg2Len      = 72
 	CookieLen         = 16
 

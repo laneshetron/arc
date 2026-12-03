@@ -1,12 +1,15 @@
 // Package crypto implements ARC/1 session cryptography (spec §8.6, §9,
-// §13, §14.7): the Noise IK handshake, DATA packet protection with
+// §13, §14.7): the Noise IK handshake and its version 2 form with a
+// pre-shared key (spec/psk-handshake.md), DATA packet protection with
 // explicit per-path nonces, epoch rekeying, replay windows, cookies, and
 // stateless reset tokens.
 package crypto
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"io"
 
@@ -40,12 +43,74 @@ var (
 	errPayload   = errors.New("crypto: unexpected handshake payload")
 )
 
+// PSK is a version 2 pre-shared key (spec/psk-handshake.md §4.1).
+type PSK = [32]byte
+
+// PSKID names the PSK a version 2 handshake uses: zero for the device's
+// own, or an invite ID for an enrollment (spec/psk-handshake.md §4.2).
+type PSKID = [wire.PSKIDLen]byte
+
+// DevicePSK derives a device's PSK from the relay's psk_key (§4.1).
+func DevicePSK(pskKey []byte, deviceID [8]byte) PSK {
+	return hmacSum(pskKey, []byte("ARC/1 device psk"), deviceID[:])
+}
+
+// EnrollPSK derives the PSK of the enrollment handshake from an invite's
+// secret (§4.1).
+func EnrollPSK(inviteSecret []byte) PSK {
+	return hmacSum(inviteSecret, []byte("ARC/1 enroll psk"))
+}
+
+// InvitePSKWrap is the pad the relay XORs an invite's enroll PSK with to
+// store it in the invite's record (§4.3).
+func InvitePSKWrap(pskKey []byte, inviteID [8]byte) [32]byte {
+	return hmacSum(pskKey, []byte("ARC/1 invite psk wrap"), inviteID[:])
+}
+
+func hmacSum(key []byte, parts ...[]byte) (out [32]byte) {
+	m := hmac.New(sha256.New, key)
+	for _, p := range parts {
+		m.Write(p)
+	}
+	m.Sum(out[:0])
+	return out
+}
+
 // ClientConfig configures the initiator side of a handshake.
 type ClientConfig struct {
 	Static      StaticKey
 	RelayPublic []byte // pinned relay static public key
 	SenderCID   wire.CID
 	Rand        io.Reader // ephemeral key source; nil uses crypto/rand
+	// PSK, when set, makes this a version 2 handshake under it, naming it
+	// to the relay by PSKID. A client with a PSK never handshakes without
+	// it (spec/psk-handshake.md §4.5).
+	PSK   *PSK
+	PSKID PSKID
+}
+
+func (c *ClientConfig) version() uint8 {
+	if c.PSK != nil {
+		return wire.Version2
+	}
+	return wire.Version1
+}
+
+// noiseConfig returns the Noise configuration shared by both sides of a
+// handshake of the given version. For version 2 the PSK is set later: the
+// relay learns which one only from message 1 (psk2 placement).
+func noiseConfig(version uint8, initiator bool, prologue []byte, static StaticKey) noise.Config {
+	c := noise.Config{
+		CipherSuite:   cipherSuite,
+		Pattern:       noise.HandshakeIK,
+		Initiator:     initiator,
+		Prologue:      prologue,
+		StaticKeypair: static,
+	}
+	if version == wire.Version2 {
+		c.PresharedKeyPlacement = 2
+	}
+	return c
 }
 
 // ClientHandshake is one handshake attempt. Its HANDSHAKE_INIT bytes are
@@ -72,7 +137,7 @@ func NewClientHandshake(cfg ClientConfig) (*ClientHandshake, error) {
 	if _, err := io.ReadFull(r, h.ephemeralKey[:]); err != nil {
 		return nil, err
 	}
-	h.init.Version = wire.Version1
+	h.init.Version = cfg.version()
 	h.init.SenderCID = cfg.SenderCID
 	_, msg1, err := h.start()
 	if err != nil {
@@ -86,23 +151,24 @@ func NewClientHandshake(cfg ClientConfig) (*ClientHandshake, error) {
 // for every response, so a forged HANDSHAKE_RESP cannot corrupt the state
 // used to process the genuine one.
 func (h *ClientHandshake) start() (*noise.HandshakeState, []byte, error) {
-	hs, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:   cipherSuite,
-		Random:        bytes.NewReader(h.ephemeralKey[:]), // flynn/noise draws e from Random
-		Pattern:       noise.HandshakeIK,
-		Initiator:     true,
-		Prologue:      h.init.Prologue(),
-		StaticKeypair: h.cfg.Static,
-		PeerStatic:    h.cfg.RelayPublic,
-	})
+	v := h.cfg.version()
+	nc := noiseConfig(v, true, h.init.Prologue(), h.cfg.Static)
+	nc.Random = bytes.NewReader(h.ephemeralKey[:]) // flynn/noise draws e from Random
+	nc.PeerStatic = h.cfg.RelayPublic
+	var payload []byte
+	if v == wire.Version2 {
+		nc.PresharedKey = h.cfg.PSK[:]
+		payload = h.cfg.PSKID[:]
+	}
+	hs, err := noise.NewHandshakeState(nc)
 	if err != nil {
 		return nil, nil, err
 	}
-	msg1, _, _, err := hs.WriteMessage(nil, nil)
+	msg1, _, _, err := hs.WriteMessage(nil, payload)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(msg1) != wire.NoiseMsg1Len {
+	if len(msg1) != len(h.init.Msg1()) {
 		return nil, nil, ErrHandshake
 	}
 	return hs, msg1, nil
@@ -145,13 +211,32 @@ func (h *ClientHandshake) Finish(resp *wire.HandshakeResp) (ClientResult, error)
 type RelayConfig struct {
 	Static StaticKey
 	Rand   io.Reader // ephemeral key source; nil uses crypto/rand
+	// LookupPSK finds the PSK a version 2 handshake names, once message 1
+	// has given the client's static key and the PSK ID. Without it the
+	// relay refuses version 2 (ErrVersion), as a relay that predates it
+	// would.
+	LookupPSK func(clientStatic []byte, id PSKID) (PSK, bool)
 }
+
+// ErrVersion is returned for an unknown version, or for version 2 at a
+// relay that has no PSKs (no RelayConfig.LookupPSK). The caller drops the
+// INIT silently.
+var ErrVersion = errors.New("crypto: handshake version not enabled")
 
 // RelayResult is the outcome of answering a HANDSHAKE_INIT.
 type RelayResult struct {
 	Keys         TrafficKeys
 	ClientStatic []byte
 	Resp         wire.HandshakeResp
+	// Version is the handshake's version. For version 2, PSKID is the ID
+	// message 1 named, and Decoy reports that LookupPSK found no PSK for
+	// it: the response was made under a random PSK instead, so that no
+	// one can complete the session, and an unauthenticated prober cannot
+	// tell an unknown device or invite from a known one by whether the
+	// relay answers (spec/psk-handshake.md §4.2).
+	Version uint8
+	PSKID   PSKID
+	Decoy   bool
 }
 
 // RespondHandshake processes a HANDSHAKE_INIT and produces the
@@ -164,23 +249,43 @@ func RespondHandshake(cfg RelayConfig, init *wire.HandshakeInit, relayCID wire.C
 	if r == nil {
 		r = rand.Reader
 	}
-	hs, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:   cipherSuite,
-		Random:        r,
-		Pattern:       noise.HandshakeIK,
-		Initiator:     false,
-		Prologue:      init.Prologue(),
-		StaticKeypair: cfg.Static,
-	})
+	v := init.Version
+	if v != wire.Version1 && (v != wire.Version2 || cfg.LookupPSK == nil) {
+		return res, ErrVersion
+	}
+	nc := noiseConfig(v, false, init.Prologue(), cfg.Static)
+	nc.Random = r
+	hs, err := noise.NewHandshakeState(nc)
 	if err != nil {
 		return res, err
 	}
-	payload, _, _, err := hs.ReadMessage(nil, init.NoiseMsg1[:])
+	payload, _, _, err := hs.ReadMessage(nil, init.Msg1())
 	if err != nil {
 		return res, ErrHandshake
 	}
-	if len(payload) != 0 {
-		return res, errPayload
+	res.Version = v
+	switch v {
+	case wire.Version1:
+		if len(payload) != 0 {
+			return res, errPayload
+		}
+	case wire.Version2:
+		if len(payload) != wire.PSKIDLen {
+			return res, errPayload
+		}
+		res.PSKID = PSKID(payload)
+		psk, ok := cfg.LookupPSK(hs.PeerStatic(), res.PSKID)
+		if !ok {
+			res.Decoy = true
+			if _, err := io.ReadFull(r, psk[:]); err != nil {
+				return res, err
+			}
+		}
+		err := hs.SetPresharedKey(psk[:])
+		clear(psk[:])
+		if err != nil {
+			return res, err
+		}
 	}
 	msg2Payload := append(relayCID[:], resetToken[:]...)
 	msg2, c2r, r2c, err := hs.WriteMessage(nil, msg2Payload)

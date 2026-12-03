@@ -2,9 +2,9 @@
 
 Every expected cryptographic output below comes from the `cryptography`
 package (ChaCha20-Poly1305, HMAC-SHA256) or the `noiseprotocol` package
-(Noise IK); nothing is written by hand. The "packets" section carries dummy
-Noise bytes for framing tests; "handshake_ik" is a real handshake with fixed
-keys. Run with --check to verify the committed JSON is current.
+(Noise IK, IKpsk2); nothing is written by hand. The "packets" section
+carries dummy Noise bytes for framing tests; "handshake_ik" and
+"handshake_ikpsk2" are real handshakes with fixed keys. Run with --check to verify the committed JSON is current.
 """
 import hashlib
 import hmac
@@ -38,9 +38,9 @@ CLIENT_CID = bytes.fromhex("c1c2c3c4c5c6c7c8")
 RELAY_CID = bytes.fromhex("a1a2a3a4a5a6a7a8")
 
 
-def handshake_init(sender_cid, cookie, noise_msg1):
-    assert len(cookie) == 16 and len(noise_msg1) == 96
-    return bytes([HANDSHAKE_INIT, 1]) + sender_cid + cookie + noise_msg1
+def handshake_init(sender_cid, cookie, noise_msg1, version=1):
+    assert len(cookie) == 16 and len(noise_msg1) == {1: 96, 2: 104}[version]
+    return bytes([HANDSHAKE_INIT, version]) + sender_cid + cookie + noise_msg1
 
 
 def handshake_resp(dest_cid, noise_msg2):
@@ -101,13 +101,36 @@ def x25519_public(private):
         serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
-def handshake_ik():
-    """A complete Noise IK handshake with fixed static and ephemeral keys."""
+def hmac_sha256(key, msg):
+    return hmac.new(key, msg, hashlib.sha256).digest()
+
+
+def psk_derivations():
+    """spec/psk-handshake.md section 4.1."""
+    psk_key, device_id = bytes(range(0x50, 0x70)), bytes.fromhex("d1d2d3d4d5d6d7d8")
+    invite_id, secret = bytes.fromhex("e1e2e3e4e5e6e7e8"), bytes(range(0x60, 0x70))
+    enroll = hmac_sha256(secret, b"ARC/1 enroll psk")
+    wrap = hmac_sha256(psk_key, b"ARC/1 invite psk wrap" + invite_id)
+    return {
+        "psk_key_hex": psk_key.hex(),
+        "device_id_hex": device_id.hex(),
+        "device_psk_hex": hmac_sha256(psk_key, b"ARC/1 device psk" + device_id).hex(),
+        "invite_id_hex": invite_id.hex(),
+        "invite_secret_hex": secret.hex(),
+        "enroll_psk_hex": enroll.hex(),
+        "invite_psk_wrap_hex": wrap.hex(),
+        "invite_psk_wrapped_hex": bytes(a ^ b for a, b in zip(enroll, wrap)).hex(),
+    }
+
+
+def handshake_ik(version=1, psk=None, psk_id=b""):
+    """A complete Noise IK (version 1) or IKpsk2 (version 2) handshake with
+    fixed static and ephemeral keys."""
     client_static, client_ephemeral = bytes([0x11] * 32), bytes([0x22] * 32)
     relay_static, relay_ephemeral = bytes([0x33] * 32), bytes([0x44] * 32)
     relay_cid, reset_token = bytes.fromhex("a1a2a3a4a5a6a7a8"), bytes(range(0x30, 0x40))
-    prologue = b"ARC/1" + bytes([1]) + CLIENT_CID
-    name = b"Noise_IK_25519_ChaChaPoly_SHA256"
+    prologue = b"ARC/1" + bytes([version]) + CLIENT_CID
+    name = b"Noise_IKpsk2_25519_ChaChaPoly_SHA256" if version == 2 else b"Noise_IK_25519_ChaChaPoly_SHA256"
 
     with warnings.catch_warnings():  # fixed ephemerals are for test vectors only
         warnings.simplefilter("ignore")
@@ -117,16 +140,20 @@ def handshake_ik():
         client.set_keypair_from_public_bytes(Keypair.REMOTE_STATIC, x25519_public(relay_static))
         client.set_keypair_from_private_bytes(Keypair.EPHEMERAL, client_ephemeral)
         client.set_prologue(prologue)
+        if psk:
+            client.set_psks(psk)
         client.start_handshake()
         relay = NoiseConnection.from_name(name)
         relay.set_as_responder()
         relay.set_keypair_from_private_bytes(Keypair.STATIC, relay_static)
         relay.set_keypair_from_private_bytes(Keypair.EPHEMERAL, relay_ephemeral)
         relay.set_prologue(prologue)
+        if psk:
+            relay.set_psks(psk)
         relay.start_handshake()
 
-    msg1 = client.write_message(b"")
-    relay.read_message(msg1)
+    msg1 = client.write_message(psk_id)
+    assert relay.read_message(msg1) == psk_id
     msg2 = relay.write_message(relay_cid + reset_token)
     assert client.read_message(msg2) == relay_cid + reset_token
     assert client.handshake_finished and relay.handshake_finished
@@ -135,10 +162,12 @@ def handshake_ik():
     assert relay.noise_protocol.cipher_state_decrypt.k == c2r
     assert relay.noise_protocol.cipher_state_encrypt.k == r2c
 
-    init = handshake_init(CLIENT_CID, b"\x00" * 16, msg1)
+    init = handshake_init(CLIENT_CID, b"\x00" * 16, msg1, version)
     resp = handshake_resp(CLIENT_CID, msg2)
-    return {
-        "pattern": name.decode(),
+    out = {"pattern": name.decode()}
+    if version == 2:
+        out.update({"psk_hex": psk.hex(), "psk_id_hex": psk_id.hex()})
+    return out | {
         "client_static_private_hex": client_static.hex(),
         "client_static_public_hex": x25519_public(client_static).hex(),
         "client_ephemeral_private_hex": client_ephemeral.hex(),
@@ -156,7 +185,7 @@ def handshake_ik():
 
 def build():
     fixtures = {
-        "fixture_version": 2,
+        "fixture_version": 3,
         "spec": "arc-v1-spec 0.2",
         "warning": "Handshake packets contain dummy Noise bytes and are not valid Noise IK messages. "
                    "AEAD keys are standalone deterministic examples, not Noise-derived traffic keys.",
@@ -165,14 +194,20 @@ def build():
     }
 
     fixtures["handshake_ik"] = handshake_ik()
+    # Version 2, as an enrollment: psk_id is the invite ID and the PSK the
+    # invite's enroll_psk.
+    fixtures["psk_derivations"] = d = psk_derivations()
+    fixtures["handshake_ikpsk2"] = handshake_ik(2, bytes.fromhex(d["enroll_psk_hex"]),
+                                                bytes.fromhex(d["invite_id_hex"]))
 
     # --- Packets -------------------------------------------------------------
     init = handshake_init(CLIENT_CID, b"\x00" * 16, bytes(range(96)))
     init_cookie = handshake_init(CLIENT_CID, bytes(range(0xE0, 0xF0)), bytes(range(96)))
+    init2 = handshake_init(CLIENT_CID, b"\x00" * 16, bytes(range(104)), 2)
     resp = handshake_resp(CLIENT_CID, bytes(range(0x80, 0x80 + 72)))
     cookie_reply = bytes([COOKIE_REPLY]) + CLIENT_CID + bytes(range(0xE0, 0xF0))
     reset = bytes([STATELESS_RESET]) + RELAY_CID + bytes(range(0x30, 0x40))
-    assert (len(init), len(resp), len(cookie_reply), len(reset)) == (122, 81, 25, 25)
+    assert (len(init), len(init2), len(resp), len(cookie_reply), len(reset)) == (122, 130, 81, 25, 25)
     fixtures["packets"] = {
         "handshake_init": {"sender_cid_hex": CLIENT_CID.hex(), "cookie_hex": "00" * 16,
                            "noise_msg1_hex": bytes(range(96)).hex(), "packet_hex": init.hex()},
@@ -180,6 +215,8 @@ def build():
                                        "cookie_hex": bytes(range(0xE0, 0xF0)).hex(),
                                        "noise_msg1_hex": bytes(range(96)).hex(),
                                        "packet_hex": init_cookie.hex()},
+        "handshake_init_v2": {"sender_cid_hex": CLIENT_CID.hex(), "cookie_hex": "00" * 16,
+                              "noise_msg1_hex": bytes(range(104)).hex(), "packet_hex": init2.hex()},
         "handshake_resp": {"dest_cid_hex": CLIENT_CID.hex(),
                            "noise_msg2_hex": bytes(range(0x80, 0x80 + 72)).hex(), "packet_hex": resp.hex()},
         "cookie_reply": {"dest_cid_hex": CLIENT_CID.hex(), "cookie_hex": bytes(range(0xE0, 0xF0)).hex(),
@@ -331,7 +368,10 @@ def build():
         {"name": "unknown type", "hex": "09" + good_data[1:].hex()},
         {"name": "init too short", "hex": init[:-1].hex()},
         {"name": "init too long", "hex": (init + b"\x00").hex()},
-        {"name": "init unknown version", "hex": (init[:1] + b"\x02" + init[2:]).hex()},
+        {"name": "init unknown version", "hex": (init[:1] + b"\x03" + init[2:]).hex()},
+        {"name": "init version 2 at version 1 size", "hex": (init[:1] + b"\x02" + init[2:]).hex()},
+        {"name": "init version 1 at version 2 size", "hex": (init2[:1] + b"\x01" + init2[2:]).hex()},
+        {"name": "init version 2 too long", "hex": (init2 + b"\x00").hex()},
         {"name": "resp wrong size", "hex": resp[:-1].hex()},
         {"name": "cookie reply wrong size", "hex": (cookie_reply + b"\x00").hex()},
         {"name": "reset wrong size", "hex": reset[:-1].hex()},

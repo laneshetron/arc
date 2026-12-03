@@ -163,7 +163,7 @@ The first byte of every ARC packet is its **type**:
 
 | Type | Name | Direction | Size (bytes) |
 |---|---|---|---|
-| `0x01` | `HANDSHAKE_INIT` | client → relay | exactly 122 |
+| `0x01` | `HANDSHAKE_INIT` | client → relay | exactly 122 (version 1) or 130 (version 2) |
 | `0x02` | `HANDSHAKE_RESP` | relay → client | exactly 81 |
 | `0x03` | `COOKIE_REPLY` | relay → client | exactly 25 |
 | `0x04` | `DATA` | both | 37 – 16,384 |
@@ -171,7 +171,8 @@ The first byte of every ARC packet is its **type**:
 | `0x10` | `CELL` (carrier fragment, §12) | both | 19 – 16,384 |
 
 - Protocol name: `ARC/1`. The protocol version (`0x01`) is carried explicitly only in `HANDSHAKE_INIT` and is bound into the Noise prologue, so it cannot be downgraded without detection. All later packets of a session inherit the session's version.
-- A relay MUST silently drop a `HANDSHAKE_INIT` with an unknown version. A future version negotiation mechanism requires a separately authenticated extension; there is no unauthenticated downgrade fallback.
+- Version `0x02` is the handshake with a pre-shared key (`psk-handshake.md`). Only `HANDSHAKE_INIT` differs: its size is checked against its version, and an INIT of the other version's size is malformed.
+- A relay MUST silently drop a `HANDSHAKE_INIT` with an unknown version, or with version 2 if it holds no PSKs. A future version negotiation mechanism requires a separately authenticated extension; there is no unauthenticated downgrade fallback.
 - Endpoints MUST silently drop packets with an unknown type, an invalid size for their type, or nonzero reserved bits. They MAY emit a rate-limited `ERROR` frame on an authenticated path.
 - Maximum ARC packet size: **16,384 bytes**.
 - There is no magic number. Type codes plus exact sizes are enough to separate ARC packets from noise, and every packet that matters is authenticated. Leaving magic out saves bytes on every packet.
@@ -188,6 +189,8 @@ Offset  Size  Field
 10      16    cookie      = all zero, or the cookie from a COOKIE_REPLY (§9.3)
 26      96    noise_msg1  = Noise IK message 1: e (32) || encrypted s (48) || encrypted empty payload (16)
 ```
+
+Version 2 (`psk-handshake.md` §4.2) is 130 bytes: `version = 0x02`, and `noise_msg1` is 104 bytes, Noise IKpsk2 message 1 with the 8-byte `psk_id` as its payload (8 + 16).
 
 ### 8.2 `HANDSHAKE_RESP` (relay → client, 81 bytes)
 
@@ -252,7 +255,7 @@ Plaintext = concatenated frame TLVs
 
 ### 9.1 Required cipher suite
 
-ARC/1 MUST use the established **`Noise_IK_25519_ChaChaPoly_SHA256`** handshake pattern.
+ARC/1 MUST use the established **`Noise_IK_25519_ChaChaPoly_SHA256`** handshake pattern for version 1, and **`Noise_IKpsk2_25519_ChaChaPoly_SHA256`** for version 2, whose pre-shared key keeps sessions confidential and both sides authenticated even if X25519 is broken (`psk-handshake.md`). The relay picks the PSK after reading message 1, from the client's static key and the `psk_id` it carries; the rest of this section applies to both versions.
 
 Each relay has a persistent X25519 static key pair. A client MUST obtain the relay static public key from trusted configuration or another authenticated provisioning mechanism. IK requires the initiator to know the responder's static key, so the pin is **built into the handshake**: if the configured key is wrong, the relay cannot decrypt message 1 and the client cannot decrypt message 2. No separate "verify the pin" step exists for an implementation to forget.
 
@@ -260,7 +263,7 @@ The client has a static X25519 key (persistent or per install). The relay learns
 
 **Noise prologue:** `UTF8("ARC/1") || version[1] || sender_cid[8]`, which is `"ARC/1"` followed by bytes 1–9 of the `HANDSHAKE_INIT`. The cookie is left out so a client can add one without generating a new message 1.
 
-**Noise payloads:** message 1: empty. Message 2: `relay_cid[8] || reset_token[16]`.
+**Noise payloads:** message 1: empty in version 1, `psk_id[8]` in version 2. Message 2: `relay_cid[8] || reset_token[16]`.
 
 **Traffic keys:** Noise `Split()` produces the epoch-0 keys: the first key for client→relay, the second for relay→client. The relay derives them after writing message 2, and the client after reading it. The standard sequential Noise transport wrapper is **not** used, because datagrams may arrive out of order. Implementations need a vetted Noise library that supports encryption with an explicit nonce under the split cipher states.
 

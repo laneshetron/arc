@@ -61,17 +61,40 @@ func BenchmarkReplayWindow(b *testing.B) {
 	}
 }
 
-func BenchmarkHandshake(b *testing.B) {
+// benchConfigs returns a client and relay configuration for each
+// handshake version.
+func benchConfigs() map[string]struct {
+	c ClientConfig
+	r RelayConfig
+} {
 	client, _ := GenerateStaticKey(nil)
 	relay, _ := GenerateStaticKey(nil)
+	psk := PSK{1}
+	lookup := func([]byte, PSKID) (PSK, bool) { return psk, true }
+	return map[string]struct {
+		c ClientConfig
+		r RelayConfig
+	}{
+		"v1": {ClientConfig{Static: client, RelayPublic: relay.Public}, RelayConfig{Static: relay}},
+		"v2": {ClientConfig{Static: client, RelayPublic: relay.Public, PSK: &psk}, RelayConfig{Static: relay, LookupPSK: lookup}},
+	}
+}
+
+func BenchmarkHandshake(b *testing.B) {
+	for name, cfg := range benchConfigs() {
+		b.Run(name, func(b *testing.B) { benchHandshake(b, cfg.c, cfg.r) })
+	}
+}
+
+func benchHandshake(b *testing.B, cc ClientConfig, rc RelayConfig) {
 	b.ReportAllocs()
 	for b.Loop() {
-		ch, err := NewClientHandshake(ClientConfig{Static: client, RelayPublic: relay.Public})
+		ch, err := NewClientHandshake(cc)
 		if err != nil {
 			b.Fatal(err)
 		}
 		init := ch.Init(nil)
-		rr, err := RespondHandshake(RelayConfig{Static: relay}, &init, wire.CID{1}, wire.Token{})
+		rr, err := RespondHandshake(rc, &init, wire.CID{1}, wire.Token{})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -84,15 +107,17 @@ func BenchmarkHandshake(b *testing.B) {
 // BenchmarkRelayHandshakeCost is the relay's work per HANDSHAKE_INIT, the
 // figure that matters for flood resistance.
 func BenchmarkRelayHandshakeCost(b *testing.B) {
-	client, _ := GenerateStaticKey(nil)
-	relay, _ := GenerateStaticKey(nil)
-	ch, _ := NewClientHandshake(ClientConfig{Static: client, RelayPublic: relay.Public})
-	init := ch.Init(nil)
-	b.ReportAllocs()
-	for b.Loop() {
-		if _, err := RespondHandshake(RelayConfig{Static: relay}, &init, wire.CID{1}, wire.Token{}); err != nil {
-			b.Fatal(err)
-		}
+	for name, cfg := range benchConfigs() {
+		b.Run(name, func(b *testing.B) {
+			ch, _ := NewClientHandshake(cfg.c)
+			init := ch.Init(nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := RespondHandshake(cfg.r, &init, wire.CID{1}, wire.Token{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

@@ -14,20 +14,34 @@ import (
 	"github.com/laneshetron/arc/internal/wire"
 )
 
+type handshakeVector struct {
+	ClientStaticPrivate    string `json:"client_static_private_hex"`
+	ClientStaticPublic     string `json:"client_static_public_hex"`
+	ClientEphemeralPrivate string `json:"client_ephemeral_private_hex"`
+	RelayStaticPrivate     string `json:"relay_static_private_hex"`
+	RelayStaticPublic      string `json:"relay_static_public_hex"`
+	RelayEphemeralPrivate  string `json:"relay_ephemeral_private_hex"`
+	Msg2Payload            string `json:"msg2_payload_hex"`
+	HandshakeInit          string `json:"handshake_init_hex"`
+	HandshakeResp          string `json:"handshake_resp_hex"`
+	ClientToRelayKey       string `json:"client_to_relay_key_hex"`
+	RelayToClientKey       string `json:"relay_to_client_key_hex"`
+	PSK                    string `json:"psk_hex"`
+	PSKID                  string `json:"psk_id_hex"`
+}
+
 type fixtures struct {
-	HandshakeIK struct {
-		ClientStaticPrivate    string `json:"client_static_private_hex"`
-		ClientStaticPublic     string `json:"client_static_public_hex"`
-		ClientEphemeralPrivate string `json:"client_ephemeral_private_hex"`
-		RelayStaticPrivate     string `json:"relay_static_private_hex"`
-		RelayStaticPublic      string `json:"relay_static_public_hex"`
-		RelayEphemeralPrivate  string `json:"relay_ephemeral_private_hex"`
-		Msg2Payload            string `json:"msg2_payload_hex"`
-		HandshakeInit          string `json:"handshake_init_hex"`
-		HandshakeResp          string `json:"handshake_resp_hex"`
-		ClientToRelayKey       string `json:"client_to_relay_key_hex"`
-		RelayToClientKey       string `json:"relay_to_client_key_hex"`
-	} `json:"handshake_ik"`
+	HandshakeIK     handshakeVector `json:"handshake_ik"`
+	HandshakeIKpsk2 handshakeVector `json:"handshake_ikpsk2"`
+	PSKDerivations  struct {
+		PSKKey       string `json:"psk_key_hex"`
+		DeviceID     string `json:"device_id_hex"`
+		DevicePSK    string `json:"device_psk_hex"`
+		InviteID     string `json:"invite_id_hex"`
+		InviteSecret string `json:"invite_secret_hex"`
+		EnrollPSK    string `json:"enroll_psk_hex"`
+		Wrap         string `json:"invite_psk_wrap_hex"`
+	} `json:"psk_derivations"`
 	DataAEAD struct {
 		Key       string `json:"key_hex"`
 		PathID    uint32 `json:"path_id"`
@@ -99,8 +113,20 @@ func staticKey(t *testing.T, priv string) StaticKey {
 
 // TestHandshakeVector checks flynn/noise against the vector produced by the
 // independent Python noiseprotocol implementation.
-func TestHandshakeVector(t *testing.T) {
-	f := loadFixtures(t).HandshakeIK
+func TestHandshakeVector(t *testing.T) { checkHandshakeVector(t, loadFixtures(t).HandshakeIK) }
+
+// TestHandshakePSKVector is the same for version 2: Noise_IKpsk2 with the
+// PSK ID in message 1, set up as an enrollment (spec/psk-handshake.md).
+func TestHandshakePSKVector(t *testing.T) {
+	f := loadFixtures(t).HandshakeIKpsk2
+	if f.PSK == "" {
+		t.Fatal("no version 2 vector")
+	}
+	checkHandshakeVector(t, f)
+}
+
+func checkHandshakeVector(t *testing.T, f handshakeVector) {
+	t.Helper()
 	clientStatic := staticKey(t, f.ClientStaticPrivate)
 	relayStatic := staticKey(t, f.RelayStaticPrivate)
 	if hex.EncodeToString(relayStatic.Public) != f.RelayStaticPublic {
@@ -111,12 +137,24 @@ func TestHandshakeVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch, err := NewClientHandshake(ClientConfig{
+	cc := ClientConfig{
 		Static:      clientStatic,
 		RelayPublic: relayStatic.Public,
 		SenderCID:   wantInit.SenderCID,
 		Rand:        bytes.NewReader(unhex(t, f.ClientEphemeralPrivate)),
-	})
+	}
+	rc := RelayConfig{
+		Static: relayStatic,
+		Rand:   bytes.NewReader(unhex(t, f.RelayEphemeralPrivate)),
+	}
+	if f.PSK != "" {
+		psk, id := PSK(unhex(t, f.PSK)), PSKID(unhex(t, f.PSKID))
+		cc.PSK, cc.PSKID = &psk, id
+		rc.LookupPSK = func(static []byte, got PSKID) (PSK, bool) {
+			return psk, got == id && bytes.Equal(static, clientStatic.Public)
+		}
+	}
+	ch, err := NewClientHandshake(cc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,12 +165,12 @@ func TestHandshakeVector(t *testing.T) {
 
 	payload := unhex(t, f.Msg2Payload)
 	relayCID, token := wire.CID(payload[:8]), wire.Token(payload[8:])
-	rr, err := RespondHandshake(RelayConfig{
-		Static: relayStatic,
-		Rand:   bytes.NewReader(unhex(t, f.RelayEphemeralPrivate)),
-	}, &init, relayCID, token)
+	rr, err := RespondHandshake(rc, &init, relayCID, token)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if rr.Decoy || rr.Version != init.Version {
+		t.Errorf("relay result: version %d, decoy %v", rr.Version, rr.Decoy)
 	}
 	if got := rr.Resp.Append(nil); hex.EncodeToString(got) != f.HandshakeResp {
 		t.Fatalf("HANDSHAKE_RESP =\n%x\nwant\n%s", got, f.HandshakeResp)
@@ -151,6 +189,128 @@ func TestHandshakeVector(t *testing.T) {
 	c2r, r2c := key32(t, f.ClientToRelayKey), key32(t, f.RelayToClientKey)
 	if cr.Keys != (TrafficKeys{Send: c2r, Recv: r2c}) || rr.Keys != (TrafficKeys{Send: r2c, Recv: c2r}) {
 		t.Errorf("traffic keys do not match the vector")
+	}
+}
+
+func TestPSKDerivationVectors(t *testing.T) {
+	f := loadFixtures(t).PSKDerivations
+	key := unhex(t, f.PSKKey)
+	if got := DevicePSK(key, [8]byte(unhex(t, f.DeviceID))); hex.EncodeToString(got[:]) != f.DevicePSK {
+		t.Errorf("DevicePSK = %x", got)
+	}
+	if got := EnrollPSK(unhex(t, f.InviteSecret)); hex.EncodeToString(got[:]) != f.EnrollPSK {
+		t.Errorf("EnrollPSK = %x", got)
+	}
+	if got := InvitePSKWrap(key, [8]byte(unhex(t, f.InviteID))); hex.EncodeToString(got[:]) != f.Wrap {
+		t.Errorf("InvitePSKWrap = %x", got)
+	}
+}
+
+// pskPair returns a version 2 client handshake under psk, and the PSK
+// lookup of a relay that knows relayPSK for that client.
+func pskPair(t *testing.T, psk, relayPSK PSK) (*ClientHandshake, RelayConfig) {
+	t.Helper()
+	client, _ := GenerateStaticKey(nil)
+	relay, _ := GenerateStaticKey(nil)
+	id := PSKID{1}
+	ch, err := NewClientHandshake(ClientConfig{Static: client, RelayPublic: relay.Public, PSK: &psk, PSKID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ch, RelayConfig{Static: relay, LookupPSK: func(static []byte, got PSKID) (PSK, bool) {
+		return relayPSK, got == id && bytes.Equal(static, client.Public)
+	}}
+}
+
+func TestHandshakePSK(t *testing.T) {
+	ch, rc := pskPair(t, PSK{7}, PSK{7})
+	init := ch.Init(nil)
+	if init.Version != wire.Version2 || len(init.Append(nil)) != wire.HandshakeInit2Len {
+		t.Fatalf("INIT version %d, %d bytes", init.Version, len(init.Append(nil)))
+	}
+	rr, err := RespondHandshake(rc, &init, wire.CID{7}, wire.Token{8})
+	if err != nil || rr.Decoy || rr.Version != wire.Version2 || rr.PSKID != (PSKID{1}) {
+		t.Fatalf("relay: %+v, %v", rr, err)
+	}
+	cr, err := ch.Finish(&rr.Resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Keys.Send != rr.Keys.Recv || cr.Keys.Recv != rr.Keys.Send {
+		t.Error("keys disagree")
+	}
+}
+
+// TestHandshakeWrongPSK: an attacker who can compute X25519 but lacks the
+// PSK is in the position of a peer with the wrong one. Neither side
+// completes against it.
+func TestHandshakeWrongPSK(t *testing.T) {
+	// The relay holds another PSK, as an impostor relay would: the client
+	// rejects its response.
+	ch, rc := pskPair(t, PSK{7}, PSK{8})
+	init := ch.Init(nil)
+	rr, err := RespondHandshake(rc, &init, wire.CID{}, wire.Token{})
+	if err != nil {
+		t.Fatal(err) // message 1 does not depend on the PSK's value
+	}
+	if _, err := ch.Finish(&rr.Resp); err == nil {
+		t.Fatal("client accepted a response under another PSK")
+	}
+
+	// The client holds another PSK, as an impostor client would: the keys
+	// the relay derives are not the client's.
+	ch, rc = pskPair(t, PSK{9}, PSK{7})
+	init = ch.Init(nil)
+	rr, _ = RespondHandshake(rc, &init, wire.CID{}, wire.Token{})
+	if cr, err := ch.Finish(&rr.Resp); err == nil && cr.Keys.Send == rr.Keys.Recv {
+		t.Fatal("relay and a client with another PSK agree on keys")
+	}
+}
+
+// TestHandshakeUnknownPSKIsADecoy: a relay with no PSK for the ID still
+// answers, so a prober cannot tell, but no one can complete it.
+func TestHandshakeUnknownPSKIsADecoy(t *testing.T) {
+	ch, rc := pskPair(t, PSK{7}, PSK{7})
+	lookup := rc.LookupPSK
+	rc.LookupPSK = func(static []byte, id PSKID) (PSK, bool) {
+		psk, _ := lookup(static, id)
+		return psk, false // found nothing, though psk is the client's
+	}
+	init := ch.Init(nil)
+	rr, err := RespondHandshake(rc, &init, wire.CID{}, wire.Token{})
+	if err != nil || !rr.Decoy {
+		t.Fatalf("decoy: %+v, %v", rr, err)
+	}
+	if _, err := ch.Finish(&rr.Resp); err == nil {
+		t.Fatal("client completed against a decoy")
+	}
+}
+
+// TestHandshakeVersionsDoNotCross: a relay with no PSKs refuses version 2
+// outright, and each version's INIT fails as the other's.
+func TestHandshakeVersionsDoNotCross(t *testing.T) {
+	ch, rc := pskPair(t, PSK{7}, PSK{7})
+	init := ch.Init(nil)
+	if _, err := RespondHandshake(RelayConfig{Static: rc.Static}, &init, wire.CID{}, wire.Token{}); !errors.Is(err, ErrVersion) {
+		t.Fatalf("relay without PSKs: %v, want ErrVersion", err)
+	}
+
+	// A version 2 message 1 relabelled version 1: the prologue binds the
+	// version, so it does not decrypt (and its size alone is rejected on
+	// the wire).
+	v1 := init
+	v1.Version = wire.Version1
+	if _, err := RespondHandshake(rc, &v1, wire.CID{}, wire.Token{}); err == nil {
+		t.Fatal("version 2 INIT accepted as version 1")
+	}
+
+	// A version 1 INIT relabelled version 2 and padded to its size.
+	client, _ := GenerateStaticKey(nil)
+	ch1, _ := NewClientHandshake(ClientConfig{Static: client, RelayPublic: rc.Static.Public})
+	v2 := ch1.Init(nil)
+	v2.Version = wire.Version2
+	if _, err := RespondHandshake(rc, &v2, wire.CID{}, wire.Token{}); err == nil {
+		t.Fatal("version 1 INIT accepted as version 2")
 	}
 }
 
