@@ -1,12 +1,20 @@
-package main
+// Package client sets up and runs an ARC tunnel client: it opens the
+// carriers, runs the session engine over a packet device the caller
+// provides, and reports the network the relay assigns, so that each
+// platform can apply it its own way (spec §17).
+package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
+	"os"
 	"time"
 
 	"github.com/laneshetron/arc/internal/carrier/sockopt"
@@ -16,8 +24,8 @@ import (
 	"github.com/laneshetron/arc/internal/tun"
 )
 
-// carrierOptions are the flags that choose a client's carriers.
-type carrierOptions struct {
+// CarrierOptions choose a client's carriers.
+type CarrierOptions struct {
 	Relay     netip.AddrPort
 	Binds     []string
 	NoOffload bool
@@ -36,10 +44,10 @@ type carrierOptions struct {
 	RotateBytes              int64 // stream connections rotate after this many bytes received; 0: learn
 }
 
-// openCarriers opens a UDP carrier per interface, unless NoUDP, and a TLS
+// OpenCarriers opens a UDP carrier per interface, unless NoUDP, and a TLS
 // or front carrier per interface when asked. The returned function closes
-// them.
-func openCarriers(log *slog.Logger, o carrierOptions) ([]engine.Carrier, func(), error) {
+// them. Ending ctx stops setup: OpenCarriers then returns ctx's error.
+func OpenCarriers(ctx context.Context, log *slog.Logger, o CarrierOptions) ([]engine.Carrier, func(), error) {
 	var closers []io.Closer
 	closeAll := func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -49,6 +57,9 @@ func openCarriers(log *slog.Logger, o carrierOptions) ([]engine.Carrier, func(),
 	fail := func(err error) ([]engine.Carrier, func(), error) {
 		closeAll()
 		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
 	}
 	if o.NoUDP && o.TLS == "" && o.Front == "" {
 		return fail(errors.New("-no-udp needs -tls or -front"))
@@ -64,9 +75,12 @@ func openCarriers(log *slog.Logger, o carrierOptions) ([]engine.Carrier, func(),
 	resolved := map[string]resolution{}
 	for _, addr := range []string{o.TLS, o.Front} {
 		if _, done := resolved[addr]; addr != "" && !done {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			eps, err := resolveEndpoints(ctx, addr)
+			lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			eps, err := resolveEndpoints(lctx, addr)
 			cancel()
+			if ctx.Err() != nil {
+				return fail(ctx.Err())
+			}
 			resolved[addr] = resolution{eps, err}
 		}
 	}
@@ -199,4 +213,28 @@ func sharesStreamAddr(log *slog.Logger, relay netip.AddrPort, resolved map[strin
 		}
 	}
 	return false
+}
+
+// clientTLS builds the TLS configuration for -tls: the system roots or the
+// -tls-ca file, and the server name from -tls-server-name or the -tls host.
+func clientTLS(addr, caFile, serverName string) (*tls.Config, error) {
+	if serverName == "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("-tls: %w", err)
+		}
+		serverName = host
+	}
+	cfg := &tls.Config{ServerName: serverName}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("-tls-ca: no certificates in %s", caFile)
+		}
+	}
+	return cfg, nil
 }
