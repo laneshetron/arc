@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -37,7 +38,7 @@ func main() {
 	var err error
 	switch {
 	case len(os.Args) >= 2 && os.Args[1] == "run":
-		err = run(os.Args[2:])
+		os.Exit(runMain(os.Args[2:]))
 	case len(os.Args) >= 2 && os.Args[1] == "enroll":
 		err = enroll(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "invite":
@@ -69,7 +70,29 @@ func (p *prefixList) Set(s string) error {
 	return nil
 }
 
-func run(args []string) error {
+// runMain runs the tunnel and returns the exit code. It owns the
+// console, so the final error goes the same bounded way as every log line.
+func runMain(args []string) int {
+	// The event loop logs, so a write to stderr must never block it: a
+	// terminal or pipe nobody reads would stop the tunnel. Nor may a reader
+	// that goes away kill the client: with SIGPIPE ignored, stderr writes
+	// fail with EPIPE and the console discards from then on.
+	signal.Ignore(syscall.SIGPIPE)
+	console := diag.NewConsole(os.Stderr, 0)
+	err := run(args, console)
+	if err != nil {
+		fmt.Fprintln(console, "arc-client:", err)
+	}
+	// Bounded: a reader that is not keeping up must not keep a client that
+	// has failed from exiting, so its supervisor can restart it.
+	console.Close(2 * time.Second)
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func run(args []string, console io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	profileDir := fs.String("profile", "", "use the profile arc-client enroll wrote in this directory: its key, token and relay settings, which other flags override")
 	relay := fs.String("relay", "", "relay UDP address, host:port")
@@ -170,13 +193,6 @@ func run(args []string) error {
 	}
 	defer stopProfiles()
 
-	// The event loop logs, so a write to stderr must never block it: a
-	// terminal or pipe nobody reads would stop the tunnel. Nor may a reader
-	// that goes away kill the client: with SIGPIPE ignored, stderr writes
-	// fail with EPIPE and Console discards from then on.
-	signal.Ignore(syscall.SIGPIPE)
-	console := diag.NewConsole(os.Stderr, 0)
-	defer console.Close(2 * time.Second)
 	log := slog.New(slog.NewTextHandler(console, nil))
 	if *shareDiagnostics && *journalFile == "" {
 		*journalFile = "journal.jsonl"

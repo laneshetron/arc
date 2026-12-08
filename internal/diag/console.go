@@ -3,124 +3,92 @@ package diag
 import (
 	"fmt"
 	"io"
-	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/rs/zerolog/diode"
 )
 
-// DefaultConsoleBuffer is how much log output a Console holds for a slow
-// reader: hours of -status lines, a few seconds of a burst.
-const DefaultConsoleBuffer = 1 << 20
+// DefaultConsoleRecords is how many log records a Console holds for a slow
+// reader: over an hour of -status lines, a few seconds of a burst. The
+// bound is in records, not bytes: the client's records are single slog
+// lines, well under 1 KB, so this is about 1 MB at worst.
+const DefaultConsoleRecords = 4096
+
+// consolePoll is how often an idle Console looks for new records. Polling
+// rather than diode's waiter, whose Set can broadcast between the reader's
+// empty check and its wait, leaving a record unwritten until the next one
+// arrives: with -status off, possibly a long time.
+const consolePoll = 100 * time.Millisecond
 
 // Console is an io.Writer for log output (stderr) that never blocks its
 // caller. The client logs from its event loop, and a write to a terminal
-// or pipe nobody reads blocks once the kernel's buffer is full: an agent
+// or pipe nobody reads blocks once the kernel's buffer is full: a tool
 // that reads a terminal every few minutes, or Ctrl-S, would stop the
-// tunnel with it. Console queues writes for a goroutine that drains them
-// to the underlying writer, drops what does not fit, and reports how much
-// it dropped once output flows again. After the underlying writer fails
-// (its reader gone: EPIPE), Console discards everything.
+// tunnel with it.
+//
+// Records go into a ring buffer (zerolog's diode) drained to the
+// underlying writer by its own goroutine. When the ring is full, the
+// oldest unwritten records are overwritten, and a line reporting how many
+// were lost is written where they would have been. Once the underlying
+// writer fails (its reader gone: EPIPE), everything is discarded. Console
+// never closes the underlying writer.
+//
+// Writes must not be concurrent (slog's handlers serialize them):
+// concurrent writers can collide in the ring, and diode then reports the
+// collision through the standard log package, which writes to stderr
+// synchronously.
 type Console struct {
-	w   io.Writer
-	max int
-
-	mu      sync.Mutex
-	queue   [][]byte
-	queued  int  // bytes in queue
-	dropped int  // writes dropped since the last report
-	failed  bool // the underlying writer failed; discard
-	closed  bool
-	wake    chan struct{}
-	done    chan struct{}
+	d    diode.Writer
+	sink *consoleSink
 }
 
-// NewConsole starts a Console writing to w and holding at most max bytes
-// (DefaultConsoleBuffer if max <= 0).
-func NewConsole(w io.Writer, max int) *Console {
-	if max <= 0 {
-		max = DefaultConsoleBuffer
-	}
-	c := &Console{w: w, max: max, wake: make(chan struct{}, 1), done: make(chan struct{})}
-	go c.drain()
-	return c
+// consoleSink writes to the underlying writer until a write fails. It has
+// no Close method, so diode's Close leaves the underlying writer open.
+type consoleSink struct {
+	w      io.Writer
+	failed atomic.Bool
 }
 
-// Write queues a copy of p and returns at once. A write that does not fit
-// is dropped whole (slog writes one record per call, so no line is cut).
-func (c *Console) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	switch {
-	case c.failed || c.closed:
-	case c.queued+len(p) > c.max:
-		c.dropped++
-	default:
-		c.queue = append(c.queue, append([]byte(nil), p...))
-		c.queued += len(p)
-	}
-	c.mu.Unlock()
-	select {
-	case c.wake <- struct{}{}:
-	default:
+func (s *consoleSink) Write(p []byte) (int, error) {
+	if !s.failed.Load() {
+		if _, err := s.w.Write(p); err != nil {
+			s.failed.Store(true)
+		}
 	}
 	return len(p), nil
 }
 
-// Dropped reports how many writes were dropped and not yet reported.
-func (c *Console) Dropped() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.dropped
-}
-
-func (c *Console) drain() {
-	defer close(c.done)
-	for {
-		c.mu.Lock()
-		for len(c.queue) == 0 && c.dropped == 0 && !c.closed {
-			c.mu.Unlock()
-			<-c.wake
-			c.mu.Lock()
-		}
-		if len(c.queue) == 0 && c.dropped == 0 { // closed and drained
-			c.mu.Unlock()
-			return
-		}
-		batch, dropped := c.queue, c.dropped
-		c.queue, c.queued, c.dropped = nil, 0, 0
-		c.mu.Unlock()
-
-		var err error
-		// Reported ahead of the batch, so the reader learns of the gap
-		// before the lines that follow it.
-		if dropped > 0 {
-			_, err = fmt.Fprintf(c.w, "arc: dropped %d log lines: nothing read this output while its buffer was full\n", dropped)
-		}
-		for _, b := range batch {
-			if err != nil {
-				break
-			}
-			_, err = c.w.Write(b)
-		}
-		if err != nil {
-			c.mu.Lock()
-			c.failed, c.queue, c.queued, c.dropped = true, nil, 0, 0
-			c.mu.Unlock()
-		}
+// NewConsole starts a Console writing to w and holding at most records
+// unwritten records (DefaultConsoleRecords if records <= 0).
+func NewConsole(w io.Writer, records int) *Console {
+	if records <= 0 {
+		records = DefaultConsoleRecords
 	}
+	s := &consoleSink{w: w}
+	// The alert runs on the draining goroutine, just before the first
+	// record after the gap, so the report sits where the loss was.
+	alert := func(missed int) {
+		fmt.Fprintf(s, "arc: dropped %d log lines: nothing read this output while its buffer was full\n", missed)
+	}
+	return &Console{d: diode.NewWriter(s, records, consolePoll, alert), sink: s}
 }
 
-// Close stops accepting writes and waits up to timeout for what is queued
-// to be written, so a final error reaches a reader that is keeping up
-// without letting one that is not hold up exit.
+// Write queues a copy of p and returns at once.
+func (c *Console) Write(p []byte) (int, error) { return c.d.Write(p) }
+
+// Close stops the Console and waits up to timeout for what is queued to
+// be written, so a final error reaches a reader that is keeping up without
+// letting one that is not hold up exit. Records written after Close are
+// discarded.
 func (c *Console) Close(timeout time.Duration) {
-	c.mu.Lock()
-	c.closed = true
-	c.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		c.d.Close()
+		close(done)
+	}()
 	select {
-	case c.wake <- struct{}{}:
-	default:
-	}
-	select {
-	case <-c.done:
+	case <-done:
 	case <-time.After(timeout):
 	}
 }

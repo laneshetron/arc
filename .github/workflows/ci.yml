@@ -89,6 +89,9 @@ jobs:
       - name: devices managing devices end to end in network namespaces
         if: success() || failure()
         run: sudo ./test/netns/devices.sh bin
+      - name: client console with an unread stderr in network namespaces
+        if: success() || failure()
+        run: sudo ./test/netns/stderr.sh bin
 
   # arc through mini-tspu, a private model of Russia's TSPU
   # (spec/freeze-and-udp-ban.md). Checking it out needs a read-only token
