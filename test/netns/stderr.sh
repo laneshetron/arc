@@ -28,9 +28,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# stalled_pipe FIFO BYTES: a pipe held open by a reader that never reads,
-# already holding BYTES of the kernel's 64 KB, so the client fills the rest
-# in seconds rather than hours. Opens fd 3 as its writer.
+# stalled_pipe FIFO ROOM: a pipe held open by a reader that never reads,
+# filled to its capacity, whatever that is, then with ROOM bytes read back
+# out, so the client fills the rest in seconds rather than hours. Opens fd 3
+# as its writer. Nonblocking writes stop at EAGAIN: 512-byte writes (under
+# PIPE_BUF, so each fits whole or not at all), then single bytes for the
+# remainder. Every step is bounded, so a surprise fails setup, not hangs it.
 stalled_pipe() {
   mkfifo "$1"
   # shellcheck disable=SC2217 # it holds the pipe open and never reads it
@@ -38,7 +41,11 @@ stalled_pipe() {
   HOLDER=$!
   HOLDERS+=("$HOLDER")
   exec 3>"$1"
-  head -c "$2" /dev/zero >&3
+  timeout 10 dd if=/dev/zero of="$1" bs=512 oflag=nonblock status=none 2>/dev/null || true
+  timeout 10 dd if=/dev/zero of="$1" bs=1 oflag=nonblock status=none 2>/dev/null || true
+  if (($2 > 0)) && ! timeout 5 head -c "$2" "$1" >/dev/null; then
+    fail "could not make room in the stalled pipe"; exit 1
+  fi
 }
 in_pipe_write() { grep -q anon_pipe_write /proc/"$1"/task/*/wchan 2>/dev/null; }
 
@@ -54,7 +61,7 @@ PIDS+=("$!")
 wait_until 10 $R ip addr show arc0 || { fail "relay did not start"; exit 1; }
 
 # --- a stderr nobody reads --------------------------------------------------
-stalled_pipe "$WORK/stderr" 61440
+stalled_pipe "$WORK/stderr" 4096
 $C "$BIN/arc-client" run -relay 192.168.10.2:4433 -relay-key "$RELAY_PUB" -token-file "$WORK/token" \
   -route 192.168.20.0/24 -bind c0 -status 100ms >&3 2>&3 &
 CLIENT=$!
@@ -93,7 +100,7 @@ wait "$CLIENT" 2>/dev/null || true
 # --- a failing client exits with stderr full --------------------------------
 # An unknown token ends the client; its last words go to a full pipe.
 echo "not-a-token" > "$WORK/bad-token"
-stalled_pipe "$WORK/stderr2" 65536
+stalled_pipe "$WORK/stderr2" 0
 start=$SECONDS
 $C "$BIN/arc-client" run -relay 192.168.10.2:4433 -relay-key "$RELAY_PUB" -token-file "$WORK/bad-token" \
   -route 192.168.20.0/24 -bind c0 >&3 2>&3 &

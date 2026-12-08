@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -164,6 +165,70 @@ func TestConsoleCloseGivesUpOnAStalledReader(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("Close took %v with a 100ms timeout", d)
 	}
+}
+
+func TestConsoleDiscardsWritesAfterClose(t *testing.T) {
+	var buf bytes.Buffer
+	c := NewConsole(&buf, 0)
+	c.Write([]byte("before\n"))
+	c.Close(5 * time.Second)
+	c.Write([]byte("after\n"))
+	c.StdLog().Write([]byte("after std\n"))
+	time.Sleep(3 * consolePoll) // were it queued, a drain would have had time
+	if got := buf.String(); got != "before\n" {
+		t.Fatalf("output %q, want only the record written before Close", got)
+	}
+}
+
+func TestConsoleDiscardsWritesAfterATimedOutClose(t *testing.T) {
+	g := newGate()
+	c := NewConsole(g, 0)
+	c.Write([]byte("before\n"))
+	waitEntered(t, g)
+	c.Close(50 * time.Millisecond) // times out: the drain is stuck in "before"
+	c.Write([]byte("after\n"))
+	close(g.open) // the reader resumes
+	c.d.Close()   // wait for the drain to finish
+	if got := g.String(); got != "before\n" {
+		t.Fatalf("output %q, want only the record written before Close", got)
+	}
+}
+
+func TestConsoleStdLogNeverBlocks(t *testing.T) {
+	g := newGate()
+	t.Cleanup(func() { close(g.open) })
+	c := NewConsole(g, 0)
+	l := log.New(c.StdLog(), "", 0)
+	within(t, 2*time.Second, "standard-log lines to a stalled reader", func() {
+		for i := 0; i < 10000; i++ {
+			l.Printf("std %d", i)
+		}
+	})
+}
+
+// Writers racing the drain for a slot make diode log a collision through
+// the standard log package. With its output on StdLog, no writer blocks
+// even while the reader is stalled.
+func TestConsoleCollisionsDoNotBlock(t *testing.T) {
+	g := newGate()
+	t.Cleanup(func() { close(g.open) })
+	c := NewConsole(g, 4)
+	prev := log.Writer()
+	log.SetOutput(c.StdLog())
+	t.Cleanup(func() { log.SetOutput(prev) })
+	within(t, 10*time.Second, "concurrent writes to a stalled console", func() {
+		var wg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 20000; i++ {
+					c.Write([]byte("x\n"))
+				}
+			}()
+		}
+		wg.Wait()
+	})
 }
 
 var _ io.Writer = (*Console)(nil)
