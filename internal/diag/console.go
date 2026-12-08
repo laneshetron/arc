@@ -34,14 +34,21 @@ const consolePoll = 100 * time.Millisecond
 // writer fails (its reader gone: EPIPE), everything is discarded. Console
 // never closes the underlying writer.
 //
-// Writes must not be concurrent (slog's handlers serialize them):
-// concurrent writers can collide in the ring, and diode then reports the
-// collision through the standard log package, which writes to stderr
-// synchronously.
+// Diode reports a collision in its ring (a write racing the drain for the
+// same slot, possible even with one writer) through the standard log
+// package, synchronously. Send that package's output to StdLog, never to
+// Console itself: a collision message written back into the ring could
+// collide again while the standard logger holds its lock.
 type Console struct {
-	d    diode.Writer
-	sink *consoleSink
+	d      diode.Writer
+	sink   *consoleSink
+	closed atomic.Bool
+	stdlog chan []byte
 }
+
+// stdLogQueue is how many standard-log lines StdLog holds for a slow
+// reader before dropping.
+const stdLogQueue = 64
 
 // consoleSink writes to the underlying writer until a write fails. It has
 // no Close method, so diode's Close leaves the underlying writer open.
@@ -71,17 +78,51 @@ func NewConsole(w io.Writer, records int) *Console {
 	alert := func(missed int) {
 		fmt.Fprintf(s, "arc: dropped %d log lines: nothing read this output while its buffer was full\n", missed)
 	}
-	return &Console{d: diode.NewWriter(s, records, consolePoll, alert), sink: s}
+	c := &Console{d: diode.NewWriter(s, records, consolePoll, alert), sink: s, stdlog: make(chan []byte, stdLogQueue)}
+	go func() {
+		for p := range c.stdlog {
+			s.Write(p)
+		}
+	}()
+	return c
 }
 
-// Write queues a copy of p and returns at once.
-func (c *Console) Write(p []byte) (int, error) { return c.d.Write(p) }
+// Write queues a copy of p and returns at once. After Close, or once the
+// underlying writer has failed, it discards p.
+func (c *Console) Write(p []byte) (int, error) {
+	if c.closed.Load() || c.sink.failed.Load() {
+		return len(p), nil
+	}
+	return c.d.Write(p)
+}
+
+// StdLog returns a writer for the standard log package (log.SetOutput),
+// which libraries such as diode itself and uTLS write to synchronously,
+// from any goroutine. It never blocks: lines that do not fit in a small
+// queue are dropped. It bypasses the ring, so its lines can appear out of
+// order with Console's.
+func (c *Console) StdLog() io.Writer { return stdLogWriter{c} }
+
+type stdLogWriter struct{ c *Console }
+
+func (w stdLogWriter) Write(p []byte) (int, error) {
+	if w.c.closed.Load() || w.c.sink.failed.Load() {
+		return len(p), nil
+	}
+	select {
+	case w.c.stdlog <- append([]byte(nil), p...):
+	default:
+	}
+	return len(p), nil
+}
 
 // Close stops the Console and waits up to timeout for what is queued to
 // be written, so a final error reaches a reader that is keeping up without
 // letting one that is not hold up exit. Records written after Close are
-// discarded.
+// discarded; records written before it may still reach the underlying
+// writer after a Close that timed out, should its reader resume.
 func (c *Console) Close(timeout time.Duration) {
+	c.closed.Store(true)
 	done := make(chan struct{})
 	go func() {
 		c.d.Close()

@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	stdlog "log"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -79,6 +80,7 @@ func runMain(args []string) int {
 	// fail with EPIPE and the console discards from then on.
 	signal.Ignore(syscall.SIGPIPE)
 	console := diag.NewConsole(os.Stderr, 0)
+	stdlog.SetOutput(console.StdLog()) // libraries' log.Print, and diode's own
 	err := run(args, console)
 	if err != nil {
 		fmt.Fprintln(console, "arc-client:", err)
