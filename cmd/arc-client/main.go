@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/laneshetron/arc/internal/client"
 	"github.com/laneshetron/arc/internal/crypto"
@@ -169,7 +170,14 @@ func run(args []string) error {
 	}
 	defer stopProfiles()
 
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	// The event loop logs, so a write to stderr must never block it: a
+	// terminal or pipe nobody reads would stop the tunnel. Nor may a reader
+	// that goes away kill the client: with SIGPIPE ignored, stderr writes
+	// fail with EPIPE and Console discards from then on.
+	signal.Ignore(syscall.SIGPIPE)
+	console := diag.NewConsole(os.Stderr, 0)
+	defer console.Close(2 * time.Second)
+	log := slog.New(slog.NewTextHandler(console, nil))
 	if *shareDiagnostics && *journalFile == "" {
 		*journalFile = "journal.jsonl"
 	}
