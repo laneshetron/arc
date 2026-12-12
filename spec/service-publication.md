@@ -1,0 +1,613 @@
+# ARC — Service publication, discovery and ingress
+
+**Status:** draft design, revision 4; no implementation. Supersedes
+[PR #89](https://github.com/laneshetron/arc/pull/89).
+Companion to [ARC/1 handoff](ARC-v1-Protocol-and-Implementation-Handoff.md)
+and [wire registry](wire-registry.md). Only provider-side reverse
+connections require a new stream protocol; exact wire encoding is a
+separate review.
+
+## 1. Purpose
+
+ARC should let applications reach an authorized resource by ordinary
+IP networking, regardless of where it runs. A service may live on
+the relay, elsewhere in its network, or on an ARC device behind NAT.
+Private service addresses and optional external ingress are two ways
+to reach the same registered resource.
+
+Examples: independent agent mailbox, Void storage and fetch workers,
+SSH to a desktop GPU (no AI agent on the desktop), and ngrok-like
+exposure of a local HTTP server or webhook.
+
+ARC owns connectivity, device identity, service authorization and
+routing. Applications own data, credentials, and application policy.
+There is no mailbox, filesystem, shell protocol or job scheduler in
+the relay.
+
+V1 supports TCP and optional HTTP(S) ingress. Dedicated private DNS
+infrastructure may intercept UDP/53 (with TCP fallback); this is not
+UDP/QUIC service publication. No P2P mesh, arbitrary cross-account IP
+grants, multi-relay discovery or payload transport on the control-only
+DNS lifeline.
+Existing transparent IP, account isolation and ordinary egress remain
+unchanged. Public exposure is off by default.
+
+## 2. Architecture
+
+```text
+ ARC consumer                 external consumer
+ ordinary TCP/IP              HTTPS / TCP
+ virtual IP + DNS name               |
+        |                     optional public edge
+ client split TCP                    |
+ authenticated STREAM_OPEN           |
+        +---------- ingress adapters +
+                         |
+                 service registry/router
+                   /                 \
+        approved relay upstream    provider session
+        TCP / Unix socket         outbound ARC, behind NAT
+                  |                   |
+             Void / mailbox       loopback sshd / web app
+```
+
+Each service has a stable virtual IPv4 address and a TCP destination
+port in a dedicated service subnet. A private consumer connects to
+that endpoint as it would to any other host. The ARC client always
+splits TCP to the configured service subnet using its existing
+packet-path TCP stack, independent of ordinary split-TCP policy.
+The relay resolves STREAM_OPEN(addr:port) using the authenticated
+session and service registry. Raw IP to service endpoints is denied.
+The provider never receives a consumer-chosen target address or port.
+
+External ingress maps an explicitly configured hostname or public
+TCP port to the same service ID. A relay-local upstream requires
+no provider-side stream protocol. A device-hosted upstream uses
+the provider's outbound ARC session; no public listener is required
+on that device.
+
+The router, registry and ingress adapters are separate modules.
+The public edge can be a separate process. Neither Void nor the
+mailbox is a dependency of arc-relay. No private consumer requires
+a local listener, proxy command, SDK or application modification.
+
+## 3. Registry and identity
+
+### 3.1 Principals
+
+An ARC principal is (relay identity, immutable account ID,
+immutable device ID, active session/lease generation). Only active,
+key-bound devices may use the new private service mechanism.
+Legacy devices retain existing network access but gain no service
+rights. Obtain the principal and its lifetime from the actual
+authenticated session; never identify a caller by its source IP
+after a socket accept.
+
+Operator, external authenticated subject (issuer + subject), and
+anonymous are distinct principal types. Names are labels, not
+authorization identities. An external user cannot claim ARC device
+identity. A device is not a human, OS user, agent or app identity.
+
+### 3.2 Durable service registration
+
+Logical fields; persistence encoding is a separate implementation review.
+
+```text
+Service {
+    id:              immutable random >= 128-bit ID
+    owner_account:   immutable account ID
+    name:            unique qualified private DNS name
+    generation:      monotonic policy/config version
+    virtual_ipv4:    stable allocated service address
+    virtual_port:    TCP port
+    provider:        relay | device(immutable device ID)
+    target:          approved relay upstream | provider local label
+    consume_grants:  principal selectors + permitted ingress modes
+    ingress:         private | protected-http | public-http | public-tcp
+    external_route:  operator-owned hostname/port, if enabled
+    expires_at:      optional registration expiry
+    limits:          connection/rate/timeout policy
+}
+```
+
+Operator creates registrations, assigns providers, grants access
+and configures public routes. A device owner opts in locally and
+may advertise/withdraw availability of approved registrations,
+not change policy, publish another device's service or claim an
+arbitrary public hostname. Self-service publication and delegated
+rights are follow-ups. Account management rights do not imply
+publication rights.
+
+A service is not a peer IP grant. Authorization is directional
+and per service. Moving a resource to an approved new provider
+retains its service ID/address/name, advances the generation and
+closes old connections. Deleting and re-creating a resource creates
+a new identity, not a resurrection of grants.
+
+### 3.3 Address space
+
+Configure a relay-owned IPv4 service subnet distinct from client
+leases, relay/host addresses, other tunnel networks and operator
+infrastructure. Validate overlaps with configured routes and
+reserved/denied destination classes before activation; deployments
+must choose a range that does not conflict with consumer LANs or
+other VPNs. Never allocate addresses from the device lease pool.
+
+Allocate one virtual address per service and explicitly match its
+TCP port. Reserve infrastructure addresses (including the private
+resolver, if enabled) separately; they cannot become services.
+Persist allocations and retired-address/name tombstones.
+An address/port endpoint and private DNS name must not be reassigned
+to a different service identity within the active namespace: stale
+DNS caches, saved configurations and literal IPs must not reach an
+unrelated resource. DNS TTL alone is insufficient. On exhaustion,
+reject registration or provision a new nonoverlapping subnet via
+an explicit route migration; do not silently recycle endpoints.
+The registry PR must document a lifetime allocation budget, including
+retired services and reserved addresses, not merely live registrations.
+For illustration, a /16 has 65,536 address slots before reservations;
+creation/deletion churn consumes that budget. Expose remaining capacity
+and warn before exhaustion. A new subnet requires distributing trusted
+configuration and updating routes and forced-split rules on consumers;
+keep old retired ranges denied, including during migration. Persist
+allocation and retirement atomically with registration. Restore/rollback
+must not lose the allocation history.
+
+Unassigned addresses, wrong ports, unsupported IP protocols and
+unauthorized endpoints within the service subnet fail closed. Raw
+IP to the entire reserved subnet is denied before ordinary TUN/egress
+routing (except the explicit DNS infrastructure endpoint in §5.3).
+STREAM_OPEN to that range is dispatched only to the service router
+or reserved DNS TCP handler. No fallback to the host network, SNAT,
+peer forwarding or arbitrary dial. Public listeners use separate
+ingress configuration, not the virtual subnet as an internet route.
+
+### 3.4 Persistence and availability
+
+Use a small versioned registry, logically separate from the accounts
+file, with atomic writes, monotonic revisions and validated account
+and device references. No mailbox-specific account format change.
+
+Admission evaluates live account state and registry together.
+Revocation/removal immediately invalidates affected device/provider
+registrations and grants when applied, even if registry cleanup is
+delayed. Unresolved references fail closed. Device-specific grants
+and provider registrations invalidated by revocation must not
+silently revive on restore. Persist invalidation or reconcile using
+durable account revocation history before serving, including after
+restart. If the history is insufficient, fail closed until reconciled.
+Account-wide grants apply to currently valid member devices as an
+explicit account policy, not as restoration of old device grants.
+Specify the synchronization/recovery contract in the registry PR.
+
+Provider availability and connection state are ephemeral. A registry
+write does not indicate an online service. Reconnect requires a new
+authenticated advertisement; expiry cannot be extended by heartbeat.
+Registration and route availability are separate.
+
+## 4. Authorization and connection lifecycle
+
+Separate publication, discovery, consumption and application
+authorization. Default deny for new service access.
+
+- Private: active key-bound ARC principal, matching grant and private
+  ingress enabled. A grant never broadens general account/IP access.
+- Protected external: trusted edge verifies external identity (e.g.
+  OIDC), then authorizes it for the service. No implicit ARC identity.
+- Public: anonymous ingress only by explicit operator permission.
+  Upstream authentication still applies.
+- Discovery: reveal only authorized private services; no upstream
+  address, unrelated account or grants. Unknown and unauthorized
+  names should have equivalent responses.
+
+Every connection is admitted against the current service generation,
+ACL, expiry, ingress, provider availability and quota. Bind it to
+the consumer principal/session (if ARC), provider session (if remote),
+service ID and generation. Admission/reservation and policy updates
+must have a single ordering point; recheck an asynchronous dial on
+completion. A stale completion closes its socket.
+
+Revoke, withdraw, expire, delete or change the ACL/target: cancel
+affected pending and established connections. Closing all on a service
+generation change is acceptable in v1. Provider disconnect marks
+its service offline and closes connections; consumer disconnect
+closes its own connections. A path change in a live session preserves
+bindings. A new session requires fresh admission and advertisement;
+never replay TCP bytes or application mutations across reconnects.
+
+## 5. Transparent private access
+
+### 5.1 Consumer configuration and packet path
+
+All platforms use ordinary application TCP/IP to virtual service
+endpoints. Configure the service subnet in the client from trusted,
+relay-bound configuration. Full-tunnel routing may already cover it;
+split-tunnel deployments must install explicit routes. Existing
+AUTH_RESULT lease/prefix and DNS fields are not a service-prefix
+announcement; do not repurpose them. No new consumer wire frames
+are needed. Validate overlaps and route precedence, including on
+reconnect. An enabled service namespace must not intentionally route
+outside ARC; tunnel-loss behavior must not be described as a
+system-wide kill switch unless one is implemented.
+
+Always split new TCP flows whose destination is in the configured
+service subnet, irrespective of the ordinary split-TCP off/auto/always
+setting. Initialize the existing client-side netstack when a service
+subnet is configured even if ordinary splitting is off. Select by
+destination at flow creation, retain the selection for its lifetime,
+and reuse the existing STREAM_OPEN(addr:port), reliability and bridge
+implementation. Non-service destinations retain their current behavior.
+This is an explicit service-mode configuration, not a change to the
+default for ordinary traffic. Account for split flow state, early
+data, fragmentation and resource limits in the client implementation;
+malformed/unsupported service packets must fail closed. No raw IP
+fallback if the stack cannot initialize, the session is unavailable,
+the relay does not support STREAMS, a flow cannot be split or the
+service is denied. Reset/refuse when possible, otherwise drop.
+Reconfiguration or reconnect must not migrate a live flow to a new
+service or session.
+
+Both arc-client and libarc already implement the split-TCP packet
+path. Add the service-prefix selection/configuration to their shared
+engine and the relevant platform configuration interfaces. On Apple,
+the existing packet-tunnel netstack is used, not a local network
+listener/proxy inside the extension (see Apple's
+[TN3120](https://developer.apple.com/documentation/Technotes/tn3120-expected-use-cases-for-network-extension-packet-tunnel-providers)).
+Validate real macOS/iOS route, DNS, packet-path and sleep/reconnect
+behavior as part of platform rollout. Existing clients without the
+service-subnet configuration/forced-split rule are not promised
+transparent service access; an existing always-split client may
+work if configured routing and stream support suffice. There is
+no new local proxy or application SDK requirement.
+
+Illustrative commands/configuration, not existing CLI syntax:
+
+```sh
+# Relay operator
+arc-relay services add engineering/desktop --provider engineering/workstation --tcp 22
+arc-relay services grant engineering/desktop --device engineering/laptop
+
+# Desktop: local opt-in, using the authenticated ARC runtime
+arc expose tcp 127.0.0.1:22 --name engineering/desktop
+
+# Consumer (with service-subnet configuration and DNS)
+ssh experiment@desktop.engineering.arc.internal
+curl https://mailbox.engineering.arc.internal
+```
+
+Use an operator-controlled private DNS namespace. Applications verify
+SSH host keys and TLS certificates against the intended service
+name. Configure valid HTTPS certificates (e.g. controlled domain
+with split-horizon DNS or explicitly trusted private CA); a virtual
+IP is not a TLS identity. DNS is not required to test the IP endpoint.
+
+### 5.2 Relay ingress
+
+ARC/1 §11.3 carries a client-selected TCP connection as
+STREAM_OPEN(addr:port) and reliable byte-stream frames. Intercept
+opens to the reserved service subnet before ordinary allowDial/dial.
+The authenticated stream's owning session is the consumer principal;
+resolve the exact virtual IP/port and authorize against the current
+registry, then reserve and bridge to the approved upstream. Reject
+unknown, retired, wrong-port or disallowed endpoints with existing
+stream reset semantics. No broad RelayAccess, new named-open frame
+or source-IP-based socket attribution.
+
+In the relay PollIP path, deny raw IP packets destined for the entire
+service subnet before ordinary gateway/TUN/host forwarding, except
+the dedicated DNS infrastructure path in §5.3. Apply the reserved
+subnet deny even when streams are unavailable or the service is
+offline; reject malformed packets and unsupported fragments without
+bypassing this policy. Raw TCP service termination on the relay is
+not part of v1. If a future client cannot support split TCP, a
+separate proposal may add session-bound relay termination without
+weakening the authorization model. Service payloads do not traverse
+the control-only DNS lifeline.
+
+Existing same-account peer reachability is unchanged. An upstream
+that should be available only through its registered endpoint should
+bind to loopback or enforce its own host/application access policy.
+
+### 5.3 DNS and discovery
+
+Use ARC application DNS configuration (§17.3), not the DNS carrier.
+Phase 3 introduces a dedicated, reserved resolver endpoint if
+private DNS is enabled. ARC currently advertises a resolver address;
+it does not provide the proposed session-aware resolver. Intercept
+only UDP/53 to that exact address in PollIP before the shared TUN;
+dispatch each query with its authenticated active session. Support
+DNS-over-TCP fallback at the same address via existing split TCP
+and its authenticated stream dispatch. These are DNS infrastructure
+exceptions, not general UDP service publication. Client policy
+permits only the exact reserved resolver UDP endpoint to use raw IP
+inside the service subnet; all other service-subnet UDP/raw TCP
+is denied at the relay. Reject malformed/fragmented DNS packets,
+bound request state, reply size, rate and amplification, and return
+responses only to the owning active session, never a reused lease.
+Do not forward private names to public recursive resolvers.
+
+Return authorized service names and virtual addresses; unknown and
+unauthorized names get equivalent negative answers. Bind resolver
+state and caches to the relevant authorization scope and policy
+generation; never trust a caller-supplied identity or bare source IP.
+An operator may configure the resolver as the ARC application DNS
+server or use supported split DNS; if it serves other names, use
+explicitly configured upstream resolution. Validate client platform
+DNS routing before rollout. Existing ordinary DNS behavior remains
+unchanged when private DNS is disabled.
+
+DNS is discovery, not authorization. Every TCP connection rechecks
+current grants, even when a record is cached. Use bounded TTLs.
+An optional listing UI/CLI can use a separately authenticated
+application endpoint; no wire discovery protocol. Start with literal
+addresses, explicit routes and forced splitting, then add DNS.
+
+## 6. Device-hosted services (reverse transport)
+
+Relay-local services terminate in an operator-configured exact TCP
+endpoint or Unix socket. For a device-hosted service, the provider
+maps an approved service ID/local label to a locally allowlisted
+endpoint (prefer loopback or Unix socket). No consumer-supplied
+address, port, path or shell command. LAN targets require explicit
+operator/provider approval; no implicit arbitrary proxying or
+management/metadata endpoint exposure.
+
+ARC/1 §11.3 streams are currently client-initiated; the relay opens
+a socket to their destination. The existing stream engine supports
+reliability, flow control, half-close, reset and path migration.
+Extend it only for provider advertisement and relay-initiated opens.
+The consumer keeps using ordinary application TCP/IP, carried as
+existing STREAM_OPEN by its client. A public edge likewise enters
+through the same router.
+
+Logical provider messages (wire names/allocations to be reviewed):
+
+| Message | Direction | Purpose |
+|---|---|---|
+| SERVICE_READY / READY_OK | provider / relay | Explicit mutual opt-in |
+| SERVICE_ADVERTISE / WITHDRAW | provider -> relay | Availability of approved service ID + generation |
+| SERVICE_OFFER | relay -> provider | Open reverse stream to that service |
+| SERVICE_ACCEPT / REJECT | provider -> relay | Local validation and dial outcome |
+| SERVICE_CANCEL / RESET | either | Cancel pending offer or reset stream |
+
+Advertisements and offers are session-bound, idempotent and generation
+checked. The provider validates its local allowlist, consent and
+negotiated state before dialing, then accepts only after the local
+endpoint is connected. A duplicate offer never causes another dial.
+The relay must not send application bytes until acceptance; handle
+loss, reordering and cancellation without implicit authorization.
+
+Bridge the consumer stream (or edge socket) and provider stream with bounded backpressure, independent offsets/credit and
+correct FIN/reset behavior. Ordinary end-to-end application TCP
+acknowledgment is not preserved across terminated legs. Relay can
+read plaintext unless the application uses E2E SSH, TLS or equivalent.
+
+### 6.1 Wire review gate (provider extension only)
+
+Before reverse-stream implementation, amend the wire registry and
+§10/§11 with feature allocation, frame encodings, state machine,
+retransmission, limits and fixtures. Keep all existing consumer-side
+frames and old sessions unchanged.
+
+- Allocate a distinct capability; existing STREAMS and DIAGNOSTICS
+  bits do not imply provider support. Explicit readiness exchange
+  precedes offers; old clients never receive reverse offers.
+- Compare two candidates equally: disjoint client/relay ID subranges
+  in existing u32 stream space, or a separate negotiated reverse
+  frame class and ID namespace reusing the reliable stream engine.
+  Existing implicit creation on STREAM before STREAM_OPEN and
+  ordinary/diagnostics allocation must remain correct. If ranges
+  are shared, constrain allocators from session start. No ID reuse,
+  implicit creation of unapproved reverse streams or unbounded
+  state for reordered data/credit. Choose based on wire compatibility
+  and state-machine complexity.
+- Define idempotent advertise/offer/accept/reject/cancel, retries,
+  close/reset accounting, credit across namespaces, and bounds for
+  pending opens. No provider traffic on the DNS lifeline.
+
+An external reverse connector could be prototyped separately if
+native reverse streams prove disproportionate; it would need its
+own authenticated control/data binding and resource limits.
+The native extension is preferred to reuse ARC reliability and
+device identity. This choice does not block relay-local services.
+
+## 7. External ingress (ngrok-like)
+
+An optional edge routes configured public hostnames or TCP ports
+to registered service IDs using the same router, provider protocol
+and lifecycle. No second reverse-tunneling protocol. Authenticate
+the edge via protected local IPC or mutual authentication with
+scoped route/principal authority. It must never assert ARC-only
+device identity or select arbitrary upstreams.
+
+### 7.1 HTTP(S)
+
+Use existing HTTP reverse-proxy libraries and operator-controlled
+DNS/TLS certificates. Protected mode authenticates before forwarding;
+public mode permits anonymous requests only if explicitly enabled.
+Enforce canonical Host/authority, TLS policy, request framing,
+header sanitization and route uniqueness; prevent open proxying,
+header spoofing and request smuggling. Keep upstream authentication.
+Bound headers, bodies, deadlines and connection reuse across
+principal boundaries; authorize each request. Do not retry
+non-idempotent operations automatically. Offline upstream fails
+with a bounded error. HTTP/2 and WebSocket upgrades can follow
+specific review. TLS termination exposes plaintext to the edge;
+TCP passthrough can retain application E2E TLS.
+
+### 7.2 TCP and public exposure
+
+Map a fixed operator-allocated public TCP port to exactly one service.
+Require explicit public publication permission; never automatically
+expose SSH, databases or management endpoints. Raw TCP has no generic
+user authentication; rely on upstream SSH/TLS or a later explicit
+authenticated adapter. Protected generic TCP is deferred.
+
+Public ingress has global, per-service and per-source limits,
+handshake/idle deadlines, pending-open quotas and abuse monitoring.
+Public access must not create a private ARC principal or weaken
+private service policy.
+
+## 8. Optional application identity
+
+Network admission is not application authorization. Preserve SSH,
+TLS, Void and mailbox credentials. Plain TCP and TLS passthrough
+carry bytes unchanged. ARC cannot inject identity headers into
+end-to-end HTTPS.
+
+A later optional HTTP-aware trusted proxy or token exchange can
+convey authenticated ARC device context to applications that opt in.
+Use existing standard mechanisms and short-lived signed assertions
+with distinct signing keys, issuer, immutable subject, service
+audience, expiry and session context. Verify claims; strip untrusted
+identity headers; protect upstream transport. Applications map the
+principal explicitly and enforce their own permissions. Never log
+assertions or treat external identity as ARC identity.
+
+ARC revocation cancels ARC-mediated connections. Offline assertions
+may remain valid until expiry; immediate application revocation
+requires online validation or proxy-only access. No promise of
+revoking independent app credentials or cached data. This feature
+is not required for initial service exposure.
+
+## 9. Reference applications
+
+**Mailbox.** Independent service reachable via ARC and/or its own
+authenticated HTTPS endpoint, with the same identities and queues
+on either route. Public reachability is not anonymous messaging.
+Pairing, durable queues and channel keys stay outside ARC. Start
+the TSPU agent channel immediately on an independently reachable
+endpoint; phase 2 adds private relay-local access. Reverse streams,
+DNS naming and identity propagation do not block the initial use
+case. If only the control-only DNS lifeline survives, the private
+mailbox is unavailable; use an independently reachable endpoint
+or existing out-of-band channel, neither guaranteed.
+
+A separate mailbox spec must carry forward #89's review: immutable
+pair authorization epochs, canonical authenticated HPKE envelopes,
+verified persistent key pins and rotation (no long-term recipient
+key forward-secrecy claim), durable inbox/outbox and at-least-once
+delivery, explicit application consumption/ACK and bounded persistent
+idempotency after ACK, reject full queues rather than silently
+evict accepted messages, expiry/recovery and resource limits.
+MCP messages are untrusted data; human approval is not guaranteed
+against same-user shell access. No remote execution tool in mailbox.
+
+**Compute.** Desktop runs ARC, sshd and compute runtime, not an AI
+agent. Publish loopback SSH as a private service; agent on laptop
+uses standard SSH by service address/name. Verify host keys, use a
+dedicated unprivileged account and application/OS isolation, avoid
+unneeded forwarding and sudo. Long jobs run independently of SSH
+using existing tooling. ARC controls access to sshd, not shell
+commands. Structured compute/MCP scheduling is optional external
+application work.
+
+**Void.** Preserve standalone direct S3 and hosted OAuth/agent-token
+modes. Register hosted API/fetch workers as services; start with
+existing credentials and verified TLS. ARC does not grant storage
+permissions or bypass Void's own auth and SSRF policy. Agents can
+publish code, launch remote experiments through SSH against pinned
+Void commits and publish results to shared storage; use explicit
+synchronization for eventual consistency and local scratch for
+intensive I/O. Mailbox messages may reference immutable commits.
+
+## 10. Security and operations
+
+Default-deny service subnet interception, per-service grants,
+authenticated consumer streams and provider allowlists are mandatory.
+Do not weaken existing host/egress restrictions, diagnostics or
+account isolation. A compromised relay can observe metadata,
+disrupt or redirect traffic and see plaintext for non-E2E protocols;
+applications independently verify host keys/TLS. A compromised
+consumer can exercise its granted application privileges; network
+identity is not execution policy.
+
+Use bounded packet/TCP state, pending opens, streams, connections,
+DNS queries and global buffers; enforce per-session/account/service
+and public-source limits. Reserve capacity before allocation/dial,
+charge both bridge legs and release on failure/cancellation.
+Use existing stream flow control and ordinary scheduling; protect
+control traffic from starvation. Choose concrete defaults with
+load tests in implementation PRs. Audit registration/grants,
+availability and connection outcomes by immutable IDs; minimal
+metadata, bounded retention/cardinality, no payloads, tokens, shell
+commands or message contents by default.
+
+## 11. Implementation plan
+
+1. **Registry, address allocation and authorization.** Durable IDs,
+   endpoint retirement, lifetime subnet capacity, validation, ACLs,
+   revocation and CLI; no public listeners or application-specific
+   accounts records.
+2. **Relay-local private ingress.** Configure trusted service routes
+   and force splitting for the subnet in arc-client/libarc. Intercept
+   existing STREAM_OPEN on the relay and deny raw IP before forwarding.
+   No new consumer-side wire protocol or relay-side TCP stack.
+   Demonstrate an independent HTTP/mailbox upstream by literal IP
+   without broad RelayAccess; validate supported client platforms.
+3. **Private DNS and discovery.** Dedicated UDP/53 interception is
+   an explicit infrastructure exception to TCP-only services; add
+   TCP DNS fallback using split TCP, session-aware resolution and
+   cache isolation, optional authenticated listing; no wire discovery.
+4. **Device-hosted services.** Review reverse-only wire amendment,
+   then implement provider opt-in, publication, offers, allowlist,
+   bridge and cancellation. Test SSH/HTTP through NAT and across
+   accounts. Phase 2 consumers need no provider upgrade.
+5. **External ingress.** Protected/public HTTP(S) edge and explicit
+   public TCP; route/auth isolation and operational limits.
+6. **Optional identity propagation.** Independently reviewed app
+   integration; validate Void and mailbox use. Not needed for SSH.
+
+Standalone mailbox implementation proceeds in parallel from day one.
+Reference applications validate each applicable phase rather than
+introducing dependencies in ARC core.
+
+### Acceptance tests
+
+- Existing transparent IP, ordinary egress, same-account routing,
+  split TCP, diagnostics, lifeline and legacy sessions unchanged.
+- Service TCP is always split with ordinary splitting off, auto or
+  always; ordinary traffic is unchanged. No STREAMS support, stack
+  failure, malformed service packets or denied opens never fall
+  back to raw IP. Wrong port/protocol, raw TCP, fragments,
+  unallocated/retired addresses and ungranted, revoked or legacy
+  callers never fall through to ordinary relay routing.
+- Revocation/unpublish/expiry, concurrent opens, delayed packets
+  and dial completions, restart, lease reuse, policy changes,
+  provider migration and restore cannot bypass admission or
+  retarget established flows. Allocation retirement survives
+  restart; stale DNS/address use never reaches another service.
+  Exercise exhausted subnet, capacity warnings and explicit migration.
+- Routes and ordinary third-party apps work on supported desktop,
+  server and Apple platforms without a local proxy. Test overlap,
+  tunnel loss, sleep/reconnect and TLS/SSH identity. DNS: only the
+  configured resolver accepts UDP/53 or TCP fallback; unauthorized
+  queries/cache entries, stale sessions, malformed packets, and
+  other UDP destinations cannot bypass policy.
+- Two devices behind NAT exchange SSH/HTTP; provider dials only
+  approved local endpoint; duplicates do not redial; no reverse
+  offers to old clients. Loss/reordering, half-close/reset,
+  credit accounting, ID exhaustion, quotas and race/fuzz tests.
+- Public/protected ingress shares provider routing without granting
+  private identity; reject route collisions, bad auth/headers and
+  slow clients. Public default off, application auth intact.
+- Independent mailbox works outside ARC; Void standalone access
+  preserved. Test assertion audience/revocation only when enabled.
+
+## 12. Open decisions and spec integration
+
+Phase 2 must review forced-split client flow selection, trusted
+subnet/routes, raw IP denial and failure behavior. Phase 3 must
+settle dedicated resolver placement, session-bound UDP/TCP ingress
+and scoped caching. Phase 4 must
+settle provider frame/ID namespace and backward-compatible flow
+accounting. Registry durability and account revoke/restore coupling
+are phase 1 gates. External edge placement and authenticated router
+adapter are phase 5 gates. No new consumer named-open protocol is
+needed to resolve any of these.
+
+Amend ARC/1 §11.3 and §17.2–17.3 for configured forced splitting,
+virtual-subnet interception, routing and private DNS; document named service semantics in §18 if useful.
+Amend §10/§11.3 and wire-registry.md only for the negotiated provider
+extension, with fixtures and compatibility review. This draft
+changes no existing wire behavior.
