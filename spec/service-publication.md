@@ -1,6 +1,6 @@
 # ARC — Service publication, discovery and ingress
 
-**Status:** draft design, revision 1; no implementation. Supersedes the
+**Status:** draft design, revision 2; no implementation. Supersedes the
 architectural proposal in [PR #89](https://github.com/laneshetron/arc/pull/89).
 Companion to [ARC/1 handoff](ARC-v1-Protocol-and-Implementation-Handoff.md)
 (§ references below) and [wire registry](wire-registry.md). This document
@@ -230,10 +230,13 @@ transparently replay TCP bytes or HTTP mutations across reconnects.
 Private access should not depend on a host firewall permitting arbitrary
 relay services, broad RelayAccess, or the application interpreting an
 IP address as an authenticated device. Use named service opens on an
-explicit authenticated session boundary. The primary consumer interface
-is a loopback local TCP proxy managed by the ARC runtime (or a companion
-CLI using a protected local IPC endpoint). The application uses its
-ordinary TCP client.
+explicit authenticated session boundary. The consumer interface is platform-dependent. On conventional desktop
+and server deployments, a loopback TCP proxy managed by the ARC runtime
+(or a companion CLI using protected local IPC) is a useful first interface.
+Applications use ordinary TCP clients. The service router's contract is
+an authenticated principal and a service ID, not the presence of a local
+listener. Apple packet-tunnel deployments need a different access path
+(§5.1).
 
 Illustrative commands (names/flags are not existing commands):
 
@@ -268,15 +271,52 @@ arbitrary SOCKS behavior, or automatic exposure of metadata, management
 or other sensitive endpoints. Treat provider-to-upstream authentication
 as application configuration.
 
-Do not extend the existing transparent TUN service port exception in
-PR #89. It would need transport-header parsing, ingress provenance and
-lease-reuse handling on both ordinary and split TCP. Named opens avoid
-that new IP-level exception and work even when split TCP is disabled
-for ordinary applications. A later optional virtual IP/DNS convenience
-must map to the same service router and fail closed, not open general
-relay-host access. Existing direct same-account IP access remains
-unchanged; applications requiring service-only access must bind
-accordingly and enforce host/application policy.
+Do not use PR #89's general relay-address port exception as the service
+security boundary. Named opens do not require that exception or depend
+on automatic split TCP for ordinary flows. Existing direct same-account
+IP access remains unchanged; applications requiring service-only access
+must bind accordingly and enforce host/application policy.
+
+### 5.1 Apple packet-tunnel compatibility
+
+Phase 2 introduces client/runtime changes (arc-client, and libarc where
+used), unlike #89. Platform support may be staged; neither ordinary
+application access nor the protocol should require a local TCP listener
+inside the VPN extension. Apple's [TN3120](https://developer.apple.com/documentation/Technotes/tn3120-expected-use-cases-for-network-extension-packet-tunnel-providers)
+explicitly identifies hosting a listener or proxy server in a packet
+tunnel provider as an unsupported use case. This applies to the Apple
+packet-tunnel architecture, not just iOS. Do not depend on an observed
+loopback listener working despite that guidance.
+
+Before freezing the phase 2 wire/client interface, evaluate a routed
+service endpoint for ordinary Apple applications: a relay-owned virtual
+service address or dedicated service address range, advertised via
+normal tunnel routes, with optional DNS names. The provider sends actual
+IP packets through the tunnel. A relay-side TCP endpoint maps the exact
+virtual destination to a service ID and dispatches through the same
+registry/router. Bind the connection to the authenticated ingress
+session before packets enter shared socket/flow state; isolate that state
+by lease generation, validate destination and transport headers, reject
+ambiguous or malformed traffic and cancel it on revocation/release. Do
+not authenticate by the socket's source address after a kernel accept.
+Unassigned addresses and unauthorized services must fail closed; no
+arbitrary relay-host or peer forwarding. Automatic split TCP must either
+preserve the exact same service authorization and session binding or
+exclude this dedicated range from splitting. Endpoint mapping and address
+reuse must not revive old grants or retarget established connections.
+
+An entitled, supported app-proxy deployment is another candidate if its
+platform and distribution requirements fit. Neither a locally hosted
+proxy inside NEPacketTunnelProvider nor an assumption of unrestricted
+app-proxy availability is the default. Validate ordinary third-party
+application connectivity, route/DNS behavior, sleep/reconnect, platform
+entitlements and deployment constraints on real macOS/iOS devices before
+claiming support. These are phase 2 design inputs, not a commitment to
+ship every client in the first implementation PR. A routed adapter may
+terminate at the relay directly without a named-open frame on that leg;
+it must share the same authorization, lifecycle and stream-router
+contract. The provider-side reverse-open protocol stays independent of
+how the consumer entered.
 
 ## 6. Transport and reverse connections
 
@@ -324,8 +364,7 @@ and one socket, and relay-local access has one consumer stream and one
 socket. Each leg has independent stream offsets, credit and FIN/reset.
 A bridge must preserve half-close and backpressure; it must not claim
 end-to-end TCP acknowledgment or buffer unbounded data to couple legs.
-Do not substitute net.Pipe without handling the existing engine bridge's
-CloseWrite contract. Relay can read unencrypted application data;
+Relay can read unencrypted application data;
 applications that require end-to-end confidentiality use SSH/TLS/HPKE.
 
 ### 6.3 Wire review requirements
@@ -340,23 +379,25 @@ allocation, ACK/retry rules and fixtures. In particular:
   initiate offers to a client that has not explicitly opted in. Handle
   READY/READY_OK loss/reordering and allow offers only after the client
   is locally prepared to receive them. Negotiate once per session.
-- Preserve unmodified behavior of old sessions and diagnostics. For
-  negotiated sessions, propose reserving the high half of the u32
-  stream-ID space for relay-initiated opens, and the low half for
-  client-initiated opens (including ordinary streams and diagnostics).
-  A supporting client must restrict its ordinary allocator from the
-  start of such a session, before READY. Never reuse IDs; reconnect on
-  exhaustion. Keep initiator-specific allocation and closed-ID tracking.
-  Alternative disjoint namespace/frame designs are acceptable if the
-  wire review demonstrates simpler backward-compatible accounting.
+- Preserve unmodified behavior of old sessions and diagnostics. Two
+  equal candidates for the wire review are (A) disjoint ID subranges
+  for ordinary/diagnostic, client-named and relay-initiated streams
+  within the existing u32 space, and (B) a separate negotiated service
+  frame class and ID namespace that reuses the reliable stream engine
+  without sharing ordinary stream dispatch. A requires constraining
+  allocators before READY and auditing every implicit-create path; B
+  requires explicit frame dispatch and coherent accounting across
+  namespaces. Do not select a winner until the wire review compares
+  compatibility, parser/state-machine complexity and flow control.
+  Never reuse IDs within a session/namespace; reconnect on exhaustion.
 - Existing §11.3 permits creating streams on a data frame preceding
   STREAM_OPEN. For named/reverse opens, data and credit must not allocate
   an unapproved service stream or initiate an upstream connection.
-  Specify the distinction for client-initiated named vs ordinary opens
-  (e.g. separate ID subranges or service-specific frame class), and
-  bounded handling of data reordered ahead of acceptance. Do not rely
-  solely on packet order. Control messages must be idempotent by
-  session, open ID and kind; reject inconsistent repeats.
+  Both candidates must isolate that implicit-create behavior from
+  service streams, bound data reordered ahead of acceptance and handle
+  cancellation. Do not rely solely on packet order. Control messages
+  must be idempotent by session, open ID and kind; reject inconsistent
+  repeats.
 - Reuse connection-wide accounting and reset final-size rules, or
   explicitly define equivalent bounded accounting. Do not double
   count credit or let service streams bypass existing capacity limits.
@@ -523,9 +564,16 @@ specification must resolve the review findings before implementation:
   and local keys. No remote shell/execution tool in the mailbox.
 
 ARC is responsible for connection transport, not message durability.
-An external service can be used when ARC is unavailable if an
-independent network route exists. Do not route mailbox data through
-the DNS lifeline. No assumption that either route always works.
+The TSPU troubleshooting use case starts with the standalone mailbox
+on an independently reachable authenticated endpoint, using its own
+credentials. It requires no ARC feature work and can be developed in
+parallel immediately. Phase 2 adds private access to a relay-local
+mailbox; neither device-hosted reverse connections nor ARC application
+identity propagation are prerequisites. In the worst interference
+regime, when only the control-only DNS lifeline survives, the private
+mailbox channel is unavailable. Use the independent external endpoint
+or existing human-mediated out-of-band channels if reachable; neither
+is guaranteed. Do not route mailbox data through the DNS lifeline.
 
 ### 9.2 Remote compute over SSH
 
@@ -596,19 +644,18 @@ controls its own service's responses; a compromised consumer can use
 its authorized service capabilities. ARC cannot enforce least
 privilege inside applications.
 
-Use bounded queues and existing per-stream/connection credit. Initial
-proposed configurable limits: no more than 32 active service streams
-per service, 8 pending opens per service, 15 s open timeout, bounded
-discovery pages of 64 entries and explicit global connection/buffer
-ceilings. The effective limit is the minimum of all applicable existing
-and new limits. Charge both bridge legs, reserve before allocation,
-release on all failure paths. Enforce per-account/public ingress
-rates and prevent service traffic starving ARC control frames.
-Default service priority is ordinary stream priority; do not change
-scheduler policy until measured. Idle/absolute timeout policy should
-allow explicitly authorized long-running SSH sessions without leaving
-unbounded dead connections. Exact production defaults require load
-tests and deployment review.
+Use bounded queues and existing per-stream/connection credit. Define
+configurable finite limits on active streams, pending opens, open
+timeouts, discovery page sizes, global connections and buffers in the
+implementing phase PRs. The effective limit is the minimum of all
+applicable existing and new limits. Charge both bridge legs, reserve
+before allocation, release on all failure paths. Enforce per-account
+and public ingress rates and prevent service traffic starving ARC
+control frames. Default service priority is ordinary stream priority;
+do not change scheduler policy until measured. Idle/absolute timeout
+policy should allow explicitly authorized long-running SSH sessions
+without leaving unbounded dead connections. Choose numerical defaults
+with load tests and deployment review.
 
 Audit registration, grant changes, publication, ingress mode,
 connection admission/refusal, termination and quota outcomes by
@@ -621,25 +668,33 @@ logging are separate policy surfaces.
 ## 11. Rollout and implementation plan
 
 Each phase is separately reviewable. Nothing application-specific
-should block core service exposure.
+should block core service exposure. The independent mailbox is a
+parallel track starting immediately, with its own authenticated
+external endpoint; phase 2 is its first native ARC integration, not
+phase 3 or the optional identity phase.
 
 1. **Registry and authorization.** Specify storage/versioning and
    CLI, validate references, lifecycle and revocation, atomic
    admission snapshot, provider consent and negative tests.
    No new public listeners or account-format mailbox records.
-2. **Wire and local service routing.** Review actual wire schema,
-   negotiated feature, stream IDs, state machine, limits, fixtures
-   and legacy compatibility before code. Add named private opens
-   to operator-configured relay upstreams; expose local proxy and
-   authorized list. Demonstrate a separately running HTTP service
-   without broad RelayAccess. No changes to transparent routing.
+2. **Wire and local service routing.** Review platform access interfaces
+   (§5.1), actual wire schema, negotiated feature, both ID namespace
+   candidates, state machine, limits, fixtures and legacy compatibility
+   before code. Add named private opens to operator-configured relay
+   upstreams, authorized discovery and a desktop local proxy. Validate
+   the routed Apple access design before finalizing the interface;
+   client/runtime implementation changes begin in this phase, with
+   platform rollout staged. Demonstrate the independently running
+   mailbox or another HTTP service without broad RelayAccess. No
+   general changes to transparent IP isolation.
 3. **Device-hosted reverse services.** Add advertisement, reverse
    open, provider local allowlist, bridge and cancellation. Validate
    SSH and HTTP across accounts and NAT, including severe loss,
    session reconnect and independent SSH host authentication.
    Keep provider support opt-in; existing client deployments remain
-   usable without upgrading. Review libarc/desktop/mobile support
-   as required; do not promise unchanged clients for this phase.
+   usable without upgrading. Extend the phase 2 client/runtime APIs
+   for providers; review libarc/desktop/mobile provider feasibility
+   separately, without promising support on every platform.
 4. **External ingress.** Add HTTP(S) edge as independently deployable
    adapter with protected/public routes; then operator-approved raw
    TCP. Validate route collisions, auth, limits and failure isolation.
@@ -673,6 +728,10 @@ should block core service exposure.
   cannot attach to a new connection. Restart restores registrations
   but not availability; revoked/restored devices do not regain
   invalidated grants without approval.
+- Platform access: ordinary third-party apps on Apple platforms use
+  a supported routed or entitled proxy path; no listener inside the
+  packet tunnel extension. Verify destination mapping, session-bound
+  authorization, stale virtual-address handling and deny-by-default.
 - Flow control, half-close, reset final size, lost/reordered control
   frames, ID exhaustion, capacity exhaustion and bounded memory;
   failed or canceled dials release quota. Test concurrency with
@@ -697,8 +756,9 @@ should block core service exposure.
 - Whether the edge lives in a separate binary or existing reverse
   proxy with a narrow authenticated router adapter. Keep core free
   of application-specific dependencies either way.
-- Service names and stable SSH/HTTPS hostnames; optional local DNS
-  convenience after explicit named forwarding is proven.
+- Service names and stable SSH/HTTPS hostnames; validate Apple routed
+  service endpoints and platform constraints before phase 2's interface
+  is finalized (§5.1). DNS naming can follow explicit address routing.
 - Delegated publication, bilateral cross-account approval,
   protected TCP, HTTP upgrades, multi-relay namespace/failover and
   service priority are follow-up work, not requirements for v1.
