@@ -290,23 +290,33 @@ func run(args []string) error {
 		// The service subnet stays apart from the tunnel network, the
 		// host's addresses and denied networks (service-publication.md
 		// §3.3).
-		avoid := append([]netip.Prefix{netPrefix.Masked()}, deny...)
-		for _, a := range gwCfg.HostAddrs {
-			avoid = append(avoid, netip.PrefixFrom(a, a.BitLen()))
-		}
+		avoid := gw.ServiceAvoid()
 		ctl := accounts.Control{Dir: *controlDir, RelayKey: static.Public, Avoid: avoid}
 		unlock, err := ctl.Lock()
 		if err != nil {
 			return fmt.Errorf("-accounts-control %s: %w", *controlDir, err)
 		}
 		defer unlock()
+		var servicesErr string
 		writer.OnState = func(st *accounts.State) {
-			// A subnet set while this relay was not running was not
-			// checked against its networks.
-			if err := st.CheckServiceSubnet(avoid...); err != nil {
-				log.Error("accounts: service subnet conflicts with this relay's networks; change it before using services", "err", err)
-			}
 			gw.Apply(st)
+			// A subnet set while this relay was not running was not
+			// checked against its networks: the gateway then admits no
+			// service connection until it or they change.
+			msg := ""
+			if st.ServiceNet.Prefix.IsValid() {
+				if err := gw.ServiceStatus(); err != nil {
+					msg = err.Error()
+				}
+			}
+			if msg != servicesErr {
+				if msg != "" {
+					log.Error("accounts: services disabled", "err", msg)
+				} else if servicesErr != "" {
+					log.Info("accounts: services enabled")
+				}
+				servicesErr = msg
+			}
 		}
 		writer.OnLost = gw.Suspend
 		writer.TokenFile = ctl.TokenFile()

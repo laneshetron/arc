@@ -1,6 +1,8 @@
 package accounts
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -20,7 +22,7 @@ import (
 // relay to relay.
 
 // Registry limits. The serialized state must stay under MaxStateSize, so
-// the registry is bounded in records, not only by its subnet.
+// the registry is bounded in records and bytes, not only by its subnet.
 const (
 	MaxServices = 1024 // live registrations
 	// MaxServiceLifetime bounds live registrations plus retired names:
@@ -29,6 +31,14 @@ const (
 	MaxServiceLifetime = 4096
 	MaxGrants          = 4096
 	MaxServiceTTL      = 365 * 24 * time.Hour
+	// MaxUnixPath is the longest Unix socket path a target may name: the
+	// Linux sun_path, less its terminating NUL.
+	MaxUnixPath = 107
+	// RegistryHeadroom is the room a registry change must leave under the
+	// store's size limit, for the account changes that must never fail
+	// for lack of it: revocations, whose tombstones may keep the revoked
+	// record, and account removals, which retire service names.
+	RegistryHeadroom = 64 << 10
 )
 
 // ErrNoService is every refusal of a service connection: unknown and
@@ -47,6 +57,36 @@ func denied(format string, args ...any) error {
 	return &ServiceDenied{Reason: fmt.Sprintf(format, args...)}
 }
 
+// A ServiceID is a service's immutable random identifier. It is 128 bits
+// (§3.2), wider than other records' IDs: it is never reused, and later
+// wire formats name services by it.
+type ServiceID [16]byte
+
+func (id ServiceID) String() string { return hex.EncodeToString(id[:]) }
+func (id ServiceID) IsZero() bool   { return id == ServiceID{} }
+
+// NewServiceID returns a random service ID.
+func NewServiceID() ServiceID {
+	var id ServiceID
+	if _, err := rand.Read(id[:]); err != nil {
+		panic(err)
+	}
+	return id
+}
+
+func parseServiceID(s string) (ServiceID, error) {
+	var id ServiceID
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != len(id) {
+		return id, fmt.Errorf("bad service ID %q", s)
+	}
+	copy(id[:], b)
+	if id.IsZero() {
+		return id, errors.New("zero service ID")
+	}
+	return id, nil
+}
+
 // Provider kinds.
 const (
 	ProviderNone   = iota // detached: its device was revoked or removed
@@ -58,9 +98,9 @@ const (
 // in the service subnet, owned by an account, provided by the relay or a
 // device. Gen advances with every change to it or its grants.
 type Service struct {
-	ID       ID
+	ID       ServiceID
 	Account  ID
-	Name     string
+	Name     string // a DNS label: see ValidServiceName
 	Addr     netip.Addr
 	Port     uint16
 	Provider int
@@ -75,14 +115,14 @@ type Service struct {
 // connect to a service through private ingress (§4).
 type Grant struct {
 	ID      ID
-	Service ID
+	Service ServiceID
 	Device  ID // exactly one of Device and Account is set
 	Account ID
 	Created time.Time
 	Expires time.Time // zero: no expiry
 }
 
-// A Retired service's qualified name (ACCOUNT/NAME) is never registered
+// A Retired service's canonical name (CanonicalName) is never registered
 // again, so stale names cannot reach another resource (§3.3). Its
 // address needs no record: addresses are allocated in order and never
 // reused, so every address below the subnet's next one that no live
@@ -90,6 +130,64 @@ type Grant struct {
 type Retired struct {
 	Name string
 	At   time.Time
+}
+
+// Names. A service's canonical name is SERVICE.ACCOUNT, lowercase: the
+// private DNS name (§5.3) less the operator's zone. It must be a valid
+// hostname and map to one service only, under DNS's case-insensitivity,
+// so a service name is one DNS label, and an account takes services only
+// if its name, lowercased, is one or more DNS labels. The service name
+// being a single label makes the mapping injective: the canonical name's
+// first label is the service, the rest the account. Account and device
+// names keep their own, wider, rules.
+
+// ValidServiceName reports whether s may name a service: a DNS label of
+// lowercase letters, digits and inner hyphens, at most MaxNameLen bytes.
+func ValidServiceName(s string) bool { return len(s) <= MaxNameLen && dnsLabel(s) }
+
+func dnsLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !('a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// dnsAccount returns an account name's DNS form, lowercased, and whether
+// it is one: dot-separated DNS labels.
+func dnsAccount(name string) (string, bool) {
+	l := strings.ToLower(name)
+	for _, label := range strings.Split(l, ".") {
+		if !dnsLabel(label) {
+			return "", false
+		}
+	}
+	return l, true
+}
+
+// validCanonical reports whether s is a canonical service name.
+func validCanonical(s string) bool {
+	svc, account, ok := strings.Cut(s, ".")
+	if !ok || !ValidServiceName(svc) {
+		return false
+	}
+	a, ok := dnsAccount(account)
+	return ok && a == account
+}
+
+// CanonicalName is the service's canonical name (SERVICE.ACCOUNT), or ""
+// if its account is gone.
+func (s *State) CanonicalName(x *Service) string {
+	a := s.AccountByID(x.Account)
+	if a == nil {
+		return ""
+	}
+	acct, _ := dnsAccount(a.Name)
+	return x.Name + "." + acct
 }
 
 // ServiceSubnet is the relay-owned service address space (§3.3).
@@ -106,27 +204,33 @@ func firstServiceAddr(p netip.Prefix) netip.Addr { return p.Addr().Next().Next()
 // lastServiceAddr is the last allocatable address of p: below the
 // broadcast address.
 func lastServiceAddr(p netip.Prefix) netip.Addr {
-	a := p.Addr().As4()
-	host := uint32(1)<<(32-p.Bits()) - 1
-	v := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3])
-	v |= host
+	v := addrInt(p.Addr()) | (uint32(1)<<(32-p.Bits()) - 1)
 	v--
 	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
 }
 
+func addrInt(a netip.Addr) uint32 {
+	b := a.As4()
+	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
 // ServiceResolver is the subnet's reserved resolver address (§5.3).
 func (n ServiceSubnet) ServiceResolver() netip.Addr { return n.Prefix.Addr().Next() }
+
+// addresses is how many addresses the subnet allocates in all.
+func (n ServiceSubnet) addresses() int {
+	if !n.Prefix.IsValid() {
+		return 0
+	}
+	return int(addrInt(lastServiceAddr(n.Prefix))-addrInt(firstServiceAddr(n.Prefix))) + 1
+}
 
 // addressesLeft is how many addresses remain to allocate.
 func (n ServiceSubnet) addressesLeft() int {
 	if !n.Prefix.IsValid() || !n.Prefix.Contains(n.Next) {
 		return 0
 	}
-	last := lastServiceAddr(n.Prefix).As4()
-	next := n.Next.As4()
-	l := int(last[0])<<24 | int(last[1])<<16 | int(last[2])<<8 | int(last[3])
-	x := int(next[0])<<24 | int(next[1])<<16 | int(next[2])<<8 | int(next[3])
-	return max(0, l-x+1)
+	return max(0, int(addrInt(lastServiceAddr(n.Prefix)))-int(addrInt(n.Next))+1)
 }
 
 func validServiceSubnet(p netip.Prefix) error {
@@ -159,8 +263,21 @@ func (s *State) CheckServiceSubnet(avoid ...netip.Prefix) error {
 	return nil
 }
 
+// ServiceStatus reports whether a relay apart from avoid may admit
+// service connections by this state: nil if it may, else why not. A
+// registry that fails it is kept, and admits nothing.
+func (s *State) ServiceStatus(avoid ...netip.Prefix) error {
+	if !s.ServiceNet.Prefix.IsValid() {
+		return errors.New("no service subnet")
+	}
+	if err := s.CheckServiceSubnet(avoid...); err != nil {
+		return fmt.Errorf("%w; services are disabled until the relay's networks or the subnet change", err)
+	}
+	return nil
+}
+
 // ServiceByID returns the service, or nil.
-func (s *State) ServiceByID(id ID) *Service {
+func (s *State) ServiceByID(id ServiceID) *Service {
 	for _, x := range s.Services {
 		if x.ID == id {
 			return x
@@ -189,8 +306,8 @@ func (s *State) ServiceAt(dst netip.AddrPort) *Service {
 	return nil
 }
 
-// QualifiedName is the service's ACCOUNT/NAME, or "" if its account is
-// gone.
+// QualifiedName is the service's ACCOUNT/NAME, as operators name it, or
+// "" if its account is gone.
 func (s *State) QualifiedName(x *Service) string {
 	a := s.AccountByID(x.Account)
 	if a == nil {
@@ -199,8 +316,10 @@ func (s *State) QualifiedName(x *Service) string {
 	return a.Name + "/" + x.Name
 }
 
-func (s *State) retired(qname string) bool {
-	return slices.ContainsFunc(s.RetiredServices, func(r *Retired) bool { return r.Name == qname })
+// nameTaken reports whether a canonical name is live or retired.
+func (s *State) nameTaken(canonical string) bool {
+	return slices.ContainsFunc(s.RetiredServices, func(r *Retired) bool { return r.Name == canonical }) ||
+		slices.ContainsFunc(s.Services, func(x *Service) bool { return s.CanonicalName(x) == canonical })
 }
 
 // HasServices reports whether the state holds any registry records, and
@@ -212,7 +331,8 @@ func (s *State) HasServices() bool {
 // AuthorizeService decides whether device may open a private connection
 // to dst at now (§4): dst must be a live, unexpired registration with a
 // provider and an unexpired grant naming device, or device's account,
-// and device must be key-bound. Every refusal is ErrNoService.
+// and device must be key-bound. Every refusal is ErrNoService. It does
+// not check the subnet against the relay's networks: see ServiceStatus.
 func (s *State) AuthorizeService(device ID, dst netip.AddrPort, now time.Time) (*Service, error) {
 	if !s.ServiceNet.Prefix.Contains(dst.Addr()) {
 		return nil, denied("%v is outside the service subnet", dst)
@@ -248,7 +368,7 @@ func (s *State) AuthorizeService(device ID, dst netip.AddrPort, now time.Time) (
 // grants, and its provider registrations, which are detached (§3.4).
 // Restoring the device revives neither.
 func (s *State) dropDeviceServices(device ID) {
-	touched := map[ID]bool{}
+	touched := map[ServiceID]bool{}
 	s.Grants = slices.DeleteFunc(s.Grants, func(g *Grant) bool {
 		if g.Device == device {
 			touched[g.Service] = true
@@ -271,9 +391,10 @@ func (s *State) dropDeviceServices(device ID) {
 
 // dropAccountServices removes what an account's removal invalidates,
 // after its devices' (dropDeviceServices): its account-wide grants, and
-// its services, whose names are retired.
+// its services, whose names are retired. It runs while the account is
+// still in s, for the names.
 func (s *State) dropAccountServices(a *Account, now time.Time) {
-	touched := map[ID]bool{}
+	touched := map[ServiceID]bool{}
 	s.Grants = slices.DeleteFunc(s.Grants, func(g *Grant) bool {
 		if g.Account == a.ID {
 			touched[g.Service] = true
@@ -288,46 +409,90 @@ func (s *State) dropAccountServices(a *Account, now time.Time) {
 	}
 	for _, x := range slices.Clone(s.Services) {
 		if x.Account == a.ID {
-			s.retireService(x, a.Name+"/"+x.Name, now)
+			s.retireService(x, now)
 		}
 	}
 }
 
 // retireService deletes a service and its grants, and retires its name.
-func (s *State) retireService(x *Service, qname string, now time.Time) {
+// Its account must still be in s.
+func (s *State) retireService(x *Service, now time.Time) {
+	name := s.CanonicalName(x)
 	s.Grants = slices.DeleteFunc(s.Grants, func(g *Grant) bool { return g.Service == x.ID })
 	s.Services = slices.DeleteFunc(s.Services, func(y *Service) bool { return y == x })
-	s.RetiredServices = append(s.RetiredServices, &Retired{Name: qname, At: now.UTC().Truncate(time.Second)})
+	s.RetiredServices = append(s.RetiredServices, &Retired{Name: name, At: now.UTC().Truncate(time.Second)})
 }
 
-// pruneServices retires expired services and drops expired grants.
-func (s *State) pruneServices(now time.Time) {
-	touched := map[ID]bool{}
+// pruneServices retires expired services and drops expired grants, and
+// reports whether it changed anything.
+func (s *State) pruneServices(now time.Time) bool {
+	changed := false
+	touched := map[ServiceID]bool{}
 	s.Grants = slices.DeleteFunc(s.Grants, func(g *Grant) bool {
 		if !g.Expires.IsZero() && !now.Before(g.Expires) {
 			touched[g.Service] = true
+			changed = true
 			return true
 		}
 		return false
 	})
 	for _, x := range slices.Clone(s.Services) {
 		if !x.Expires.IsZero() && !now.Before(x.Expires) {
-			qname := s.QualifiedName(x)
-			if qname == "" {
-				qname = x.Account.String() + "/" + x.Name
-			}
-			s.retireService(x, qname, now)
+			s.retireService(x, now)
+			changed = true
 		} else if touched[x.ID] {
 			x.Gen++
 		}
 	}
+	return changed
 }
 
-// ServiceCapacity is how many more services the relay can register: the
-// least of its addresses left, its live cap and its lifetime budget.
-func (s *State) ServiceCapacity() int {
-	return min(s.ServiceNet.addressesLeft(), MaxServices-len(s.Services),
-		MaxServiceLifetime-len(s.Services)-len(s.RetiredServices))
+// A Capacity is what the registry can still take, by resource. Live
+// slots and bytes come back as services and grants are removed;
+// addresses and lifetime registrations never do.
+type Capacity struct {
+	Live      int // more live services, of MaxServices
+	Addresses int // more addresses in the subnet, never reused
+	Lifetime  int // more registrations ever, of MaxServiceLifetime
+	Grants    int // more grants, of MaxGrants
+	Bytes     int // more serialized bytes before RegistryHeadroom
+}
+
+// Services is how many more services the relay can register.
+func (c Capacity) Services() int { return min(c.Live, c.Addresses, c.Lifetime) }
+
+// limit names the resource that bounds Services, and whether it is
+// permanent.
+func (c Capacity) limit() (string, bool) {
+	switch c.Services() {
+	case c.Addresses:
+		return "subnet addresses (never reused)", true
+	case c.Lifetime:
+		return "lifetime registrations (retired names are never reused)", true
+	}
+	return "live services (removing services frees them)", false
+}
+
+// ServiceCapacity reports what the registry can still take.
+func (s *State) ServiceCapacity() Capacity {
+	return Capacity{
+		Live:      MaxServices - len(s.Services),
+		Addresses: s.ServiceNet.addressesLeft(),
+		Lifetime:  MaxServiceLifetime - len(s.Services) - len(s.RetiredServices),
+		Grants:    MaxGrants - len(s.Grants),
+		Bytes:     maxStateSize - RegistryHeadroom - len(s.Marshal()),
+	}
+}
+
+// checkRegistryRoom refuses a registry change that leaves less than
+// RegistryHeadroom under the store's size limit. Only changes that grow
+// the registry call it; removals and revocations never do.
+func (s *State) checkRegistryRoom() error {
+	if n := len(s.Marshal()); n > maxStateSize-RegistryHeadroom {
+		return fmt.Errorf("the accounts would be %d bytes, leaving less than %d bytes of the %d-byte limit for revocations; remove services or grants first",
+			n, RegistryHeadroom, maxStateSize)
+	}
+	return nil
 }
 
 // validateServices checks the registry's invariants; ids holds every
@@ -358,27 +523,34 @@ func (s *State) validateServices(ids map[ID]bool) error {
 	addrs := map[netip.Addr]bool{}
 	names := map[string]bool{}
 	for _, r := range s.RetiredServices {
+		if !validCanonical(r.Name) {
+			return fmt.Errorf("retired service name %q is not canonical", r.Name)
+		}
 		if names[r.Name] {
 			return fmt.Errorf("retired service %s repeated", r.Name)
 		}
 		names[r.Name] = true
 	}
+	sids := map[ServiceID]bool{}
 	for _, x := range s.Services {
-		if ids[x.ID] {
-			return fmt.Errorf("ID %v repeated", x.ID)
+		if sids[x.ID] {
+			return fmt.Errorf("service ID %v repeated", x.ID)
 		}
-		ids[x.ID] = true
+		sids[x.ID] = true
 		a := s.AccountByID(x.Account)
 		if a == nil {
 			return fmt.Errorf("service %v: no account %v", x.ID, x.Account)
 		}
-		if !ValidName(x.Name) {
+		if !ValidServiceName(x.Name) {
 			return fmt.Errorf("service %v: invalid name %q", x.ID, x.Name)
 		}
-		if q := a.Name + "/" + x.Name; names[q] {
-			return fmt.Errorf("service %s repeated or retired", q)
+		if _, ok := dnsAccount(a.Name); !ok {
+			return fmt.Errorf("service %v: account name %q is not a DNS name", x.ID, a.Name)
+		}
+		if c := s.CanonicalName(x); names[c] {
+			return fmt.Errorf("service name %s repeated or retired", c)
 		} else {
-			names[q] = true
+			names[c] = true
 		}
 		if !s.ServiceNet.Prefix.Contains(x.Addr) || x.Addr.Less(firstServiceAddr(s.ServiceNet.Prefix)) || !x.Addr.Less(s.ServiceNet.Next) {
 			return fmt.Errorf("service %v: address %v not allocated in %v", x.ID, x.Addr, s.ServiceNet.Prefix)
@@ -437,8 +609,18 @@ func (s *State) validateServices(ids map[ID]bool) error {
 }
 
 // checkTarget checks a service's target against its provider: an exact
-// upstream for the relay, a local label for a device (§6).
+// upstream for the relay, a local label for a device (§6). A target is
+// printable ASCII without spaces, so the record format, which splits on
+// any whitespace, reads back exactly what it wrote.
 func checkTarget(provider int, target string) error {
+	if len(target) > len("unix:")+MaxUnixPath {
+		return fmt.Errorf("target of %d bytes, at most %d", len(target), len("unix:")+MaxUnixPath)
+	}
+	for _, c := range []byte(target) {
+		if c <= ' ' || c > '~' {
+			return fmt.Errorf("target %q: only printable ASCII without spaces", target)
+		}
+	}
 	kind, v, _ := strings.Cut(target, ":")
 	switch kind {
 	case "tcp":
@@ -447,7 +629,7 @@ func checkTarget(provider int, target string) error {
 			return fmt.Errorf("bad upstream %q (want tcp:IP:PORT)", target)
 		}
 	case "unix":
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v || strings.ContainsAny(v, " \t\n") {
+		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
 			return fmt.Errorf("bad upstream %q (want unix:/ABSOLUTE/PATH)", target)
 		}
 	case "label":
@@ -512,6 +694,14 @@ func (s *State) parseServiceRecord(kind string, pos []string, opts map[string]st
 		x, err = parseID(v)
 		return x
 	}
+	sid := func(v string) ServiceID {
+		if err != nil {
+			return ServiceID{}
+		}
+		var x ServiceID
+		x, err = parseServiceID(v)
+		return x
+	}
 	optTime := func(k string) time.Time {
 		v, present := opts[k]
 		if !present || err != nil {
@@ -526,7 +716,7 @@ func (s *State) parseServiceRecord(kind string, pos []string, opts map[string]st
 		if len(pos) != 3 {
 			return true, errors.New("want service ID ACCOUNT_ID NAME addr=... port=... provider=... target=... gen=... created=...")
 		}
-		x := &Service{ID: id(pos[0]), Account: id(pos[1]), Name: pos[2], Target: opts["target"]}
+		x := &Service{ID: sid(pos[0]), Account: id(pos[1]), Name: pos[2], Target: opts["target"]}
 		if err == nil {
 			if x.Addr, err = netip.ParseAddr(opts["addr"]); err != nil || !x.Addr.Is4() {
 				err = fmt.Errorf("bad addr %q", opts["addr"])
@@ -563,7 +753,7 @@ func (s *State) parseServiceRecord(kind string, pos []string, opts map[string]st
 		if len(pos) != 2 {
 			return true, errors.New("want grant ID SERVICE_ID device=ID|account=ID created=...")
 		}
-		g := &Grant{ID: id(pos[0]), Service: id(pos[1])}
+		g := &Grant{ID: id(pos[0]), Service: sid(pos[1])}
 		_, dev := opts["device"]
 		_, acct := opts["account"]
 		switch {
@@ -582,9 +772,8 @@ func (s *State) parseServiceRecord(kind string, pos []string, opts map[string]st
 		g.Expires = optTime("expires")
 		s.Grants = append(s.Grants, g)
 	case "retired":
-		account, name, cut := strings.Cut(strings.Join(pos, " "), "/")
-		if len(pos) != 1 || !cut || !ValidName(account) || !ValidName(name) {
-			return true, errors.New("want retired ACCOUNT/NAME at=...")
+		if len(pos) != 1 || !validCanonical(pos[0]) {
+			return true, errors.New("want retired SERVICE.ACCOUNT at=...")
 		}
 		r := &Retired{Name: pos[0]}
 		r.At, err = parseStamp(opts["at"])
@@ -628,7 +817,10 @@ func SetServiceSubnet(st *State, prefix string, avoid ...netip.Prefix) (string, 
 		return "", errors.New("services were registered before; the service subnet cannot be changed")
 	}
 	st.ServiceNet = ServiceSubnet{Prefix: p, Next: firstServiceAddr(p)}
-	return fmt.Sprintf("service subnet %v: %d addresses (%v reserved for the resolver)\n", p, st.ServiceCapacity(), st.ServiceNet.ServiceResolver()), st.Validate()
+	if err := st.checkRegistryRoom(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("service subnet %v: %d addresses (%v reserved for the resolver)\n", p, st.ServiceNet.addresses(), st.ServiceNet.ServiceResolver()), st.Validate()
 }
 
 // resolveQualified splits ACCOUNT/NAME and finds the account.
@@ -707,21 +899,24 @@ func AddService(st *State, qname string, req *ServiceRequest, now time.Time) (st
 	if err != nil {
 		return "", err
 	}
+	acct, dnsOK := dnsAccount(a.Name)
 	switch {
 	case !st.ServiceNet.Prefix.IsValid():
 		return "", errors.New("no service subnet: set one with services subnet PREFIX")
-	case !ValidName(name):
-		return "", fmt.Errorf("invalid service name %q (letters, digits, '.', '_', '-'; at most %d)", name, MaxNameLen)
+	case !ValidServiceName(name):
+		return "", fmt.Errorf("invalid service name %q (a DNS label: lowercase letters, digits and inner '-'; at most %d)", name, MaxNameLen)
+	case !dnsOK:
+		return "", fmt.Errorf("account %s cannot hold services: its name is not a DNS name (letters, digits, inner '-', and '.' between labels)", a.Name)
 	case st.serviceByName(a.ID, name) != nil:
 		return "", fmt.Errorf("account %s already has a service %s", a.Name, name)
-	case st.retired(a.Name + "/" + name):
-		return "", fmt.Errorf("service %s was registered before; a retired name is never reused", qname)
+	case st.nameTaken(name + "." + acct):
+		return "", fmt.Errorf("service name %s.%s is taken or was registered before; a retired name is never reused", name, acct)
 	case req.Port == 0:
 		return "", errors.New("give the service's port (-port)")
-	case st.ServiceCapacity() <= 0:
-		return "", fmt.Errorf("no service capacity left (%d addresses left in %v, %d of %d services, %d of %d lifetime registrations)",
-			st.ServiceNet.addressesLeft(), st.ServiceNet.Prefix, len(st.Services), MaxServices,
-			len(st.Services)+len(st.RetiredServices), MaxServiceLifetime)
+	}
+	if c := st.ServiceCapacity(); c.Services() <= 0 {
+		what, _ := c.limit()
+		return "", fmt.Errorf("no service capacity left: out of %s", what)
 	}
 	kind, dev, target, err := st.provider(req, name)
 	if err != nil {
@@ -731,15 +926,38 @@ func AddService(st *State, qname string, req *ServiceRequest, now time.Time) (st
 	if err != nil {
 		return "", err
 	}
-	x := &Service{ID: NewID(), Account: a.ID, Name: name, Addr: st.ServiceNet.Next, Port: req.Port,
+	x := &Service{ID: NewServiceID(), Account: a.ID, Name: name, Addr: st.ServiceNet.Next, Port: req.Port,
 		Provider: kind, Device: dev, Target: target, Gen: 1, Created: now.UTC().Truncate(time.Second), Expires: exp}
 	st.ServiceNet.Next = st.ServiceNet.Next.Next()
 	st.Services = append(st.Services, x)
-	out := fmt.Sprintf("added service %s at %v:%d (%v)\n", qname, x.Addr, x.Port, x.ID)
-	if left := st.ServiceCapacity(); left < MaxServiceLifetime/10 {
-		out += fmt.Sprintf("warning: capacity for %d more services\n", left)
+	if err := st.checkRegistryRoom(); err != nil {
+		return "", err
 	}
+	out := fmt.Sprintf("added service %s (%s) at %v:%d (%v)\n", qname, name+"."+acct, x.Addr, x.Port, x.ID)
+	out += capacityWarning(st.ServiceCapacity(), st.ServiceNet.addresses())
 	return out, st.Validate()
+}
+
+// capacityWarning warns when a resource is below a tenth of its total
+// (addresses, of the subnet's), or bytes run low, naming which.
+func capacityWarning(c Capacity, addresses int) string {
+	var w []string
+	if c.Addresses < addresses/10 {
+		w = append(w, fmt.Sprintf("%d subnet addresses left, never reused", c.Addresses))
+	}
+	if c.Lifetime < MaxServiceLifetime/10 {
+		w = append(w, fmt.Sprintf("%d lifetime registrations left, never reused", c.Lifetime))
+	}
+	if c.Live < MaxServices/10 {
+		w = append(w, fmt.Sprintf("%d live service slots left", c.Live))
+	}
+	if c.Bytes < RegistryHeadroom {
+		w = append(w, fmt.Sprintf("%d bytes left for registry records", c.Bytes))
+	}
+	if len(w) == 0 {
+		return ""
+	}
+	return "warning: " + strings.Join(w, "; ") + "\n"
 }
 
 // RemoveService deletes a service and its grants, and retires its name
@@ -749,8 +967,9 @@ func RemoveService(st *State, qname string, now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	st.retireService(x, qname, now)
-	return fmt.Sprintf("removed service %s; its name and address %v are retired\n", qname, x.Addr), st.Validate()
+	name := st.CanonicalName(x)
+	st.retireService(x, now)
+	return fmt.Sprintf("removed service %s; its name %s and address %v are retired\n", qname, name, x.Addr), st.Validate()
 }
 
 // SetServiceProvider assigns a service's provider and target, keeping
@@ -771,6 +990,9 @@ func SetServiceProvider(st *State, qname string, req *ServiceRequest) (string, e
 	}
 	x.Provider, x.Device, x.Target = kind, dev, target
 	x.Gen++
+	if err := st.checkRegistryRoom(); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("service %s is provided by %s (%s), generation %d\n", qname, req.Provider, target, x.Gen), st.Validate()
 }
 
@@ -812,6 +1034,9 @@ func GrantService(st *State, qname, principal string, req *ServiceRequest, now t
 	if slices.ContainsFunc(st.Grants, func(g *Grant) bool { return g.Service == x.ID && g.Device == dev && g.Account == acct }) {
 		return "", fmt.Errorf("%s already has a grant for %s (ungrant it to change its expiry)", principal, qname)
 	}
+	if len(st.Grants) >= MaxGrants {
+		return "", fmt.Errorf("no grant capacity left (%d grants)", MaxGrants)
+	}
 	var ttl time.Duration
 	if req != nil {
 		ttl = req.TTL
@@ -823,6 +1048,9 @@ func GrantService(st *State, qname, principal string, req *ServiceRequest, now t
 	st.Grants = append(st.Grants, &Grant{ID: NewID(), Service: x.ID, Device: dev, Account: acct,
 		Created: now.UTC().Truncate(time.Second), Expires: exp})
 	x.Gen++
+	if err := st.checkRegistryRoom(); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("granted %s access to %s\n", principal, qname), st.Validate()
 }
 
@@ -846,16 +1074,29 @@ func UngrantService(st *State, qname, principal string) (string, error) {
 	return fmt.Sprintf("removed %s's grant for %s\n", principal, qname), st.Validate()
 }
 
-// ListServices describes the registry: its subnet and capacity, each
+// ListServices describes the registry: its subnet, its status for a
+// relay apart from avoid (when known), its capacity by resource, each
 // service with its provider and grants, and the retired names.
-func ListServices(st *State) string {
+func ListServices(st *State, avoid ...netip.Prefix) string {
 	var b strings.Builder
 	if !st.ServiceNet.Prefix.IsValid() {
 		return "no service subnet\n"
 	}
-	fmt.Fprintf(&b, "service subnet %v, resolver %v; capacity for %d more services (%d live of %d, %d of %d lifetime registrations)\n",
-		st.ServiceNet.Prefix, st.ServiceNet.ServiceResolver(), st.ServiceCapacity(), len(st.Services), MaxServices,
-		len(st.Services)+len(st.RetiredServices), MaxServiceLifetime)
+	fmt.Fprintf(&b, "service subnet %v, resolver %v\n", st.ServiceNet.Prefix, st.ServiceNet.ServiceResolver())
+	switch {
+	case avoid == nil:
+		b.WriteString("status: not checked against a running relay's networks\n")
+	case st.ServiceStatus(avoid...) != nil:
+		fmt.Fprintf(&b, "status: DISABLED: %v\n", st.ServiceStatus(avoid...))
+	default:
+		b.WriteString("status: active\n")
+	}
+	c := st.ServiceCapacity()
+	what, _ := c.limit()
+	fmt.Fprintf(&b, "capacity: %d more services, limited by %s\n", c.Services(), what)
+	fmt.Fprintf(&b, "  live services %d of %d; subnet addresses %d left of %d; lifetime registrations %d of %d; grants %d of %d; %d bytes before the revocation headroom\n",
+		len(st.Services), MaxServices, c.Addresses, st.ServiceNet.addresses(), len(st.Services)+len(st.RetiredServices), MaxServiceLifetime,
+		len(st.Grants), MaxGrants, c.Bytes)
 	tw := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
 	devName := func(id ID) string {
 		d := st.DeviceByID(id)
@@ -879,7 +1120,7 @@ func ListServices(st *State) string {
 		if !x.Expires.IsZero() {
 			exp = ", expires " + stamp(x.Expires)
 		}
-		fmt.Fprintf(tw, "%s\t%v:%d\t%v\tprovider %s, generation %d%s\n", st.QualifiedName(x), x.Addr, x.Port, x.ID, prov, x.Gen, exp)
+		fmt.Fprintf(tw, "%s\t%s\t%v:%d\t%v\tprovider %s, generation %d%s\n", st.QualifiedName(x), st.CanonicalName(x), x.Addr, x.Port, x.ID, prov, x.Gen, exp)
 		for _, g := range st.Grants {
 			if g.Service != x.ID {
 				continue
@@ -897,7 +1138,7 @@ func ListServices(st *State) string {
 			if !g.Expires.IsZero() {
 				gexp = ", expires " + stamp(g.Expires)
 			}
-			fmt.Fprintf(tw, "  grant\t%s\t%v\tcreated %s%s\n", who, g.ID, stamp(g.Created), gexp)
+			fmt.Fprintf(tw, "  grant\t%s\t\t%v\tcreated %s%s\n", who, g.ID, stamp(g.Created), gexp)
 		}
 	}
 	tw.Flush()

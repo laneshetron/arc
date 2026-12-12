@@ -27,7 +27,8 @@ commands:
   list                          the service subnet, capacity, services and grants
   subnet PREFIX                 set the service subnet (only before any service
                                 is registered in it)
-  add ACCOUNT/NAME              register a service at the subnet's next address
+  add ACCOUNT/NAME              register a service at the subnet's next address;
+                                NAME is a lowercase DNS label
                                 (-port, -provider, -upstream or -label, -ttl)
   remove ACCOUNT/NAME           delete a service and its grants; its name and
                                 address are never reused

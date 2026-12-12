@@ -208,27 +208,73 @@ be rolled back. A version 2 file may not hold registry records, and a
 relay refuses any later version rather than reading it as a tokens file.
 
 ```text
-service ID ACCOUNT_ID NAME addr=IP port=N provider=relay|DEVICE_ID|none target=tcp:IP:PORT|unix:PATH|label:NAME gen=N created=T [expires=T]
+service SERVICE_ID ACCOUNT_ID NAME addr=IP port=N provider=relay|DEVICE_ID|none target=TARGET gen=N created=T [expires=T]
 grant   ID SERVICE_ID device=DEVICE_ID|account=ACCOUNT_ID created=T [expires=T]
-retired ACCOUNT/NAME at=T
+retired NAME.ACCOUNT at=T
 ```
+
+Service IDs are 128-bit and random; other record IDs stay 64-bit. A
+target is `tcp:IP:PORT` or `unix:/PATH` for the relay and `label:NAME`
+for a device. Every byte is printable ASCII other than space
+(0x21–0x7E), and a Unix path is at most 107 bytes, so a target that
+commits always reads back as written.
+
+Names: a service's canonical name is `SERVICE.ACCOUNT` in lowercase. It
+is the private DNS name of §5.3 without the operator's zone. A service
+name is one DNS label of lowercase letters, digits and inner hyphens, at
+most 32 bytes. An account holds services only if its lowercased name is
+dot-separated DNS labels, so accounts with `_` or an empty label cannot
+hold any. Because the service part is a single label, the canonical name
+maps to exactly one service. Uniqueness and retirement go by the
+canonical name, so `Team/web` and `team/web` collide. A retired name
+also stays retired across a re-created account under any spelling.
 
 Addresses are allocated in order from the subnet's third address (the
 network address and the resolver address, the first host, are reserved)
 up to the address below broadcast, and never reused. Every address below
 `service_next` that no live service holds is retired, so retired
-addresses need no records. Retired names do, under the account's name at
-the time, so a re-created account of the same name cannot reuse them.
-The lifetime budget is the least of the addresses left, 1024 live
-services and 4096 live services plus retired names. The last bound keeps
-the store well under its 1 MiB limit. `services list` reports the
-remaining capacity, and `add` warns when it falls below a tenth. Changing
-the subnet is refused once any address was allocated in it. Migrating to
-a new subnet is left to a later change.
+addresses need no records.
 
-Expiry: expired grants are dropped and expired services retired by the
-writer's prune on every commit. Authorization checks expiry itself, so
-nothing expired admits between commits.
+Capacity is reported per resource:
+
+- live services, at most 1024;
+- subnet addresses, never reused;
+- lifetime registrations: live services plus retired names, at most
+  4096;
+- grants, at most 4096;
+- bytes.
+
+`services list` names the resource that limits the next registration,
+and `add` warns, naming it, when a permanent resource falls below a
+tenth or bytes run low.
+
+Headroom: a change that grows the registry (subnet, add, provider,
+grant) is refused if it would leave less than 64 KiB under the store's
+1 MiB limit. That room is for the changes that must not fail for lack of
+space. Revocations may keep a tombstone with the revoked record, and
+account removals add retired names. Removals of services and grants
+never check headroom. What remains possible: account and device records
+are not bounded by this check, so many accounts could still use up the
+room. Operators near the limit see it in `list`.
+
+Changing the subnet is refused once any address was allocated in it.
+Migrating to a new subnet is left to a later change.
+
+Subnet conflicts fail closed. Online, the relay refuses a subnet that
+overlaps its tunnel network, denied networks or host addresses. A subnet
+set offline (`-store`) cannot be checked against a relay, and neither
+can a takeover by a relay whose networks differ. On every state it
+applies, the gateway checks the subnet against its own networks. If they
+overlap, it admits no service connection and logs why. `services list`
+over the control socket shows the status as `DISABLED`. The registry
+itself is kept unchanged. To recover, change the relay's tunnel network
+or deny list so they no longer overlap. Until subnet migration exists,
+the subnet itself can be changed only while nothing was allocated in it.
+
+Expiry: on every commit and every lease renewal, the writer's prune
+drops expired grants and retires expired services. A renewal that prunes
+anything updates the gateway like any other change. Authorization also
+checks expiry itself, so nothing expired admits between commits.
 
 Provider availability and connection state are ephemeral. A registry
 write does not indicate an online service. Reconnect requires a new

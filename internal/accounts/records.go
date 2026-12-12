@@ -360,11 +360,14 @@ func (s *State) Validate() error {
 	return s.validateServices(ids)
 }
 
-// Prune drops tombstones and invites past their retention at now.
-func (s *State) Prune(now time.Time) {
+// Prune drops tombstones and invites past their retention at now, and
+// expired services and grants, and reports whether it dropped anything.
+func (s *State) Prune(now time.Time) bool {
+	n := len(s.Revoked) + len(s.Invites)
 	s.Revoked = slices.DeleteFunc(s.Revoked, func(t *Tombstone) bool { return !now.Before(t.Until) })
 	s.Invites = slices.DeleteFunc(s.Invites, func(i *Invite) bool { return !now.Before(i.Expires.Add(TombstoneLife)) })
-	s.pruneServices(now)
+	services := s.pruneServices(now)
+	return services || len(s.Revoked)+len(s.Invites) != n
 }
 
 // Marshal encodes s: in the version-2 format, or version 3 if it holds

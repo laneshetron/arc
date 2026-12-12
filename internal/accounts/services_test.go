@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -95,7 +96,7 @@ func TestServiceRecordsRoundTrip(t *testing.T) {
 	}
 	ssh, _ := got.serviceNamed("alexei/ssh")
 	if ssh.Addr != netip.MustParseAddr("10.78.0.3") || ssh.Target != "label:ssh" || ssh.Provider != ProviderDevice ||
-		len(got.Grants) != 2 || len(got.RetiredServices) != 1 || got.RetiredServices[0].Name != "ops/gone" {
+		len(got.Grants) != 2 || len(got.RetiredServices) != 1 || got.RetiredServices[0].Name != "gone.ops" {
 		t.Errorf("parsed %+v", got)
 	}
 
@@ -164,7 +165,7 @@ func TestServiceCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	// .0 is the network, .1 the resolver, .7 broadcast: .2 to .6 remain.
-	if n := st.ServiceCapacity(); n != 5 {
+	if n := st.ServiceCapacity().Services(); n != 5 {
 		t.Fatalf("capacity %d, want 5", n)
 	}
 	for i := range 5 {
@@ -178,7 +179,7 @@ func TestServiceCapacity(t *testing.T) {
 	if _, err := RemoveService(st, "ops/sa", t0); err != nil {
 		t.Fatal(err)
 	}
-	if n := st.ServiceCapacity(); n != 0 {
+	if n := st.ServiceCapacity().Services(); n != 0 {
 		t.Errorf("capacity %d after a removal, want 0: addresses are not reused", n)
 	}
 	if _, err := AddService(st, "ops/sa", &ServiceRequest{Port: 80, Provider: "relay", Target: "tcp:127.0.0.1:80"}, t0); err == nil {
@@ -191,9 +192,9 @@ func TestServiceCapacity(t *testing.T) {
 	big := registry(t)
 	big.RetiredServices = make([]*Retired, MaxServiceLifetime-1)
 	for i := range big.RetiredServices {
-		big.RetiredServices[i] = &Retired{Name: "ops/r" + strings.Repeat("x", i%20) + string(rune('a'+i/20%26)) + string(rune('a'+i/520)), At: t0}
+		big.RetiredServices[i] = &Retired{Name: "r" + strings.Repeat("x", i%20) + string(rune('a'+i/20%26)) + string(rune('a'+i/520)) + ".ops", At: t0}
 	}
-	if n := big.ServiceCapacity(); n != 1 {
+	if n := big.ServiceCapacity().Services(); n != 1 {
 		t.Fatalf("capacity %d with one lifetime registration left", n)
 	}
 	out, err := AddService(big, "ops/last", &ServiceRequest{Port: 80, Provider: "relay", Target: "tcp:127.0.0.1:80"}, t0)
@@ -383,7 +384,7 @@ func TestRemoveAccountRetiresServices(t *testing.T) {
 		t.Fatalf("%v\n%s", err, st.Marshal())
 	}
 	if len(st.Services) != 2 || web.Provider != ProviderNone || len(st.Grants) != 1 ||
-		len(st.RetiredServices) != 1 || st.RetiredServices[0].Name != "alexei/ssh" {
+		len(st.RetiredServices) != 1 || st.RetiredServices[0].Name != "ssh.alexei" {
 		t.Errorf("after removal: %s", st.Marshal())
 	}
 	// A new account of the same name cannot take the retired name.
@@ -405,7 +406,7 @@ func TestPruneServices(t *testing.T) {
 		t.Errorf("after the grant expired: %s", st.Marshal())
 	}
 	st.Prune(t0.Add(time.Hour))
-	if st.ServiceByID(x.ID) != nil || len(st.Grants) != 0 || len(st.RetiredServices) != 1 || st.RetiredServices[0].Name != "ops/tmp" {
+	if st.ServiceByID(x.ID) != nil || len(st.Grants) != 0 || len(st.RetiredServices) != 1 || st.RetiredServices[0].Name != "tmp.ops" {
 		t.Errorf("after the service expired: %s", st.Marshal())
 	}
 	if err := st.Validate(); err != nil {
@@ -427,21 +428,21 @@ func TestValidateServices(t *testing.T) {
 		"dangling grant device": func(s *State) { s.Grants[0].Device = NewID() },
 		"grant to both":         func(s *State) { s.Grants[0].Account = s.Accounts[0].ID },
 		"grant to neither":      func(s *State) { s.Grants[0].Device = ID{} },
-		"grant without service": func(s *State) { s.Grants[0].Service = NewID() },
+		"grant without service": func(s *State) { s.Grants[0].Service = NewServiceID() },
 		"dangling provider":     func(s *State) { s.Services[0].Device = NewID() },
 		"legacy provider":       func(s *State) { s.Services[0].Device = dev(t, s, "alexei/old").ID },
 		"unallocated address":   func(s *State) { s.Services[0].Addr = netip.MustParseAddr("10.78.0.9") },
 		"resolver address":      func(s *State) { s.Services[0].Addr = netip.MustParseAddr("10.78.0.1") },
 		"outside the subnet":    func(s *State) { s.Services[0].Addr = netip.MustParseAddr("10.77.0.9") },
 		"port 0":                func(s *State) { s.Services[0].Port = 0 },
-		"retired name live":     func(s *State) { s.RetiredServices = append(s.RetiredServices, &Retired{Name: "alexei/ssh"}) },
+		"retired name live":     func(s *State) { s.RetiredServices = append(s.RetiredServices, &Retired{Name: "ssh.alexei"}) },
 		"no subnet":             func(s *State) { s.ServiceNet = ServiceSubnet{} },
 		"repeated address": func(s *State) {
 			x := *s.Services[0]
-			x.ID, x.Name = NewID(), "other"
+			x.ID, x.Name = NewServiceID(), "other"
 			s.Services = append(s.Services, &x)
 		},
-		"repeated ID": func(s *State) { s.Grants[0].ID = s.Services[0].ID },
+		"repeated ID": func(s *State) { s.Grants[0].ID = s.Accounts[0].ID },
 		"no account":  func(s *State) { s.Services[0].Account = NewID() },
 	} {
 		s := base()
@@ -501,4 +502,220 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// TestServiceNames: a service's canonical name, SERVICE.ACCOUNT in
+// lowercase, is a DNS name that maps to one service only; uniqueness and
+// retirement go by it.
+func TestServiceNames(t *testing.T) {
+	relay := &ServiceRequest{Port: 80, Provider: "relay", Target: "tcp:127.0.0.1:80"}
+	st := registry(t)
+	for _, a := range []string{"Team", "team", "eng.ops", "a_b", "x..y"} {
+		AddAccount(st, a, false, 0)
+	}
+	for _, bad := range []string{"ops/Mail", "ops/-a", "ops/a-", "ops/a.b", "ops/a_b", "ops/" + strings.Repeat("a", MaxNameLen+1), "ops/"} {
+		if _, err := AddService(st, bad, relay, t0); err == nil {
+			t.Errorf("registered %s", bad)
+		}
+	}
+	if _, err := AddService(st, "a_b/web", relay, t0); err == nil {
+		t.Error("registered a service under an account whose name is not a DNS name")
+	}
+	if st.AccountByName("x..y") != nil {
+		if _, err := AddService(st, "x..y/web", relay, t0); err == nil {
+			t.Error("registered a service under an account with an empty label")
+		}
+	}
+	x := mustService(t, st, "Team/web", relay)
+	if got := st.CanonicalName(x); got != "web.team" {
+		t.Errorf("canonical name %q", got)
+	}
+	// Team and team differ as accounts but not as DNS names.
+	if _, err := AddService(st, "team/web", relay, t0); err == nil {
+		t.Error("registered web.team twice, by case")
+	}
+	if y := mustService(t, st, "eng.ops/web", relay); st.CanonicalName(y) != "web.eng.ops" {
+		t.Errorf("dotted account: %q", st.CanonicalName(y))
+	}
+	if err := st.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// Validate refuses what the operations refuse.
+	bad := st.Clone()
+	bad.Services = append(bad.Services, &Service{ID: NewServiceID(), Account: bad.AccountByName("team").ID, Name: "web",
+		Addr: netip.MustParseAddr("10.78.0.250"), Port: 80, Provider: ProviderRelay, Target: "tcp:127.0.0.1:80", Gen: 1, Created: t0})
+	bad.ServiceNet.Next = netip.MustParseAddr("10.78.1.0")
+	if err := bad.Validate(); err == nil {
+		t.Error("valid with web.team twice")
+	}
+	// Retirement is by canonical name, so it outlives the account's
+	// spelling.
+	if _, err := RemoveService(st, "Team/web", t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddService(st, "team/web", relay, t0); err == nil {
+		t.Error("reused retired web.team under another spelling")
+	}
+	if _, err := RemoveAccount(st, "Team", t0); err != nil {
+		t.Fatal(err)
+	}
+	AddAccount(st, "TEAM", false, 0)
+	if _, err := AddService(st, "TEAM/web", relay, t0); err == nil {
+		t.Error("reused retired web.team in a re-created account")
+	}
+	data := st.Marshal()
+	if !strings.Contains(string(data), "\nretired web.team ") {
+		t.Errorf("retired record:\n%s", data)
+	}
+	if _, err := Parse(data, t0); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []string{"Web.team", "web", "team/web", "web.a_b", "-x.team"} {
+		if _, err := Parse([]byte(string(data)+"retired "+r+" at=2026-11-15T12:00:00Z\n"), t0); err == nil {
+			t.Errorf("parsed retired %q", r)
+		}
+	}
+}
+
+// TestServiceTargets: a target is printable ASCII without spaces, so
+// every target a change commits reads back as written.
+func TestServiceTargets(t *testing.T) {
+	long := "/" + strings.Repeat("a", MaxUnixPath-1)
+	good := []string{"unix:/run/a=b#c.sock", "unix:" + long, "tcp:127.0.0.1:80", "tcp:[::1]:443", "unix:/run/~x!y.sock"}
+	for i, target := range good {
+		st := registry(t)
+		mustService(t, st, "ops/s"+string(rune('a'+i)), &ServiceRequest{Port: 80, Provider: "relay", Target: target})
+		got, err := Parse(st.Marshal(), t0)
+		if err != nil {
+			t.Errorf("%q: %v", target, err)
+			continue
+		}
+		if got.Services[0].Target != target {
+			t.Errorf("%q read back as %q", target, got.Services[0].Target)
+		}
+	}
+	for _, target := range []string{"unix:/run/a\rb", "unix:/run/a b", "unix:/run/a\x00b", "unix:/run/a\tb", "unix:/run/a b",
+		"unix:/run/a\nb", "unix:/run/é", "unix:" + long + "a", "unix:/run/a\x7fb"} {
+		if _, err := AddService(registry(t), "ops/x", &ServiceRequest{Port: 80, Provider: "relay", Target: target}, t0); err == nil {
+			t.Errorf("accepted target %q", target)
+		}
+	}
+	if _, err := AddService(registry(t), "ops/x", &ServiceRequest{Port: 80, Provider: "alexei/desktop", Target: "label:a b"}, t0); err == nil {
+		t.Error("accepted a label with NBSP")
+	}
+}
+
+// TestRenewalPrunesServices: a renewal that only expires a service or a
+// grant still updates the gateway's snapshot (OnState), not only the
+// store.
+func TestRenewalPrunesServices(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "accounts")
+	c := &clock{t: t0}
+	w := newWriter(t, FileStore{Path: path}, "a", c)
+	var applied *State
+	w.OnState = func(st *State) { applied = st }
+	w.Seed = func() (*State, error) { return registry(t), nil }
+	if err := w.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Commit(ctx, func(st *State) error {
+		if _, err := AddService(st, "ops/tmp", &ServiceRequest{Port: 80, Provider: "relay", Target: "tcp:127.0.0.1:80", TTL: 2 * time.Minute}, c.Now()); err != nil {
+			return err
+		}
+		if _, err := AddService(st, "ops/web", &ServiceRequest{Port: 80, Provider: "relay", Target: "tcp:127.0.0.1:81"}, c.Now()); err != nil {
+			return err
+		}
+		_, err := GrantService(st, "ops/web", "alexei/desktop", &ServiceRequest{TTL: time.Minute}, c.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(applied.Services) != 2 || len(applied.Grants) != 1 {
+		t.Fatalf("applied: %s", applied.Marshal())
+	}
+	renew := func() {
+		t.Helper()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if err := w.renewLocked(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A renewal with nothing to prune does not call OnState.
+	before := applied
+	renew()
+	if applied != before {
+		t.Error("OnState called for a renewal alone")
+	}
+	c.Add(time.Minute)
+	renew()
+	if len(applied.Grants) != 0 || len(applied.Services) != 2 {
+		t.Errorf("after the grant expired, applied: %s", applied.Marshal())
+	}
+	c.Add(time.Minute)
+	renew()
+	stored, err := Parse(mustRead(t, path), c.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, st := range map[string]*State{"stored": stored, "applied": applied} {
+		if len(st.Services) != 1 || len(st.RetiredServices) != 1 || st.RetiredServices[0].Name != "tmp.ops" {
+			t.Errorf("after the service expired, %s: %s", name, st.Marshal())
+		}
+	}
+}
+
+// TestRegistryHeadroom: registry changes stop short of the store's size
+// limit, leaving room for revocations and account removals.
+func TestRegistryHeadroom(t *testing.T) {
+	defer func(old int) { maxStateSize = old }(maxStateSize)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "accounts")
+	w := &Writer{Store: FileStore{Path: path}, Holder: "a"}
+	w.Seed = func() (*State, error) { return registry(t), nil }
+	if err := w.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	maxStateSize = len(w.State().Marshal()) + RegistryHeadroom + 4096
+	do := func(op string, args []string, sr *ServiceRequest) string {
+		return Do(ctx, w, Request{Op: op, Args: args, Service: sr}, t0).Error
+	}
+	var refused string
+	for i := 0; i < MaxServices && refused == ""; i++ {
+		name := "ops/s" + strconv.Itoa(i)
+		if refused = do("service-add", []string{name}, &ServiceRequest{Port: 80, Provider: "relay", Target: "unix:/run/" + strings.Repeat("x", 80)}); refused == "" {
+			refused = do("service-grant", []string{name, "alexei"}, nil)
+		}
+	}
+	if !strings.Contains(refused, "revocations") {
+		t.Fatalf("refusal %q", refused)
+	}
+	if n := len(w.State().Marshal()); n > maxStateSize-RegistryHeadroom {
+		t.Fatalf("registry grew into the headroom: %d bytes", n)
+	}
+	if c := w.State().ServiceCapacity(); c.Bytes >= 1024 {
+		t.Errorf("capacity %+v: bytes left", c)
+	}
+	if out := do("service-list", nil, nil); out != "" {
+		t.Error(out)
+	}
+	// A restorable self-revocation keeps a tombstone; an account removal
+	// retires its services' names. Both still commit.
+	desktop := dev(t, w.State(), "alexei/desktop")
+	if err := w.Commit(ctx, func(st *State) error {
+		d := st.DeviceByID(desktop.ID)
+		d.Created = t0.Add(-2 * CoolingOff)
+		st.AccountByName("alexei").MaxDevices = 3
+		_, err := RevokeByDevice(st, d.ID, NewID(), d.ID, false, t0)
+		return err
+	}); err != nil {
+		t.Fatalf("revocation near the limit: %v", err)
+	}
+	if e := do("remove", []string{"ops"}, nil); e != "" {
+		t.Fatalf("account removal near the limit: %s", e)
+	}
+	if st := w.State(); len(st.Services) != 0 || len(st.RetiredServices) == 0 {
+		t.Errorf("after removing ops: %d services, %d retired", len(st.Services), len(st.RetiredServices))
+	}
 }
