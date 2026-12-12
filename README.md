@@ -358,10 +358,17 @@ arc-relay services grant ops/mailbox alexei               # every key-bound devi
 arc-relay services list
 ```
 
-Addresses are allocated in order and never reused, and a removed
-service's name is never registered again, so a stale address or name
-cannot reach another service. `list` shows how many more services the
-relay can register. Revoking a device removes its grants and detaches the
+A service is named by a DNS label (lowercase letters, digits, inner
+`-`), and its canonical name is `NAME.ACCOUNT` in lowercase. The account
+must have a DNS-style name. Addresses are allocated in order and never
+reused. A removed service's canonical name is never registered again, so
+a stale address or name cannot reach another service. `list` shows what
+is left of each resource. Registry changes stop 64 KiB short of the
+store's size limit, which keeps room for revocations. If the subnet
+overlaps the relay's tunnel network, denied networks or host addresses,
+which a subnet set offline with `-store` can, the relay disables
+services and logs why, and `list` shows it as `DISABLED`. To recover,
+change the relay's networks. Revoking a device removes its grants and detaches the
 services it provides; restoring it brings neither back, and
 `arc-relay services provider ACCOUNT/NAME -provider ...` re-approves a
 provider.

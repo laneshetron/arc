@@ -103,7 +103,7 @@ func Do(ctx context.Context, w *Writer, req Request, now time.Time) Response {
 		if st == nil {
 			return Response{Error: "no accounts loaded yet (the writer has not acquired the lease)"}
 		}
-		return Response{Output: ListServices(st)}
+		return Response{Output: ListServices(st, req.Avoid...)}
 	}
 	if req.Op == "takeover" {
 		// A relay waiting for the lease of one that is gone breaks it
