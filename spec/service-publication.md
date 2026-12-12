@@ -1,6 +1,6 @@
 # ARC — Service publication, discovery and ingress
 
-**Status:** draft design, revision 4; no implementation. Supersedes
+**Status:** draft design, revision 5; no implementation. Supersedes
 [PR #89](https://github.com/laneshetron/arc/pull/89).
 Companion to [ARC/1 handoff](ARC-v1-Protocol-and-Implementation-Handoff.md)
 and [wire registry](wire-registry.md). Only provider-side reverse
@@ -238,7 +238,14 @@ destination at flow creation, retain the selection for its lifetime,
 and reuse the existing STREAM_OPEN(addr:port), reliability and bridge
 implementation. Non-service destinations retain their current behavior.
 This is an explicit service-mode configuration, not a change to the
-default for ordinary traffic. Account for split flow state, early
+default for ordinary traffic. All service TCP inherits §11.3's
+stream transport even on healthy links: primary-path scheduling,
+no stream redundancy or FEC, and delay-based rate control which
+can yield to competing loss-based TCP with a standing queue. Bulk
+Void/SSH transfers may therefore be slower than plain tunneled TCP.
+Accept this trade-off for a single ingress path; benchmark it in
+phase 2 rather than adding a raw IP fallback or a second pacer.
+Account for split flow state, early
 data, fragmentation and resource limits in the client implementation;
 malformed/unsupported service packets must fail closed. No raw IP
 fallback if the stack cannot initialize, the session is unavailable,
@@ -292,6 +299,19 @@ registry, then reserve and bridge to the approved upstream. Reject
 unknown, retired, wrong-port or disallowed endpoints with existing
 stream reset semantics. No broad RelayAccess, new named-open frame
 or source-IP-based socket attribution.
+
+Separate stream capability from ordinary split-TCP egress policy.
+Provide relay modes off, services-only and all (names illustrative).
+Off preserves current NoStreams behavior; services-only advertises
+STREAMS (AUTH_RESULT bit 2) and accepts service opens and the
+configured DNS TCP endpoint, but resets non-service destination
+opens with UNAUTHORIZED. All preserves ordinary egress policy
+in addition to service dispatch. Existing configurations retain
+their meanings; services-only is explicit opt-in, not an implicit
+change to -no-split-tcp. Diagnostics negotiation remains independent.
+Configure consumers of services-only relays with ordinary splitting
+off; old clients that split arbitrary destinations may receive resets.
+No new capability bit or change to the wire protocol is needed.
 
 In the relay PollIP path, deny raw IP packets destined for the entire
 service subnet before ordinary gateway/TUN/host forwarding, except
@@ -377,8 +397,9 @@ endpoint is connected. A duplicate offer never causes another dial.
 The relay must not send application bytes until acceptance; handle
 loss, reordering and cancellation without implicit authorization.
 
-Bridge the consumer stream (or edge socket) and provider stream with bounded backpressure, independent offsets/credit and
-correct FIN/reset behavior. Ordinary end-to-end application TCP
+Bridge the consumer stream (or edge socket) and provider stream
+with bounded backpressure, independent offsets/credit and correct
+FIN/reset behavior. Ordinary end-to-end application TCP
 acknowledgment is not preserved across terminated legs. Relay can
 read plaintext unless the application uses E2E SSH, TLS or equivalent.
 
@@ -527,8 +548,23 @@ DNS queries and global buffers; enforce per-session/account/service
 and public-source limits. Reserve capacity before allocation/dial,
 charge both bridge legs and release on failure/cancellation.
 Use existing stream flow control and ordinary scheduling; protect
-control traffic from starvation. Choose concrete defaults with
-load tests in implementation PRs. Audit registration/grants,
+control traffic from starvation. The §11.3 cap of 256 streams per
+session at each end is shared by ordinary split TCP, private service
+connections (including DNS TCP fallback) and diagnostics, including
+reset streams awaiting peer completion. In v1, stream allocation is
+first come, subject to this existing aggregate cap; no guaranteed
+class reservation or preemption. Configure additional per-service
+and per-session service admission ceilings below the shared cap
+where appropriate to limit service monopolization. These are not
+hard reservations for diagnostics or ordinary streams: other classes
+or unclassified/reordered frames may still exhaust the shared pool.
+On exhaustion use existing capacity/refusal semantics, without
+fallback or eviction of active streams. Measure contention, report
+capacity failures by class where known, and consider reservations
+only if measurements warrant them. The provider wire review must
+account for reverse streams within an explicit aggregate resource
+budget, not silently multiply the cap with a new namespace.
+Choose concrete defaults with load tests in implementation PRs. Audit registration/grants,
 availability and connection outcomes by immutable IDs; minimal
 metadata, bounded retention/cardinality, no payloads, tokens, shell
 commands or message contents by default.
@@ -542,9 +578,12 @@ commands or message contents by default.
 2. **Relay-local private ingress.** Configure trusted service routes
    and force splitting for the subnet in arc-client/libarc. Intercept
    existing STREAM_OPEN on the relay and deny raw IP before forwarding.
-   No new consumer-side wire protocol or relay-side TCP stack.
-   Demonstrate an independent HTTP/mailbox upstream by literal IP
-   without broad RelayAccess; validate supported client platforms.
+   Add explicit services-only stream admission independently of
+   ordinary split-TCP egress. No new consumer-side wire protocol or
+   relay-side TCP stack. Demonstrate an independent HTTP/mailbox
+   upstream by literal IP without broad RelayAccess; validate
+   supported client platforms, shared stream-cap contention and
+   throughput/latency under competing ordinary TCP traffic.
 3. **Private DNS and discovery.** Dedicated UDP/53 interception is
    an explicit infrastructure exception to TCP-only services; add
    TCP DNS fallback using split TCP, session-aware resolution and
@@ -572,6 +611,20 @@ introducing dependencies in ARC core.
   back to raw IP. Wrong port/protocol, raw TCP, fragments,
   unallocated/retired addresses and ungranted, revoked or legacy
   callers never fall through to ordinary relay routing.
+- Relay stream modes: off still declines STREAMS; services-only
+  advertises STREAMS, admits authorized service/DNS TCP opens and
+  refuses all non-service opens with UNAUTHORIZED, without changing
+  ordinary raw IP egress. All preserves existing egress checks.
+  Verify diagnostics-only operation and independent negotiation.
+- Exercise the shared 256-stream cap with mixed service, ordinary
+  and diagnostic streams, including reset-awaiting-peer state,
+  capacity refusals, release/recovery and reordered frames. Verify
+  service quotas, no fallback/preemption and no false promise of
+  diagnostic capacity under saturation. Benchmark phase 2 bulk
+  service transfers against equivalent plain tunneled TCP on healthy
+  and lossy links, both alone and competing with loss-based TCP at
+  a shared bottleneck; record goodput, latency and queueing, and
+  document the performance trade-off before rollout.
 - Revocation/unpublish/expiry, concurrent opens, delayed packets
   and dial completions, restart, lease reuse, policy changes,
   provider migration and restore cannot bypass admission or
@@ -607,7 +660,8 @@ adapter are phase 5 gates. No new consumer named-open protocol is
 needed to resolve any of these.
 
 Amend ARC/1 §11.3 and §17.2–17.3 for configured forced splitting,
-virtual-subnet interception, routing and private DNS; document named service semantics in §18 if useful.
+virtual-subnet interception, stream admission policy, routing and
+private DNS; document named service semantics in §18 if useful.
 Amend §10/§11.3 and wire-registry.md only for the negotiated provider
 extension, with fixtures and compatibility review. This draft
 changes no existing wire behavior.
