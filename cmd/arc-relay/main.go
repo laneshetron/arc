@@ -85,6 +85,8 @@ func main() {
 		err = run(os.Args[2:])
 	case "accounts":
 		err = accountsCmd(os.Args[2:])
+	case "services":
+		err = servicesCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -95,7 +97,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [flags] | accounts [flags] COMMAND")
+	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [flags] | accounts [flags] COMMAND | services [flags] COMMAND")
 	os.Exit(2)
 }
 
@@ -285,13 +287,28 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if writer != nil {
-		ctl := accounts.Control{Dir: *controlDir, RelayKey: static.Public}
+		// The service subnet stays apart from the tunnel network, the
+		// host's addresses and denied networks (service-publication.md
+		// §3.3).
+		avoid := append([]netip.Prefix{netPrefix.Masked()}, deny...)
+		for _, a := range gwCfg.HostAddrs {
+			avoid = append(avoid, netip.PrefixFrom(a, a.BitLen()))
+		}
+		ctl := accounts.Control{Dir: *controlDir, RelayKey: static.Public, Avoid: avoid}
 		unlock, err := ctl.Lock()
 		if err != nil {
 			return fmt.Errorf("-accounts-control %s: %w", *controlDir, err)
 		}
 		defer unlock()
-		writer.OnState, writer.OnLost = gw.Apply, gw.Suspend
+		writer.OnState = func(st *accounts.State) {
+			// A subnet set while this relay was not running was not
+			// checked against its networks.
+			if err := st.CheckServiceSubnet(avoid...); err != nil {
+				log.Error("accounts: service subnet conflicts with this relay's networks; change it before using services", "err", err)
+			}
+			gw.Apply(st)
+		}
+		writer.OnLost = gw.Suspend
 		writer.TokenFile = ctl.TokenFile()
 		done := make(chan struct{})
 		go func() { writer.Run(ctx); close(done) }()
