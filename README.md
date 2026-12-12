@@ -338,6 +338,34 @@ arc-relay accounts revoke -descendants alexei/laptop
 Operator revocations are final, and `rotate` makes earlier revocations by
 devices final too.
 
+### Services
+
+A relay keeps a registry of named services: each a stable virtual
+address and TCP port in a service subnet, provided by an upstream on the
+relay or by a key-bound device, and reachable only by the devices and
+accounts it is granted to
+([spec/service-publication.md](spec/service-publication.md)). The
+registry lives in the accounts store, so it needs `-accounts-store`.
+This release has the registry and its authorization only; clients
+cannot connect to services yet.
+
+```sh
+arc-relay services subnet 10.78.0.0/16        # once; .1 is kept for the resolver
+arc-relay services add ops/mailbox -port 443 -provider relay -upstream unix:/run/mailbox.sock
+arc-relay services add alexei/ssh -port 22 -provider alexei/desktop   # the device maps label "ssh"
+arc-relay services grant alexei/ssh ops/laptop -ttl 72h   # a key-bound device
+arc-relay services grant ops/mailbox alexei               # every key-bound device of an account
+arc-relay services list
+```
+
+Addresses are allocated in order and never reused, and a removed
+service's name is never registered again, so a stale address or name
+cannot reach another service. `list` shows how many more services the
+relay can register. Revoking a device removes its grants and detaches the
+services it provides; restoring it brings neither back, and
+`arc-relay services provider ACCOUNT/NAME -provider ...` re-approves a
+provider.
+
 ### Diagnostics
 
 When someone else runs a client on a network that interferes with ARC,

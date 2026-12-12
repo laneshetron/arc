@@ -180,6 +180,56 @@ Account-wide grants apply to currently valid member devices as an
 explicit account policy, not as restoration of old device grants.
 Specify the synchronization/recovery contract in the registry PR.
 
+**Phase 1 contract (implemented).** The registry is a separate set of
+records in the same store object as the accounts, committed by the same
+writer under its lease, not a second file. This departs from "logically
+separate from the accounts file" above in storage only. The records,
+limits and validation are the registry's own, and none of them is
+application-specific. Co-location is what makes the revocation contract
+simple and crash-safe:
+
+- Every device removal (operator or device revocation, rotation, account
+  removal) drops the device's grants and detaches the services it
+  provides (`provider=none`, generation advanced) in the same
+  transaction. A restore revives neither; the operator re-approves a
+  provider with `services provider`. There is no window between two
+  writes, so no reconciliation step and no dependency on how long
+  tombstones are kept.
+- Validation refuses any grant or provider naming a missing or unbound
+  device, so a removal path that missed the registry fails its commit
+  instead of committing a dangling reference.
+- The registry follows the writer lease from relay to relay, and takeover
+  needs nothing extra.
+
+Format: the accounts file is written as version 3
+(`# arc-accounts 3 ... service_net=PREFIX service_next=ADDR`) only once
+it holds registry records, so a relay that never uses services can still
+be rolled back. A version 2 file may not hold registry records, and a
+relay refuses any later version rather than reading it as a tokens file.
+
+```text
+service ID ACCOUNT_ID NAME addr=IP port=N provider=relay|DEVICE_ID|none target=tcp:IP:PORT|unix:PATH|label:NAME gen=N created=T [expires=T]
+grant   ID SERVICE_ID device=DEVICE_ID|account=ACCOUNT_ID created=T [expires=T]
+retired ACCOUNT/NAME at=T
+```
+
+Addresses are allocated in order from the subnet's third address (the
+network address and the resolver address, the first host, are reserved)
+up to the address below broadcast, and never reused. Every address below
+`service_next` that no live service holds is retired, so retired
+addresses need no records. Retired names do, under the account's name at
+the time, so a re-created account of the same name cannot reuse them.
+The lifetime budget is the least of the addresses left, 1024 live
+services and 4096 live services plus retired names. The last bound keeps
+the store well under its 1 MiB limit. `services list` reports the
+remaining capacity, and `add` warns when it falls below a tenth. Changing
+the subnet is refused once any address was allocated in it. Migrating to
+a new subnet is left to a later change.
+
+Expiry: expired grants are dropped and expired services retired by the
+writer's prune on every commit. Authorization checks expiry itself, so
+nothing expired admits between commits.
+
 Provider availability and connection state are ephemeral. A registry
 write does not indicate an online service. Reconnect requires a new
 authenticated advertisement; expiry cannot be extended by heartbeat.

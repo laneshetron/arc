@@ -19,7 +19,7 @@ import (
 
 // A Request is one operator command (self-service-accounts.md §3.2).
 type Request struct {
-	Op   string   `json:"op"` // add, remove, add-token, invite, revoke, rotate, list, takeover
+	Op   string   `json:"op"` // add, remove, add-token, invite, revoke, rotate, list, takeover, service-*
 	Args []string `json:"args"`
 	// Flags for add: relay access and a device cap.
 	Relay      bool `json:"relay,omitempty"`
@@ -29,9 +29,15 @@ type Request struct {
 	// For invite and rotate: how to reach the relay, and how long the
 	// invite lasts.
 	Invite *InviteRequest `json:"invite,omitempty"`
+	// For the service registry's operations (services.go).
+	Service *ServiceRequest `json:"service,omitempty"`
 	// RelayKey is the relay's static public key, which an invite pins.
 	// Control.Serve sets it to the running relay's.
 	RelayKey []byte `json:"relay_key,omitempty"`
+	// Avoid is what a service subnet must not overlap: the running
+	// relay's tunnel network, host addresses and denied networks
+	// (service-publication.md §3.3). Control.Serve sets it.
+	Avoid []netip.Prefix `json:"-"`
 }
 
 // An InviteRequest says how an invite's holder reaches the relay
@@ -92,6 +98,13 @@ func Do(ctx context.Context, w *Writer, req Request, now time.Time) Response {
 		}
 		return Response{Output: List(st)}
 	}
+	if req.Op == "service-list" {
+		st := w.State()
+		if st == nil {
+			return Response{Error: "no accounts loaded yet (the writer has not acquired the lease)"}
+		}
+		return Response{Output: ListServices(st)}
+	}
 	if req.Op == "takeover" {
 		// A relay waiting for the lease of one that is gone breaks it
 		// itself: the operator asserts the holder is dead.
@@ -111,7 +124,8 @@ func Do(ctx context.Context, w *Writer, req Request, now time.Time) Response {
 		}
 		return ""
 	}
-	want := map[string]int{"add": 1, "remove": 1, "add-token": 1, "invite": 1, "revoke": 1, "rotate": 1, "restore": 1}
+	want := map[string]int{"add": 1, "remove": 1, "add-token": 1, "invite": 1, "revoke": 1, "rotate": 1, "restore": 1,
+		"service-subnet": 1, "service-add": 1, "service-remove": 1, "service-provider": 1, "service-grant": 2, "service-ungrant": 2}
 	n, ok := want[req.Op]
 	if !ok {
 		return Response{Error: fmt.Sprintf("unknown operation %q", req.Op)}
@@ -152,6 +166,18 @@ func Do(ctx context.Context, w *Writer, req Request, now time.Time) Response {
 			out, err = Revoke(st, arg(0), now, req.Descendants)
 		case "restore":
 			out, err = Restore(st, arg(0), now)
+		case "service-subnet":
+			out, err = SetServiceSubnet(st, arg(0), req.Avoid...)
+		case "service-add":
+			out, err = AddService(st, arg(0), req.Service, now)
+		case "service-remove":
+			out, err = RemoveService(st, arg(0), now)
+		case "service-provider":
+			out, err = SetServiceProvider(st, arg(0), req.Service)
+		case "service-grant":
+			out, err = GrantService(st, arg(0), arg(1), req.Service, now)
+		case "service-ungrant":
+			out, err = UngrantService(st, arg(0), arg(1))
 		}
 		return err
 	})
@@ -183,6 +209,8 @@ type Control struct {
 	// RelayKey is the running relay's static public key, which invites
 	// it hands out pin.
 	RelayKey []byte
+	// Avoid is what the service subnet must not overlap (Request.Avoid).
+	Avoid []netip.Prefix
 }
 
 func (c Control) socket() string { return filepath.Join(c.Dir, "control.sock") }
@@ -249,7 +277,7 @@ func (c Control) Serve(ctx context.Context, w *Writer) error {
 				json.NewEncoder(conn).Encode(Response{Error: "bad request: " + err.Error()})
 				return
 			}
-			req.RelayKey = c.RelayKey
+			req.RelayKey, req.Avoid = c.RelayKey, c.Avoid
 			json.NewEncoder(conn).Encode(Do(ctx, w, req, time.Now()))
 		}()
 	}

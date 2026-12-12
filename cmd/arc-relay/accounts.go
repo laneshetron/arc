@@ -118,6 +118,12 @@ flags:`)
 		}
 	}
 
+	return runRequest(ctl, *storeURL, req)
+}
+
+// runRequest sends req to a running relay's control socket, or, with no
+// relay running, commits it to the store as the writer.
+func runRequest(ctl accounts.Control, storeURL string, req accounts.Request) error {
 	resp, err := ctl.Send(req)
 	if err == nil {
 		return printResponse(resp)
@@ -126,10 +132,10 @@ flags:`)
 		return err
 	}
 	// No relay here: act as the writer.
-	if *storeURL == "" {
+	if storeURL == "" {
 		return errors.New("no relay answers on the control socket; pass -store to change the accounts directly")
 	}
-	store, err := openStore(*storeURL)
+	store, err := openStore(storeURL)
 	if err != nil {
 		return err
 	}
@@ -157,7 +163,7 @@ flags:`)
 	if err := w.Acquire(ctx); err != nil {
 		var held *accounts.HeldError
 		if errors.As(err, &held) {
-			return fmt.Errorf("%w; is that relay still running? If it is gone, run: arc-relay accounts -store %s takeover", err, *storeURL)
+			return fmt.Errorf("%w; is that relay still running? If it is gone, run: arc-relay accounts -store %s takeover", err, storeURL)
 		}
 		return err
 	}
