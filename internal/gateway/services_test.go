@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/netip"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,5 +113,71 @@ func TestAuthorizeServiceDenyAndHost(t *testing.T) {
 		if g.ServiceStatus() == nil {
 			t.Errorf("%s: conflicting subnet reported active", name)
 		}
+	}
+}
+
+// TestAuthorizeServiceGate: service admission follows the writer's
+// serving gate, like session authorization. While a change is
+// unresolved (here an ungrant the store took without confirming, so the
+// applied state still has the grant) or after the lease is lost, an
+// otherwise authorized open is refused.
+func TestAuthorizeServiceGate(t *testing.T) {
+	ctx := context.Background()
+	store := &lossyStore{Store: accounts.FileStore{Path: filepath.Join(t.TempDir(), "accounts")}}
+	st, token, key, dst := serviceState(t, "10.78.0.0/24")
+	w := &accounts.Writer{Store: store, Holder: "a", Seed: func() (*accounts.State, error) { return st, nil }}
+	if err := w.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g := storeGateway(t, w.State(), w.Serving)
+	w.OnState = g.Apply
+	r, err := g.Authorize(token, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := netip.AddrFrom4(r.IPv4)
+	open := func() error { _, err := g.authorizeService(addr, nil, dst); return err }
+	if err := open(); err != nil {
+		t.Fatalf("serving: %v", err)
+	}
+
+	// An unresolved ungrant: the gateway's snapshot still has the grant.
+	store.lossy, store.blind = true, true
+	err = w.Commit(ctx, func(s *accounts.State) error {
+		_, err := accounts.UngrantService(s, "ops/web", "ops/laptop")
+		return err
+	})
+	if !errors.Is(err, accounts.ErrIndeterminate) {
+		t.Fatalf("ungrant: %v", err)
+	}
+	var why *accounts.ServiceDenied
+	if err := open(); !errors.Is(err, accounts.ErrNoService) || !errors.As(err, &why) || !strings.Contains(why.Reason, "not serving") {
+		t.Errorf("open during an unresolved ungrant: %v", err)
+	}
+	// Resolved, the ungrant is found made and the open stays refused,
+	// now by policy.
+	store.lossy, store.blind = false, false
+	if err := w.Commit(ctx, func(*accounts.State) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(); !errors.Is(err, accounts.ErrNoService) || !errors.As(err, &why) || strings.Contains(why.Reason, "not serving") {
+		t.Errorf("open after the ungrant resolved: %v", err)
+	}
+	// Granted again, the gate open, it is admitted.
+	if err := w.Commit(ctx, func(s *accounts.State) error {
+		_, err := accounts.GrantService(s, "ops/web", "ops/laptop", nil, time.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(); err != nil {
+		t.Fatalf("after the gate reopened: %v", err)
+	}
+	// Lease lost: nothing is admitted, though the snapshot is unchanged.
+	if err := w.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(); !errors.Is(err, accounts.ErrNoService) {
+		t.Errorf("open after the lease was lost: %v", err)
 	}
 }

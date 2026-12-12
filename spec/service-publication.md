@@ -271,6 +271,11 @@ itself is kept unchanged. To recover, change the relay's tunnel network
 or deny list so they no longer overlap. Until subnet migration exists,
 the subnet itself can be changed only while nothing was allocated in it.
 
+Admission follows the writer's serving gate, like session
+authorization. While the relay is not serving accounts (its lease lost,
+or a change it made unresolved, so the applied state may be stale), it
+admits no service connection, even one the last applied state allows.
+
 Expiry: on every commit and every lease renewal, the writer's prune
 drops expired grants and retires expired services. A renewal that prunes
 anything updates the gateway like any other change. Authorization also

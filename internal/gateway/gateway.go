@@ -760,15 +760,21 @@ func (g *Gateway) ServiceStatus() error {
 
 // AuthorizeService decides whether the session s may open a private
 // connection to dst (service-publication.md §4): by s's device's grants
-// in the applied state, failing closed while ServiceStatus fails. Every
-// refusal is accounts.ErrNoService.
+// in the applied state, failing closed while the gate (Config.Gate) is
+// closed or ServiceStatus fails. Every refusal is accounts.ErrNoService.
 func (g *Gateway) AuthorizeService(s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
 	return g.authorizeService(netip.AddrFrom4(s.Config().IPv4), s, dst)
 }
 
 func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
+	// One lock from the gate to the decision, as in AuthorizeSession: a
+	// writer that stops serving (its lease lost, or a change it made
+	// unresolved, so the applied state may be stale) admits nothing.
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.cfg.Gate != nil && !g.cfg.Gate() {
+		return nil, &accounts.ServiceDenied{Reason: "the relay is not serving accounts (lease lost or a change unresolved)"}
+	}
 	l, ok := g.leased[addr]
 	switch {
 	case !ok || l.session != s || l.revoked:
