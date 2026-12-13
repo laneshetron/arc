@@ -169,7 +169,11 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		}
 	}
 	services := newServiceTable()
-	bridgeEvents, dials := make(chan bridgeEvent, 64), make(chan dialResult, 64)
+	// dials is unbuffered: a dialed connection changes hands only to a
+	// running loop, which bridges or closes it. Once RunRelay returns
+	// (ctx is canceled on every return), no send can proceed and the
+	// dialing goroutine closes its connection itself.
+	bridgeEvents, dials := make(chan bridgeEvent, 64), make(chan dialResult)
 	if cfg.ServiceRecheck <= 0 {
 		cfg.ServiceRecheck = ServiceRecheck
 	}
@@ -212,7 +216,7 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		}
 		for _, c := range services.m {
 			if c.dialing {
-				c.cancel() // their results are closed as RunRelay's context ends
+				c.cancel() // their dialers close what they still return
 			}
 		}
 	}()
