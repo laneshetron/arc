@@ -81,7 +81,7 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 		return err
 	}
 	co := cfg.Carriers
-	co.Relay, co.FrontToken = cfg.Relay, string(cfg.Token)
+	co.Relay, co.FrontToken, co.ServiceSubnet = cfg.Relay, string(cfg.Token), cfg.ServiceSubnet
 	carriers, closeCarriers, err := OpenCarriers(ctx, log, co)
 	if err != nil {
 		return stopped(ctx, err)

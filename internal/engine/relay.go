@@ -50,10 +50,14 @@ type RelayConfig struct {
 	// DialService connects a service stream to its upstream, a
 	// tcp:IP:PORT or unix:PATH target; nil dials it with DialTimeout.
 	DialService func(ctx context.Context, target string) (net.Conn, error)
-	// MaxServiceStreams bounds each session's service streams, and
-	// MaxServiceConns each service's connections across the relay; zero
-	// uses DefaultMaxServiceStreams and DefaultMaxServiceConns.
-	MaxServiceStreams, MaxServiceConns int
+	// MaxServiceStreams bounds each session's service streams,
+	// MaxServiceConns each service's connections across the relay, and
+	// MaxServiceTotal all of the relay's service connections; zero uses
+	// the Default values.
+	MaxServiceStreams, MaxServiceConns, MaxServiceTotal int
+	// ServiceRecheck is how often service connections are rechecked for
+	// expiry; zero uses ServiceRecheck.
+	ServiceRecheck time.Duration
 
 	// Diagnostics, if set, keeps clients' diagnostics uploads (spec
 	// §11.4), and the relay advertises that it accepts them.
@@ -155,36 +159,61 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		dialSvc = dialService
 	}
 	bridges := map[streamKey]*bridge{}
-	if cfg.MaxServiceStreams <= 0 {
-		cfg.MaxServiceStreams = DefaultMaxServiceStreams
-	}
-	if cfg.MaxServiceConns <= 0 {
-		cfg.MaxServiceConns = DefaultMaxServiceConns
+	limits := serviceLimits{cfg.MaxServiceStreams, cfg.MaxServiceConns, cfg.MaxServiceTotal}
+	for _, l := range []struct {
+		v *int
+		d int
+	}{{&limits.perSession, DefaultMaxServiceStreams}, {&limits.perService, DefaultMaxServiceConns}, {&limits.total, DefaultMaxServiceTotal}} {
+		if *l.v <= 0 {
+			*l.v = l.d
+		}
 	}
 	services := newServiceTable()
 	bridgeEvents, dials := make(chan bridgeEvent, 64), make(chan dialResult, 64)
-	recheck := time.NewTicker(ServiceRecheck)
+	if cfg.ServiceRecheck <= 0 {
+		cfg.ServiceRecheck = ServiceRecheck
+	}
+	recheck := time.NewTicker(cfg.ServiceRecheck)
 	defer recheck.Stop()
-	// revokeServices resets the service streams the gateway no longer
-	// admits.
+	// dropService ends a service stream: a dial is canceled, and its
+	// entry kept, counted, until its result is back; a bridge is aborted.
+	dropService := func(now time.Time, k streamKey, c *serviceConn, reset bool) {
+		if reset {
+			k.s.StreamReset(now, k.id, wire.CodeUnauthorized)
+		}
+		if c.dialing {
+			if !c.canceled {
+				c.canceled = true
+				c.cancel()
+			}
+			return
+		}
+		services.remove(k)
+		if br := bridges[k]; br != nil {
+			br.finish(true)
+		}
+	}
+	// revokeServices resets the service streams the gateway's applied
+	// state no longer admits, dialing or bridged.
 	revokeServices := func(now time.Time) {
-		for k, b := range services.m {
-			if serviceAdmits(cfg.Gateway, k.s, b) {
+		for k, c := range services.m {
+			if c.canceled || serviceAdmits(cfg.Gateway, k.s, c.binding) {
 				continue
 			}
-			services.remove(k)
 			lease := netip.AddrFrom4(k.s.Config().IPv4)
-			log.Info("service connection closed: no longer admitted", "service", b.id, "address", lease,
+			log.Info("service connection closed: no longer admitted", "service", c.binding.id, "address", lease,
 				"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
-			k.s.StreamReset(now, k.id, wire.CodeUnauthorized)
-			if br := bridges[k]; br != nil {
-				br.finish(true)
-			}
+			dropService(now, k, c, true)
 		}
 	}
 	defer func() {
 		for _, b := range bridges {
 			b.finish(true)
+		}
+		for _, c := range services.m {
+			if c.dialing {
+				c.cancel() // their results are closed as RunRelay's context ends
+			}
 		}
 	}()
 
@@ -244,9 +273,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 						b.finish(true)
 					}
 				}
-				for k := range services.m {
+				for k, c := range services.m {
 					if k.s == e.Session {
-						services.remove(k) // a dial still running closes its connection when done
+						dropService(time.Now(), k, c, false)
 					}
 				}
 			case session.StreamOpened:
@@ -256,7 +285,7 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 					continue
 				}
 				if cfg.Gateway.IsService(e.Dst.Addr()) {
-					openService(ctx, cfg, e, services, dialSvc, dials, log)
+					openService(ctx, cfg, e, services, limits, dialSvc, dials, log)
 					continue
 				}
 				if cfg.Session.NoStreams || cfg.ServicesOnly || !allow(e.Session, e.Dst) {
@@ -277,6 +306,13 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				k := streamKey{e.Session, e.ID}
 				if b := bridges[k]; b != nil {
 					b.service(time.Now())
+				} else if c := services.m[k]; c != nil && c.dialing && !c.canceled {
+					// A stream ends before its bridge only by a reset: the
+					// relay has not finished its side. A FIN alone is not
+					// Done, and its data waits for the bridge.
+					if e.Session.StreamInfo(e.ID).Done {
+						dropService(time.Now(), k, c, false)
+					}
 				}
 			}
 		}
@@ -319,22 +355,44 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		case d := <-dials:
 			now := time.Now()
 			if d.service != nil {
-				b, ok := services.m[d.key]
+				c := services.m[d.key]
+				if c == nil || !c.dialing {
+					if d.conn != nil {
+						d.conn.Close()
+					}
+					continue
+				}
+				c.dialing = false
+				c.cancel()
+				// The full admission again, gate included: the policy may
+				// have changed during the dial, or be unknown (§4).
+				var refuse string
+				if d.err == nil {
+					if x, err := cfg.Gateway.AuthorizeService(d.key.s, c.binding.dst); err != nil {
+						refuse = err.Error()
+					} else if x.ID != c.binding.id || x.Gen != c.binding.gen {
+						refuse = "the service changed during the dial"
+					}
+				}
 				switch {
-				case !ok:
-					// Closed or revoked while dialing: already reset.
+				case c.canceled:
+					// Canceled while dialing: reset then, settled now.
+					services.remove(d.key)
 					if d.conn != nil {
 						d.conn.Close()
 					}
 					continue
 				case d.err != nil:
 					services.remove(d.key)
-					log.Warn("service upstream unreachable", "service", b.id, "err", d.err)
-				case !serviceAdmits(cfg.Gateway, d.key.s, b):
-					// A policy change raced the dial: the stale completion
-					// closes its connection (§4).
+					log.Warn("service upstream unreachable", "service", c.binding.id, "err", d.err)
+				case d.key.s.StreamInfo(d.key.id).Done:
+					services.remove(d.key) // the client reset it, or the session ended
+					d.conn.Close()
+					continue
+				case refuse != "":
 					services.remove(d.key)
 					d.conn.Close()
+					log.Debug("service connection refused after its dial", "service", c.binding.id, "reason", refuse)
 					d.key.s.StreamReset(now, d.key.id, wire.CodeUnauthorized)
 					continue
 				}
@@ -407,12 +465,17 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 
 // openService admits a client's stream to the service subnet against
 // the registry and dials the service's upstream, or resets it. Every
-// refusal is UNAUTHORIZED, so unknown and unauthorized endpoints look
-// alike to the client (§4); the reason is logged.
-func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, services *serviceTable,
+// refusal of admission is UNAUTHORIZED, so unknown and unauthorized
+// endpoints look alike to the client (§4); the reason is logged. Every
+// dial has its own context, canceled when the stream is dropped; its
+// result always comes back on dials, to settle its entry.
+func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, services *serviceTable, limits serviceLimits,
 	dial func(context.Context, string) (net.Conn, error), dials chan<- dialResult, log *slog.Logger) {
 	now := time.Now()
 	lease := netip.AddrFrom4(e.Session.Config().IPv4)
+	if e.Session.StreamInfo(e.ID).Done {
+		return // reset before it was processed
+	}
 	x, err := cfg.Gateway.AuthorizeService(e.Session, e.Dst)
 	if err != nil {
 		log.Debug("service connection refused", "dst", e.Dst, "address", lease, "account", cfg.Gateway.AccountName(lease),
@@ -426,7 +489,7 @@ func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, s
 		e.Session.StreamReset(now, e.ID, wire.CodeConnectFailed)
 		return
 	}
-	if limit := services.full(e.Session, x.ID, cfg.MaxServiceStreams, cfg.MaxServiceConns); limit != "" {
+	if limit := services.full(e.Session, x.ID, limits); limit != "" {
 		log.Warn("service connection refused: at capacity", "limit", limit, "service", x.ID, "address", lease,
 			"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
 		e.Session.StreamReset(now, e.ID, wire.CodeCapacity)
@@ -434,11 +497,12 @@ func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, s
 	}
 	k := streamKey{e.Session, e.ID}
 	b := serviceBinding{dst: e.Dst, id: x.ID, gen: x.Gen}
-	services.add(k, b)
+	dctx, cancel := context.WithCancel(ctx)
+	services.add(k, &serviceConn{binding: b, dialing: true, cancel: cancel})
 	log.Info("service connection", "service", x.ID, "name", x.Name, "dst", e.Dst, "address", lease,
 		"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
 	go func(target string) {
-		conn, err := dial(ctx, target)
+		conn, err := dial(dctx, target)
 		select {
 		case dials <- dialResult{key: k, conn: conn, err: err, service: &b}:
 		case <-ctx.Done():

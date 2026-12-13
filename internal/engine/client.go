@@ -325,19 +325,22 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			split.Close()
 		}
 	}()
+	// wantSplit selects ordinary connections (outside the service
+	// subnet) by SplitTCP alone: the stack may run for services with
+	// SplitTCP off, and then splits nothing else.
 	wantSplit := func(now time.Time) bool {
-		switch {
-		case split == nil || !c.StreamsSupported():
+		if split == nil || !c.StreamsSupported() {
 			return false
-		case cfg.SplitTCP == SplitAlways:
-			return true
 		}
-		for _, p := range c.Paths(now) {
-			if p.Primary {
-				return p.Loss >= SplitAutoLoss
+		loss := 0.0
+		if cfg.SplitTCP == SplitAuto {
+			for _, p := range c.Paths(now) {
+				if p.Primary {
+					loss = p.Loss
+				}
 			}
 		}
-		return false
+		return splitOrdinary(cfg.SplitTCP, loss)
 	}
 
 	for {
@@ -748,6 +751,18 @@ func logPaths(log *slog.Logger, level slog.Level, c *session.Client, carriers []
 			"loss", fmt.Sprintf("%.3f", p.Loss), "burst", fmt.Sprintf("%.1f", p.Burst),
 			"stream_mbit", fmt.Sprintf("%.2f", p.StreamRate*8/1e6), "stream_inflight", p.StreamInflight, "capacity_mbit", fmt.Sprintf("%.1f", p.Capacity*8/1e6))
 	}
+}
+
+// splitOrdinary decides whether a new ordinary connection is split under
+// mode, given the primary path's loss.
+func splitOrdinary(mode SplitMode, primaryLoss float64) bool {
+	switch mode {
+	case SplitAlways:
+		return true
+	case SplitAuto:
+		return primaryLoss >= SplitAutoLoss
+	}
+	return false
 }
 
 // always splits every new connection.

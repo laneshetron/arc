@@ -39,6 +39,10 @@ type ClientOptions struct {
 	// at startup (DNS not up yet) delays the carrier instead of stopping
 	// the client.
 	Endpoints []netip.AddrPort
+	// Avoid, if valid, is a prefix routed into the tunnel (the service
+	// subnet): resolved endpoints in it are never dialed, and a lookup
+	// that yields only those fails.
+	Avoid netip.Prefix
 	// TLS verifies the relay's certificate (ServerName, RootCAs). The
 	// carrier requires TLS 1.3 and ALPN "arc/1", unless Camouflage is
 	// set: then the outer handshake is cover and the ARC session
@@ -504,6 +508,12 @@ func (c *Client) dialTLS(ctx context.Context) (net.Conn, *trackingConn, netip.Ad
 			lookup = net.DefaultResolver.LookupNetIP
 		}
 		eps, err := resolveEndpoints(ctx, c.opts.Addr, lookup)
+		if err == nil {
+			eps = avoid(eps, c.opts.Avoid)
+			if len(eps) == 0 {
+				err = fmt.Errorf("%s resolves only into %v, which is routed into the tunnel", c.opts.Addr, c.opts.Avoid)
+			}
+		}
 		if err != nil {
 			return nil, nil, netip.AddrPort{}, "", classifyConnect(err)
 		}
@@ -644,4 +654,18 @@ func (c *Client) Close() error {
 	}
 	c.mu.Unlock()
 	return nil
+}
+
+// avoid is eps without the endpoints in p.
+func avoid(eps []netip.AddrPort, p netip.Prefix) []netip.AddrPort {
+	if !p.IsValid() {
+		return eps
+	}
+	var kept []netip.AddrPort
+	for _, ep := range eps {
+		if !p.Contains(ep.Addr().Unmap()) {
+			kept = append(kept, ep)
+		}
+	}
+	return kept
 }

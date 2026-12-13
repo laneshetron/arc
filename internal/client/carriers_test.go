@@ -123,3 +123,29 @@ func TestOpenCarriersStopsWhenCanceled(t *testing.T) {
 		t.Error("a second endpoint lookup started after the context ended")
 	}
 }
+
+// TestCarriersAvoidServiceSubnet: a stream endpoint resolving into the
+// service subnet, which is routed into the tunnel, is not dialed; one
+// resolving only there stops the client.
+func TestCarriersAvoidServiceSubnet(t *testing.T) {
+	relay := netip.MustParseAddrPort("203.0.113.7:4433")
+	subnet := netip.MustParsePrefix("10.78.0.0/16")
+	old := resolveEndpoints
+	t.Cleanup(func() { resolveEndpoints = old })
+	resolveEndpoints = func(context.Context, string) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443")}, nil
+	}
+	if _, _, err := OpenCarriers(context.Background(), slog.New(slog.DiscardHandler), CarrierOptions{
+		Relay: relay, Front: "relay.example:443", ServiceSubnet: subnet}); err == nil {
+		t.Fatal("a front resolving only into the service subnet was opened")
+	}
+	resolveEndpoints = func(context.Context, string) ([]netip.AddrPort, error) {
+		return []netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443"), netip.MustParseAddrPort("198.51.100.9:443")}, nil
+	}
+	_, closeAll, err := OpenCarriers(context.Background(), slog.New(slog.DiscardHandler), CarrierOptions{
+		Relay: relay, Front: "relay.example:443", ServiceSubnet: subnet})
+	if err != nil {
+		t.Fatalf("a front with an endpoint outside the subnet: %v", err)
+	}
+	closeAll()
+}

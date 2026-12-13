@@ -186,6 +186,7 @@ func run(args []string) error {
 	noStreams := fs.Bool("no-split-tcp", false, "decline to connect clients' TCP streams (split TCP)")
 	maxServiceStreams := fs.Int("max-service-streams", engine.DefaultMaxServiceStreams, "maximum service connections per session, of its 256 streams")
 	maxServiceConns := fs.Int("max-service-conns", engine.DefaultMaxServiceConns, "maximum connections to one service across the relay")
+	maxServiceTotal := fs.Int("max-service-total", engine.DefaultMaxServiceTotal, "maximum service connections across the relay, all services and sessions")
 	servicesOnly := fs.Bool("split-tcp-services-only", false, "accept clients' TCP streams to registered services only (see services), resetting all others; raw IP forwarding is unchanged (needs -accounts-store; exclusive with -no-split-tcp)")
 	noRedundancy := fs.Bool("no-redundancy", false, "decline clients' requests to duplicate downlink traffic on two paths")
 	maxSessions := fs.Int("max-sessions", 1024, "maximum authenticated sessions (pending handshakes have a separate budget)")
@@ -390,8 +391,8 @@ func run(args []string) error {
 		streams, tlsAddr = front, front.Addr().String()
 	}
 
-	if *maxServiceStreams < 1 || *maxServiceConns < 1 {
-		return errors.New("-max-service-streams and -max-service-conns must be at least 1")
+	if *maxServiceStreams < 1 || *maxServiceConns < 1 || *maxServiceTotal < 1 {
+		return errors.New("-max-service-streams, -max-service-conns and -max-service-total must be at least 1")
 	}
 	if *servicesOnly && *noStreams {
 		return errors.New("-split-tcp-services-only needs streams: drop -no-split-tcp")
@@ -410,7 +411,7 @@ func run(args []string) error {
 		},
 		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: *status,
 		Attempts: attempts, ServicesOnly: *servicesOnly,
-		MaxServiceStreams: *maxServiceStreams, MaxServiceConns: *maxServiceConns,
+		MaxServiceStreams: *maxServiceStreams, MaxServiceConns: *maxServiceConns, MaxServiceTotal: *maxServiceTotal,
 	}
 	if *diagDir != "" {
 		if err := os.MkdirAll(*diagDir, 0o700); err != nil {
