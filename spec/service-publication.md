@@ -457,17 +457,30 @@ Relay:
   upstream. The stream is bound to the service ID and generation it was
   admitted at.
 
+Pending dials:
+- Each upstream dial has its own context. It is canceled when the stream
+  is dropped: by a revocation, an expiry, the session's end, the
+  client's reset, or the relay's shutdown.
+- A client FIN is not a reset. Data sent before it waits for the bridge.
+- A canceled dial keeps its place in every limit until its result is
+  back, and a connection it still made is then closed.
+- A completion is bridged only after the full admission again
+  (`AuthorizeService`, gate included), with the same service ID and
+  generation. A completion that arrives while the writer does not serve
+  is refused.
+
 Rechecks and teardown:
-- Bindings are rechecked against the applied state whenever a state is
-  applied (`ServicesChanged`), and every 5 s for expiry. A binding that
-  no longer admits is reset with UNAUTHORIZED and its upstream is
-  aborted. This covers a dial still in flight: its completion closes the
-  upstream connection, and a completion that races a policy change is
-  admitted again first.
-- The recheck uses the applied state and does not consult the gate.
-  Like sessions, established connections survive a writer that stops
-  serving until the state it then applies says otherwise. New opens are
-  refused meanwhile.
+- Connections are rechecked against the applied state whenever a state
+  is applied (`ServicesChanged`). A connection that no longer admits is
+  reset with UNAUTHORIZED and its upstream is aborted.
+- Expiry is rechecked every 5 s (`ServiceRecheck`). That is a
+  best-effort grace period: an established connection may outlive its
+  service's or grant's expiry by up to that interval, plus the relay's
+  scheduling delay. New opens check expiry at once.
+- Established connections are rechecked against the applied state
+  without the gate. Like sessions, they survive a writer that stops
+  serving until the state it then applies says otherwise. New opens and
+  dial completions are refused meanwhile.
 
 Raw IP and stream modes:
 - Raw IP from clients to any address in the subnet is dropped before
@@ -485,12 +498,25 @@ ordinary and diagnostics streams.
   streams.
 - `-max-service-conns` (default 1024) bounds one service's connections
   across the relay.
-- Both count connections dialing and bridged.
-- An open past either limit is reset with CAPACITY and logged, naming
+- `-max-service-total` (default 4096) bounds all service connections of
+  the relay.
+- All three count connections from admission until settled: dialing,
+  including canceled dials not yet back, and bridged.
+- An open past any limit is reset with CAPACITY and logged, naming
   the limit. Nothing is preempted, nothing falls back, and a closed
   connection frees its place.
 - Diagnostics get no reserved capacity: a session that saturates its
   cap with ordinary streams can still crowd them out.
+
+Carrier endpoints: a TLS or front endpoint that resolves into the
+service subnet is never dialed, at startup or on a later lookup, since
+the subnet is routed into the tunnel. An endpoint that resolves only
+there stops the client at startup, or fails that connection attempt.
+Real-platform route validation must confirm this.
+
+Ordinary connections follow `-split-tcp` alone. A service subnet runs
+the userspace stack even with splitting off, and then splits nothing
+else.
 
 Remaining for phase 2:
 - the throughput and latency benchmark against plain tunneled TCP;

@@ -12,12 +12,16 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	gvipv4 "gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/carrier/udp"
@@ -130,7 +134,7 @@ func TestServiceIngress(t *testing.T) {
 			case hold := <-holdDial:
 				dialed <- struct{}{}
 				<-hold
-				c, err := dialService(ctx, target)
+				c, err := dialService(context.Background(), target) // a connect that ignores cancellation
 				if err != nil {
 					return nil, err
 				}
@@ -400,12 +404,76 @@ func TestServiceSubnetNeverRawIP(t *testing.T) {
 	}
 }
 
+// rigOptions configure a serviceRig.
+type rigOptions struct {
+	names []string // echo services ops/NAME, each granted to the device
+	relay RelayConfig
+	gate  func() bool      // the gateway's serving gate; nil: always serving
+	now   func() time.Time // the gateway's clock; nil: time.Now
+	split SplitMode        // the client's ordinary splitting
+	// held, if set, holds service dials (see heldDialer).
+	held *heldDialer
+}
+
+// heldDialer holds the next service dial until released, reporting
+// when it started and whether its context was canceled meanwhile. The
+// dial then completes regardless, as a slow connect can, into a
+// connection that reports its closing.
+type heldDialer struct {
+	hold     chan chan struct{}
+	started  chan struct{}
+	canceled chan struct{}
+	closed   chan struct{}
+}
+
+func newHeldDialer() *heldDialer {
+	return &heldDialer{hold: make(chan chan struct{}, 1), started: make(chan struct{}, 4),
+		canceled: make(chan struct{}, 4), closed: make(chan struct{}, 4)}
+}
+
+// next holds the next dial until the returned function is called.
+func (h *heldDialer) next() (release func()) {
+	ch := make(chan struct{})
+	h.hold <- ch
+	return func() { close(ch) }
+}
+
+func (h *heldDialer) dial(ctx context.Context, target string) (net.Conn, error) {
+	select {
+	case hold := <-h.hold:
+		h.started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			h.canceled <- struct{}{}
+			<-hold
+		case <-hold:
+		}
+		c, err := dialService(context.Background(), target)
+		if err != nil {
+			return nil, err
+		}
+		return &signalConn{c.(*net.TCPConn), h.closed}, nil
+	default:
+	}
+	return dialService(ctx, target)
+}
+
+// signalConn is an upstream connection that reports its closing.
+type signalConn struct {
+	*net.TCPConn
+	closed chan struct{}
+}
+
+func (c *signalConn) Close() error { c.closed <- struct{}{}; return c.TCPConn.Close() }
+
 // serviceRig is a relay with a registry of echo services, each granted
 // to the client's device, and a client whose application stack dials
 // through it.
 type serviceRig struct {
 	services []netip.AddrPort
-	dial     func(dst netip.AddrPort) (*gonet.TCPConn, error)
+	gw       *gateway.Gateway
+	st       *accounts.State // the applied state; change a Clone and apply it
+	app      *stack.Stack
 	logs     *syncBuffer
 }
 
@@ -427,13 +495,16 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func startServiceRig(t *testing.T, ctx context.Context, names []string, rc RelayConfig) *serviceRig {
+func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRig {
 	t.Helper()
 	loop := netip.MustParseAddrPort("127.0.0.1:0")
 	relayKey, _ := crypto.GenerateStaticKey(nil)
 	clientKey, _ := crypto.GenerateStaticKey(nil)
 	echo := echoServer(t)
 	now := time.Now()
+	if o.now != nil {
+		now = o.now()
+	}
 	st := &accounts.State{}
 	accounts.AddAccount(st, "ops", false, 0)
 	_, token, err := accounts.AddToken(st, "ops", "laptop", now)
@@ -445,7 +516,7 @@ func startServiceRig(t *testing.T, ctx context.Context, names []string, rc Relay
 		t.Fatal(err)
 	}
 	rig := &serviceRig{logs: &syncBuffer{}}
-	for _, name := range names {
+	for _, name := range o.names {
 		if _, err := accounts.AddService(st, "ops/"+name, &accounts.ServiceRequest{Port: 7, Provider: "relay", Target: "tcp:" + echo.Addr().String()}, now); err != nil {
 			t.Fatal(err)
 		}
@@ -454,18 +525,23 @@ func startServiceRig(t *testing.T, ctx context.Context, names []string, rc Relay
 		}
 		rig.services = append(rig.services, netip.AddrPortFrom(st.Services[len(st.Services)-1].Addr, 7))
 	}
-	gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1280})
+	rig.gw, err = gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1280, Gate: o.gate, Now: o.now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw.Apply(st)
+	rig.st = st
+	rig.gw.Apply(st)
 	relayConn, _ := udp.Listen(loop, udp.Options{})
 	t.Cleanup(func() { relayConn.Close() })
 	relayTUN := newMemTUN()
 	t.Cleanup(relayTUN.Close)
+	rc := o.relay
 	rc.Session = session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}}
-	rc.Conn, rc.TUN, rc.Gateway = relayConn, relayTUN, gw
+	rc.Conn, rc.TUN, rc.Gateway = relayConn, relayTUN, rig.gw
 	rc.Logger = slog.New(slog.NewTextHandler(rig.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if o.held != nil {
+		rc.DialService = o.held.dial
+	}
 	go RunRelay(ctx, rc)
 	clientConn, _ := udp.Listen(loop, udp.Options{})
 	t.Cleanup(func() { clientConn.Close() })
@@ -476,7 +552,7 @@ func startServiceRig(t *testing.T, ctx context.Context, names []string, rc Relay
 		Session: session.ClientConfig{Static: clientKey, RelayPublic: relayKey.Public, Credential: token},
 		Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: clientConn}}, TUN: clientTUN,
 		OnEstablished: func(r wire.AuthResult) error { established <- r; return nil },
-		SplitTCP:      SplitAlways, ServiceSubnet: netip.MustParsePrefix("10.78.0.0/24"),
+		SplitTCP:      o.split, ServiceSubnet: netip.MustParsePrefix("10.78.0.0/24"),
 	})
 	var lease netip.Addr
 	select {
@@ -485,12 +561,79 @@ func startServiceRig(t *testing.T, ctx context.Context, names []string, rc Relay
 	case <-ctx.Done():
 		t.Fatal("session not established")
 	}
-	app := appStack(t, ctx, clientTUN, lease)
-	rig.dial = func(dst netip.AddrPort) (*gonet.TCPConn, error) {
-		return gonet.DialContextTCP(ctx, app, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(dst.Addr().As4()),
-			Port: dst.Port()}, gvipv4.ProtocolNumber)
-	}
+	rig.app = appStack(t, ctx, clientTUN, lease)
 	return rig
+}
+
+// apply applies change to a copy of the rig's state.
+func (r *serviceRig) apply(t *testing.T, change func(*accounts.State) (string, error)) {
+	t.Helper()
+	next := r.st.Clone()
+	if _, err := change(next); err != nil {
+		t.Fatal(err)
+	}
+	r.st = next
+	r.gw.Apply(next)
+}
+
+// dial connects the application to dst, returning its endpoint too, to
+// reset the connection (Abort).
+func (r *serviceRig) dial(t *testing.T, ctx context.Context, dst netip.AddrPort) (*gonet.TCPConn, tcpip.Endpoint, error) {
+	t.Helper()
+	var wq waiter.Queue
+	ep, terr := r.app.NewEndpoint(tcp.ProtocolNumber, gvipv4.ProtocolNumber, &wq)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	entry, ready := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&entry)
+	defer wq.EventUnregister(&entry)
+	terr = ep.Connect(tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(dst.Addr().As4()), Port: dst.Port()})
+	if _, started := terr.(*tcpip.ErrConnectStarted); started {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			ep.Close()
+			return nil, nil, ctx.Err()
+		}
+		terr = ep.LastError()
+	}
+	if terr != nil {
+		ep.Close()
+		return nil, nil, errors.New(terr.String())
+	}
+	return gonet.NewTCPConn(&wq, ep), ep, nil
+}
+
+// open dials dst and checks it echoes.
+func (r *serviceRig) open(t *testing.T, ctx context.Context, dst netip.AddrPort) *gonet.TCPConn {
+	t.Helper()
+	conn, _, err := r.dial(t, ctx, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := echoes(conn); err != nil {
+		t.Fatalf("open to %v: %v", dst, err)
+	}
+	return conn
+}
+
+// refused dials dst and checks it is reset, and that the relay logged
+// the refusal with want.
+func (r *serviceRig) refused(t *testing.T, ctx context.Context, name string, dst netip.AddrPort, want string) {
+	t.Helper()
+	before := strings.Count(r.logs.String(), want)
+	conn, _, err := r.dial(t, ctx, dst)
+	if err == nil {
+		err = echoes(conn)
+		conn.Close()
+	}
+	if !isReset(err) {
+		t.Errorf("%s: %v, want a reset", name, err)
+	}
+	if want != "" && strings.Count(r.logs.String(), want) <= before {
+		t.Errorf("%s: no %q logged:\n%s", name, want, r.logs.String())
+	}
 }
 
 // echoes reports whether conn is bridged to an echo service, or why not.
@@ -510,91 +653,269 @@ func echoes(conn *gonet.TCPConn) error {
 	return nil
 }
 
-// TestServiceLimits: a session's service streams and a service's
-// connections are bounded; an open past either is reset (CAPACITY)
-// without preempting a connection, a closed connection frees its place,
-// and ordinary streams still open while services are at their limit.
+// openHeld opens a connection to dst whose dial is held, retrying while
+// the relay refuses it (a place not yet freed), and returns it once the
+// dial has started.
+func (r *serviceRig) openHeld(t *testing.T, ctx context.Context, held *heldDialer, dst netip.AddrPort) (*gonet.TCPConn, tcpip.Endpoint, func()) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		release := held.next()
+		conn, ep, err := r.dial(t, ctx, dst)
+		if err == nil {
+			select {
+			case <-held.started:
+				return conn, ep, release
+			case <-time.After(time.Second):
+				conn.Close()
+			}
+		}
+		<-held.hold // not dialed: take the hold back
+		if time.Now().After(deadline) {
+			t.Fatalf("no held dial to %v: %v", dst, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// eventually retries f until it succeeds or 10 s pass.
+func eventually(t *testing.T, what string, f func() error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := f()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %v", what, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// wait waits for a signal on ch, or fails.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no %s", what)
+	}
+}
+
+// TestServiceLimits: a session's service streams, a service's
+// connections and the relay's service connections are bounded; an open
+// past any is reset (CAPACITY) without preempting a connection, a closed
+// connection frees its place, and ordinary streams still open while
+// services are at their limit.
 func TestServiceLimits(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	ordinary := echoServer(t)
-	rig := startServiceRig(t, ctx, []string{"a", "b"}, RelayConfig{
-		MaxServiceStreams: 3, MaxServiceConns: 2,
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a", "b", "c"}, split: SplitAlways, relay: RelayConfig{
+		MaxServiceStreams: 3, MaxServiceConns: 2, MaxServiceTotal: 4,
 		AllowDial: func(netip.AddrPort) bool { return true },
 		Dial: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", ordinary.Addr().String())
 		},
-	})
+	}})
 	a, b := rig.services[0], rig.services[1]
-	open := func(dst netip.AddrPort) *gonet.TCPConn {
-		t.Helper()
-		conn, err := rig.dial(dst)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := echoes(conn); err != nil {
-			t.Fatalf("open to %v: %v", dst, err)
-		}
-		return conn
-	}
-	refused := func(name string, dst netip.AddrPort) {
-		t.Helper()
-		before := strings.Count(rig.logs.String(), "at capacity")
-		conn, err := rig.dial(dst)
-		if err == nil {
-			err = echoes(conn)
-			conn.Close()
-		}
-		if !isReset(err) {
-			t.Errorf("%s: %v, want a reset", name, err)
-		}
-		if strings.Count(rig.logs.String(), "at capacity") != before+1 {
-			t.Errorf("%s: not refused for capacity:\n%s", name, rig.logs.String())
-		}
-	}
-
-	a1, a2 := open(a), open(a)
-	refused("a third connection to a", a)
-	b1 := open(b)
-	refused("a fourth service stream in the session", b)
-	// Nothing was preempted.
+	a1, a2 := rig.open(t, ctx, a), rig.open(t, ctx, a)
+	rig.refused(t, ctx, "a third connection to a", a, "the service's connections")
+	b1 := rig.open(t, ctx, b)
+	rig.refused(t, ctx, "a fourth service stream in the session", b, "the session's service streams")
 	for i, c := range []*gonet.TCPConn{a1, a2, b1} {
 		if err := echoes(c); err != nil {
 			t.Errorf("connection %d after refusals: %v", i, err)
 		}
 	}
-	// Ordinary streams share the session's cap but not the service limit.
-	o := open(netip.MustParseAddrPort("198.51.100.7:443"))
+	// Ordinary streams share the session's cap but not the service limits.
+	o := rig.open(t, ctx, netip.MustParseAddrPort("198.51.100.7:443"))
 	o.Close()
 
 	// Closing a connection frees its place, once the relay sees it end.
 	a1.Close()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		conn, err := rig.dial(a)
-		if err == nil {
-			if err = echoes(conn); err == nil {
-				conn.Close()
-				break
-			}
-			conn.Close()
+	eventually(t, "a place freed after a close", func() error {
+		conn, _, err := rig.dial(t, ctx, a)
+		if err != nil {
+			return err
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no place freed after a close: %v", err)
+		defer conn.Close()
+		return echoes(conn)
+	})
+}
+
+// TestServiceTotalLimit: the relay's service connections are bounded in
+// all, across services.
+func TestServiceTotalLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a", "b", "c"}, relay: RelayConfig{MaxServiceTotal: 2}})
+	a1 := rig.open(t, ctx, rig.services[0])
+	rig.open(t, ctx, rig.services[1])
+	rig.refused(t, ctx, "a third service connection on the relay", rig.services[2], "the relay's service connections")
+	a1.Close()
+	eventually(t, "a place freed after a close", func() error {
+		conn, _, err := rig.dial(t, ctx, rig.services[2])
+		if err != nil {
+			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+		defer conn.Close()
+		return echoes(conn)
+	})
+}
+
+// TestPendingServiceDial: a service connection whose upstream is still
+// being dialed is ended by a revocation or the client's reset: its dial's
+// context is canceled, a late connection is closed, and it keeps its
+// place in the limits until the dial is settled. A FIN is not a reset.
+func TestPendingServiceDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	held := newHeldDialer()
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a"}, held: held, relay: RelayConfig{MaxServiceConns: 1}})
+	a := rig.services[0]
+
+	// Revoked while dialing.
+	conn, _, release := rig.openHeld(t, ctx, held, a)
+	rig.apply(t, func(st *accounts.State) (string, error) { return accounts.UngrantService(st, "ops/a", "ops/laptop") })
+	waitSignal(t, held.canceled, "dial cancellation after the ungrant")
+	if err := echoes(conn); !isReset(err) {
+		t.Errorf("connection revoked while dialing: %v, want a reset", err)
 	}
+	// Granted again before the canceled dial is settled: it still holds
+	// the service's one place.
+	rig.apply(t, func(st *accounts.State) (string, error) {
+		return accounts.GrantService(st, "ops/a", "ops/laptop", nil, time.Now())
+	})
+	rig.refused(t, ctx, "an open while a canceled dial is unsettled", a, "the service's connections")
+	release()
+	waitSignal(t, held.closed, "the late upstream connection closed")
+	eventually(t, "the place freed once the dial settled", func() error {
+		conn, _, err := rig.dial(t, ctx, a)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return echoes(conn)
+	})
+
+	// Reset by the client while dialing.
+	_, ep, release := rig.openHeld(t, ctx, held, a)
+	ep.Abort()
+	waitSignal(t, held.canceled, "dial cancellation after the client's reset")
+	release()
+	waitSignal(t, held.closed, "the late upstream connection closed")
+
+	// A FIN while dialing is not a reset: the dial completes and the
+	// bridge carries what was sent before it.
+	conn, _, release = rig.openHeld(t, ctx, held, a)
+	conn.Write([]byte("fin"))
+	conn.CloseWrite()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-held.canceled:
+		t.Fatal("a FIN canceled the dial")
+	default:
+	}
+	release()
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, err := io.ReadAll(conn); err != nil || string(got) != "fin" {
+		t.Errorf("half-closed while dialing: %q %v", got, err)
+	}
+}
+
+// TestServiceDialCompletionChecksGate: a dial completing while the
+// writer does not serve (a change unresolved, so the applied state may
+// be stale) is not bridged, while established connections go on.
+func TestServiceDialCompletionChecksGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var serving atomic.Bool
+	serving.Store(true)
+	held := newHeldDialer()
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a"}, held: held, gate: serving.Load,
+		relay: RelayConfig{ServiceRecheck: 50 * time.Millisecond}})
+	a := rig.services[0]
+	established := rig.open(t, ctx, a)
+	release := held.next()
+	conn, _, err := rig.dial(t, ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitSignal(t, held.started, "dial")
+	serving.Store(false)
+	release()
+	waitSignal(t, held.closed, "the upstream closed")
+	if err := echoes(conn); !isReset(err) {
+		t.Errorf("a dial completed while not serving: %v, want a reset", err)
+	}
+	time.Sleep(200 * time.Millisecond) // several rechecks
+	if err := echoes(established); err != nil {
+		t.Errorf("an established connection while not serving: %v", err)
+	}
+	rig.refused(t, ctx, "a new open while not serving", a, "not serving")
+	serving.Store(true)
+	rig.open(t, ctx, a).Close()
+}
+
+// TestServiceExpiry: connections end once their grant or service
+// expires, with no change to the registry, within the recheck interval;
+// new opens are refused at once.
+func TestServiceExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var clock atomic.Int64
+	start := time.Now().Truncate(time.Second)
+	clock.Store(start.UnixNano())
+	now := func() time.Time { return time.Unix(0, clock.Load()) }
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a", "b"}, now: now, relay: RelayConfig{ServiceRecheck: 50 * time.Millisecond}})
+	rig.apply(t, func(st *accounts.State) (string, error) {
+		if _, err := accounts.UngrantService(st, "ops/a", "ops/laptop"); err != nil {
+			return "", err
+		}
+		return accounts.GrantService(st, "ops/a", "ops/laptop", &accounts.ServiceRequest{TTL: time.Hour}, now())
+	})
+	rig.apply(t, func(st *accounts.State) (string, error) {
+		x, err := st.ServiceByID(st.Services[1].ID), error(nil)
+		x.Expires = now().Add(2 * time.Hour)
+		return "", err
+	})
+	a, b := rig.open(t, ctx, rig.services[0]), rig.open(t, ctx, rig.services[1])
+
+	clock.Store(start.Add(time.Hour).UnixNano())
+	a.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := a.Read(make([]byte, 1)); !isReset(err) {
+		t.Errorf("connection after its grant expired: %v, want a reset", err)
+	}
+	if err := echoes(b); err != nil {
+		t.Errorf("connection to an unexpired service: %v", err)
+	}
+	rig.refused(t, ctx, "an open after the grant expired", rig.services[0], "service connection refused")
+
+	clock.Store(start.Add(2 * time.Hour).UnixNano())
+	b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := b.Read(make([]byte, 1)); !isReset(err) {
+		t.Errorf("connection after its service expired: %v, want a reset", err)
+	}
+	rig.refused(t, ctx, "an open after the service expired", rig.services[1], "service connection refused")
 }
 
 func TestServiceTableCounts(t *testing.T) {
 	tab := newServiceTable()
 	s1, s2 := &session.RelaySession{}, &session.RelaySession{}
 	x, y := accounts.NewServiceID(), accounts.NewServiceID()
-	tab.add(streamKey{s1, 1}, serviceBinding{id: x})
-	tab.add(streamKey{s1, 1}, serviceBinding{id: x}) // again: counted once
-	tab.add(streamKey{s1, 2}, serviceBinding{id: y})
-	tab.add(streamKey{s2, 1}, serviceBinding{id: x})
-	if tab.bySession[s1] != 2 || tab.byService[x] != 2 || tab.full(s1, y, 2, 9) == "" || tab.full(s2, x, 9, 2) == "" || tab.full(s2, y, 2, 2) != "" {
+	conn := func(id accounts.ServiceID) *serviceConn { return &serviceConn{binding: serviceBinding{id: id}} }
+	tab.add(streamKey{s1, 1}, conn(x))
+	tab.add(streamKey{s1, 1}, conn(x)) // again: counted once
+	tab.add(streamKey{s1, 2}, conn(y))
+	tab.add(streamKey{s2, 1}, conn(x))
+	limits := func(perSession, perService, total int) serviceLimits {
+		return serviceLimits{perSession, perService, total}
+	}
+	if tab.bySession[s1] != 2 || tab.byService[x] != 2 || tab.full(s1, y, limits(2, 9, 9)) == "" ||
+		tab.full(s2, x, limits(9, 2, 9)) == "" || tab.full(s2, y, limits(9, 9, 3)) == "" || tab.full(s2, y, limits(2, 2, 4)) != "" {
 		t.Fatalf("counts %v %v", tab.bySession, tab.byService)
 	}
 	tab.remove(streamKey{s1, 1})
@@ -603,5 +924,70 @@ func TestServiceTableCounts(t *testing.T) {
 	tab.remove(streamKey{s2, 1})
 	if len(tab.m)+len(tab.bySession)+len(tab.byService) != 0 {
 		t.Fatalf("left %v %v %v", tab.m, tab.bySession, tab.byService)
+	}
+}
+
+// TestSplitOrdinary: ordinary connections follow SplitTCP alone, so a
+// service subnet, which runs the stack with splitting off, splits
+// nothing else, even on a lossy path.
+func TestSplitOrdinary(t *testing.T) {
+	for _, tc := range []struct {
+		mode SplitMode
+		loss float64
+		want bool
+	}{
+		{SplitOff, 0, false}, {SplitOff, 1, false},
+		{SplitAuto, 0, false}, {SplitAuto, SplitAutoLoss, true},
+		{SplitAlways, 0, true},
+	} {
+		if got := splitOrdinary(tc.mode, tc.loss); got != tc.want {
+			t.Errorf("%v at loss %v: %v, want %v", tc.mode, tc.loss, got, tc.want)
+		}
+	}
+}
+
+// TestServiceSubnetLeavesOrdinaryRaw: with a service subnet and
+// splitting off, an ordinary TCP connection goes as raw IP, not as a
+// stream.
+func TestServiceSubnetLeavesOrdinaryRaw(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	loop := netip.MustParseAddrPort("127.0.0.1:0")
+	relayKey, _ := crypto.GenerateStaticKey(nil)
+	clientKey, _ := crypto.GenerateStaticKey(nil)
+	gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1280,
+		Tokens: [][]byte{[]byte("secret")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayConn, _ := udp.Listen(loop, udp.Options{})
+	defer relayConn.Close()
+	relayTUN := newMemTUN()
+	defer relayTUN.Close()
+	go RunRelay(ctx, RelayConfig{Session: session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}}, Conn: relayConn,
+		TUN: relayTUN, Gateway: gw})
+	clientConn, _ := udp.Listen(loop, udp.Options{})
+	defer clientConn.Close()
+	clientTUN := newMemTUN()
+	defer clientTUN.Close()
+	established := make(chan wire.AuthResult, 1)
+	go RunClient(ctx, ClientConfig{
+		Session: session.ClientConfig{Static: clientKey, RelayPublic: relayKey.Public, Credential: []byte("secret")},
+		Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: clientConn}}, TUN: clientTUN,
+		OnEstablished: func(r wire.AuthResult) error { established <- r; return nil },
+		SplitTCP:      SplitOff, ServiceSubnet: netip.MustParsePrefix("10.78.0.0/24"),
+	})
+	var lease netip.Addr
+	select {
+	case r := <-established:
+		lease = netip.AddrFrom4(r.IPv4)
+	case <-ctx.Done():
+		t.Fatal("session not established")
+	}
+	syn := ipv4(lease, netip.MustParseAddr("198.51.100.7"), 60, 0)
+	syn[9], syn[20+13] = 6, 0x02
+	clientTUN.in <- [][]byte{syn}
+	if p := recv(t, relayTUN.out); !bytes.Equal(p, syn) {
+		t.Errorf("relay received %x, want the raw SYN", p[:24])
 	}
 }

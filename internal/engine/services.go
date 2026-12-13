@@ -57,42 +57,58 @@ func dialService(ctx context.Context, target string) (net.Conn, error) {
 
 // Service stream limits. Service streams share a session's stream cap
 // (256) with ordinary and diagnostics streams; these keep services from
-// exhausting it, and one busy service from taking the relay's sockets.
-// A refused open is reset with CAPACITY: nothing is preempted, and
-// nothing falls back to raw IP.
+// exhausting it, one busy service from taking the relay's sockets, and
+// all of them from more than the relay can hold. A refused open is
+// reset with CAPACITY: nothing is preempted, and nothing falls back to
+// raw IP. Every limit counts a connection from its admission until it is
+// settled: a dial counts until its result is back, even once canceled.
 const (
-	// DefaultMaxServiceStreams bounds the service streams of one
-	// session, dialing or bridged: half the session's stream cap.
+	// DefaultMaxServiceStreams bounds the service connections of one
+	// session: half the session's stream cap.
 	DefaultMaxServiceStreams = 128
 	// DefaultMaxServiceConns bounds one service's connections across the
-	// relay, dialing or bridged.
+	// relay.
 	DefaultMaxServiceConns = 1024
+	// DefaultMaxServiceTotal bounds all service connections of the relay.
+	DefaultMaxServiceTotal = 4096
 )
 
-// serviceTable holds each service stream, dialing or bridged, with what
-// it was admitted to, and counts them per session and per service for
-// the limits.
+// serviceConn is a service stream from admission until it is settled:
+// dialing its upstream, then bridged.
+type serviceConn struct {
+	binding serviceBinding
+	// dialing is set until the dial's result is back; cancel ends the
+	// dial. A canceled dial (canceled set) still counts until then, and
+	// its result, if a connection, is closed.
+	dialing  bool
+	canceled bool
+	cancel   context.CancelFunc
+}
+
+// serviceTable holds each service stream until it is settled, and counts
+// them per session, per service and in all, for the limits.
 type serviceTable struct {
-	m         map[streamKey]serviceBinding
+	m         map[streamKey]*serviceConn
 	bySession map[*session.RelaySession]int
 	byService map[accounts.ServiceID]int
 }
 
 func newServiceTable() *serviceTable {
-	return &serviceTable{m: map[streamKey]serviceBinding{}, bySession: map[*session.RelaySession]int{},
+	return &serviceTable{m: map[streamKey]*serviceConn{}, bySession: map[*session.RelaySession]int{},
 		byService: map[accounts.ServiceID]int{}}
 }
 
-func (t *serviceTable) add(k streamKey, b serviceBinding) {
+func (t *serviceTable) add(k streamKey, c *serviceConn) {
 	t.remove(k)
-	t.m[k] = b
+	t.m[k] = c
 	t.bySession[k.s]++
-	t.byService[b.id]++
+	t.byService[c.binding.id]++
 }
 
-// remove forgets k's stream, if it is held.
+// remove forgets k's stream, if it is held. A dial's entry is removed
+// only once its result is back.
 func (t *serviceTable) remove(k streamKey) {
-	b, ok := t.m[k]
+	c, ok := t.m[k]
 	if !ok {
 		return
 	}
@@ -100,18 +116,23 @@ func (t *serviceTable) remove(k streamKey) {
 	if t.bySession[k.s]--; t.bySession[k.s] <= 0 {
 		delete(t.bySession, k.s)
 	}
-	if t.byService[b.id]--; t.byService[b.id] <= 0 {
-		delete(t.byService, b.id)
+	if t.byService[c.binding.id]--; t.byService[c.binding.id] <= 0 {
+		delete(t.byService, c.binding.id)
 	}
 }
 
+// serviceLimits are the relay's limits on service connections.
+type serviceLimits struct{ perSession, perService, total int }
+
 // full reports which limit refuses another stream of s to service id,
 // or "" if none does.
-func (t *serviceTable) full(s *session.RelaySession, id accounts.ServiceID, perSession, perService int) string {
+func (t *serviceTable) full(s *session.RelaySession, id accounts.ServiceID, l serviceLimits) string {
 	switch {
-	case t.bySession[s] >= perSession:
+	case len(t.m) >= l.total:
+		return "the relay's service connections"
+	case t.bySession[s] >= l.perSession:
 		return "the session's service streams"
-	case t.byService[id] >= perService:
+	case t.byService[id] >= l.perService:
 		return "the service's connections"
 	}
 	return ""

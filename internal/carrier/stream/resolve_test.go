@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,5 +118,23 @@ func TestResolvesLaterWhenStartupLookupFailed(t *testing.T) {
 	}
 	if lookups != 2 {
 		t.Fatalf("%d lookups, want 2: one failed, then one kept", lookups)
+	}
+}
+
+// TestLaterLookupAvoidsPrefix: a lookup made when the carrier connects
+// (the startup one failed) never yields an endpoint in Avoid, the
+// service subnet routed into the tunnel.
+func TestLaterLookupAvoidsPrefix(t *testing.T) {
+	c := &Client{ctx: context.Background(), opts: ClientOptions{Addr: "relay.invalid:443",
+		TLS: &tls.Config{ServerName: "relay.invalid"}, Queue: 1, Avoid: netip.MustParsePrefix("10.78.0.0/16")},
+		lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("10.78.0.9")}, nil
+		}}
+	if err := c.connect().err; err == nil || !strings.Contains(err.Error(), "routed into the tunnel") {
+		t.Fatalf("connect with only a tunnel-routed endpoint: %v", err)
+	}
+	if got := avoid([]netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443"), netip.MustParseAddrPort("198.51.100.9:443")},
+		netip.MustParsePrefix("10.78.0.0/16")); len(got) != 1 || got[0].Addr() != netip.MustParseAddr("198.51.100.9") {
+		t.Errorf("avoid kept %v", got)
 	}
 }

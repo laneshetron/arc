@@ -371,8 +371,9 @@ A relay may accept service streams only, leaving clients' other TCP to
 raw IP: `arc-relay run ... -split-tcp-services-only`. Revoking a grant,
 the consumer or the provider, or changing the service, resets its open
 connections. A session holds at most `-max-service-streams` (128) service
-connections, and a service at most `-max-service-conns` (1024) across the
-relay; opens past them are reset.
+connections, a service at most `-max-service-conns` (1024) and the relay
+at most `-max-service-total` (4096); opens past them are reset. An expired
+grant or service closes its connections within about 5 s.
 
 A service is named by a DNS label (lowercase letters, digits, inner
 `-`), and its canonical name is `NAME.ACCOUNT` in lowercase. The account
