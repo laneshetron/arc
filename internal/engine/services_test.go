@@ -413,6 +413,9 @@ type rigOptions struct {
 	split SplitMode        // the client's ordinary splitting
 	// held, if set, holds service dials (see heldDialer).
 	held *heldDialer
+	// relayCtx, if set, runs the relay (else the rig's context), so a
+	// test can stop it alone; the rig's relayDone closes once it returns.
+	relayCtx context.Context
 }
 
 // heldDialer holds the next service dial until released, reporting
@@ -427,8 +430,8 @@ type heldDialer struct {
 }
 
 func newHeldDialer() *heldDialer {
-	return &heldDialer{hold: make(chan chan struct{}, 1), started: make(chan struct{}, 4),
-		canceled: make(chan struct{}, 4), closed: make(chan struct{}, 4)}
+	return &heldDialer{hold: make(chan chan struct{}, 1), started: make(chan struct{}, 16),
+		canceled: make(chan struct{}, 16), closed: make(chan struct{}, 16)}
 }
 
 // next holds the next dial until the returned function is called.
@@ -475,6 +478,8 @@ type serviceRig struct {
 	st       *accounts.State // the applied state; change a Clone and apply it
 	app      *stack.Stack
 	logs     *syncBuffer
+	// relayDone is closed once RunRelay has returned.
+	relayDone chan struct{}
 }
 
 // syncBuffer is a goroutine-safe log sink.
@@ -515,7 +520,7 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	if _, err := accounts.SetServiceSubnet(st, "10.78.0.0/24"); err != nil {
 		t.Fatal(err)
 	}
-	rig := &serviceRig{logs: &syncBuffer{}}
+	rig := &serviceRig{logs: &syncBuffer{}, relayDone: make(chan struct{})}
 	for _, name := range o.names {
 		if _, err := accounts.AddService(st, "ops/"+name, &accounts.ServiceRequest{Port: 7, Provider: "relay", Target: "tcp:" + echo.Addr().String()}, now); err != nil {
 			t.Fatal(err)
@@ -542,7 +547,11 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	if o.held != nil {
 		rc.DialService = o.held.dial
 	}
-	go RunRelay(ctx, rc)
+	relayCtx := ctx
+	if o.relayCtx != nil {
+		relayCtx = o.relayCtx
+	}
+	go func() { RunRelay(relayCtx, rc); close(rig.relayDone) }()
 	clientConn, _ := udp.Listen(loop, udp.Options{})
 	t.Cleanup(func() { clientConn.Close() })
 	clientTUN := newMemTUN()
@@ -823,6 +832,57 @@ func TestPendingServiceDial(t *testing.T) {
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if got, err := io.ReadAll(conn); err != nil || string(got) != "fin" {
 		t.Errorf("half-closed while dialing: %q %v", got, err)
+	}
+}
+
+// TestRelayShutdownClosesLateDials: dials still pending when the relay
+// stops, completing afterwards into connections despite their
+// cancellation, are closed rather than left in a queue nobody reads,
+// for service and ordinary streams alike.
+func TestRelayShutdownClosesLateDials(t *testing.T) {
+	for _, kind := range []string{"service", "ordinary"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			relayCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			held := newHeldDialer()
+			o := rigOptions{names: []string{"a"}, held: held, relayCtx: relayCtx}
+			if kind == "ordinary" {
+				echo := echoServer(t)
+				o.split = SplitAlways
+				o.relay = RelayConfig{
+					AllowDial: func(netip.AddrPort) bool { return true },
+					Dial: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+						return held.dial(ctx, "tcp:"+echo.Addr().String())
+					},
+				}
+			}
+			rig := startServiceRig(t, ctx, o)
+			dst := rig.services[0]
+			if kind == "ordinary" {
+				dst = netip.MustParseAddrPort("192.0.2.1:7")
+			}
+			// Each late result would be queued or closed at random were
+			// results buffered: with eight, all closed by chance is 1/256.
+			const n = 8
+			var releases []func()
+			for range n {
+				_, _, release := rig.openHeld(t, ctx, held, dst)
+				releases = append(releases, release)
+			}
+			stop()
+			waitSignal(t, rig.relayDone, "the relay's return")
+			for i := range n {
+				waitSignal(t, held.canceled, fmt.Sprintf("dial %d canceled", i+1))
+			}
+			for _, release := range releases {
+				release()
+			}
+			for i := range n {
+				waitSignal(t, held.closed, fmt.Sprintf("late connection %d closed", i+1))
+			}
+		})
 	}
 }
 
