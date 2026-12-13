@@ -270,6 +270,8 @@ func TestStartRejectsBadConfig(t *testing.T) {
 		{"bad redundancy", configFor(t, relay, key.Public, map[string]any{"redundancy": "sometimes"}), "redundancy"},
 		{"bad fec", configFor(t, relay, key.Public, map[string]any{"fec": "on"}), "fec"},
 		{"bad split_tcp", configFor(t, relay, key.Public, map[string]any{"split_tcp": "yes"}), "split_tcp"},
+		{"bad service_subnet", configFor(t, relay, key.Public, map[string]any{"service_subnet": "10.78.0.1/24"}), "service_subnet"},
+		{"service_subnet holds the relay", configFor(t, relay, key.Public, map[string]any{"service_subnet": "127.0.0.0/8"}), "service_subnet"},
 		{"negative status_interval", configFor(t, relay, key.Public, map[string]any{"status_interval": -1}), "status_interval"},
 		{"bad log_level", configFor(t, relay, key.Public, map[string]any{"log_level": "loud"}), "log_level"},
 	} {

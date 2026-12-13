@@ -181,3 +181,50 @@ func TestAuthorizeServiceGate(t *testing.T) {
 		t.Errorf("open after the lease was lost: %v", err)
 	}
 }
+
+// TestServiceSubnetIsStreamsOnly: raw IP to any address in the service
+// subnet, of any protocol, and ordinary streams to it are refused, for
+// every account, RelayAccess included (service-publication.md §5.2).
+func TestServiceSubnetIsStreamsOnly(t *testing.T) {
+	st, token, key, dst := serviceState(t, "10.78.0.0/24")
+	st.Accounts[0].RelayAccess = true
+	g, err := New(Config{Network: netip.MustParsePrefix("10.77.0.1/16"), TunMTU: 1280})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.IsService(dst.Addr()) {
+		t.Error("a service address before any state is applied")
+	}
+	g.Apply(st)
+	r, err := g.Authorize(token, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := netip.AddrFrom4(r.IPv4)
+	for _, a := range []string{"10.78.0.0", "10.78.0.1", dst.Addr().String(), "10.78.0.200", "10.78.0.255"} {
+		to := netip.MustParseAddr(a)
+		if !g.IsService(to) {
+			t.Errorf("%s not in the service subnet", a)
+		}
+		for _, proto := range []byte{1, 6, 17} {
+			p := packet(from, to)
+			p[9] = proto
+			if g.allowForward(from, p) {
+				t.Errorf("raw IP protocol %d to %s forwarded", proto, a)
+			}
+		}
+		if g.allowDial(from, netip.AddrPortFrom(to, 443)) {
+			t.Errorf("ordinary stream to %s allowed", a)
+		}
+	}
+	if !g.allowForward(from, packet(from, netip.MustParseAddr("198.51.100.7"))) {
+		t.Error("ordinary raw IP refused")
+	}
+	// Without a subnet in the applied state, nothing is a service.
+	none := st.Clone()
+	none.ServiceNet, none.Services, none.Grants = accounts.ServiceSubnet{}, nil, nil
+	g.Apply(none)
+	if g.IsService(dst.Addr()) || !g.allowForward(from, packet(from, dst.Addr())) {
+		t.Error("the service subnet outlived its state")
+	}
+}

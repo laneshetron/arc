@@ -96,6 +96,13 @@ type ClientConfig struct {
 	// locally and carries as streams (spec §11.3), if the relay supports
 	// them.
 	SplitTCP SplitMode
+	// ServiceSubnet, if valid, is the relay's service subnet
+	// (service-publication.md §5.1), from trusted configuration: every
+	// new TCP connection to it is split, whatever SplitTCP says, and
+	// nothing else to it leaves the client. Packets that cannot be split
+	// (no streams, not TCP, a fragment, not part of a split connection)
+	// are dropped, never sent as raw IP.
+	ServiceSubnet netip.Prefix
 
 	// Diagnostics, if set, is uploaded to the relay's operator (spec
 	// §11.4) when the relay accepts diagnostics: DiagnosticsDelay after
@@ -358,7 +365,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						return err
 					}
 				}
-				if cfg.SplitTCP != SplitOff && split == nil {
+				if cfg.ServiceSubnet.IsValid() && e.Config.Features&wire.FeatureStreams == 0 {
+					log.Warn("the relay does not accept streams; services are unreachable", "service_subnet", cfg.ServiceSubnet)
+				}
+				if (cfg.SplitTCP != SplitOff || cfg.ServiceSubnet.IsValid()) && split == nil {
 					if split, err = splittcp.New(uint32(e.Config.TunMTU)); err != nil {
 						return err
 					}
@@ -480,7 +490,11 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 		case pkts := <-tunCh:
 			now := time.Now()
 			for _, p := range pkts {
-				if split != nil && splitPacket(now, p, flows, wantSplit) {
+				if isService(p, cfg.ServiceSubnet) {
+					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
+						split.Inject(p)
+					}
+				} else if split != nil && splitPacket(now, p, flows, wantSplit) {
 					split.Inject(p)
 				} else {
 					c.SendIP(now, p) // dropped while not active, like an unplugged link
@@ -734,6 +748,15 @@ func logPaths(log *slog.Logger, level slog.Level, c *session.Client, carriers []
 			"loss", fmt.Sprintf("%.3f", p.Loss), "burst", fmt.Sprintf("%.1f", p.Burst),
 			"stream_mbit", fmt.Sprintf("%.2f", p.StreamRate*8/1e6), "stream_inflight", p.StreamInflight, "capacity_mbit", fmt.Sprintf("%.1f", p.Capacity*8/1e6))
 	}
+}
+
+// always splits every new connection.
+func always(time.Time) bool { return true }
+
+// isService reports whether an IP packet from the TUN is for the service
+// subnet, by its destination alone: any protocol, any fragment.
+func isService(p []byte, subnet netip.Prefix) bool {
+	return subnet.IsValid() && len(p) >= 20 && p[0]>>4 == 4 && subnet.Contains(netip.AddrFrom4([4]byte(p[16:20])))
 }
 
 // splitPacket reports whether an IPv4 packet from the TUN belongs to the

@@ -28,9 +28,14 @@ type Config struct {
 	Static   crypto.StaticKey
 	Carriers CarrierOptions
 
-	Redundancy     session.RedundancyPolicy
-	FEC            wire.FECMode
-	SplitTCP       engine.SplitMode
+	Redundancy session.RedundancyPolicy
+	FEC        wire.FECMode
+	SplitTCP   engine.SplitMode
+	// ServiceSubnet, if valid, is the relay's service subnet
+	// (service-publication.md §5.1): connections to it are always split,
+	// and OnNetwork routes it through the tunnel. Configure it from the
+	// relay's operator, like the relay's key.
+	ServiceSubnet  netip.Prefix
 	StatusInterval time.Duration // log each path's state this often; 0: off
 	// Diagnostics, if set, is uploaded to the relay's operator whenever a
 	// session is up and the relay accepts diagnostics.
@@ -51,6 +56,9 @@ type Network struct {
 	// DNS is the relay's resolver for tunnel traffic, or the unspecified
 	// address if it offers none.
 	DNS netip.Addr
+	// ServiceSubnet is Config.ServiceSubnet, to route through the tunnel:
+	// the zero prefix if none is configured.
+	ServiceSubnet netip.Prefix
 }
 
 func networkOf(r wire.AuthResult) Network {
@@ -69,6 +77,9 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	if err := CheckServiceSubnet(cfg.ServiceSubnet, cfg.Relay.Addr()); err != nil {
+		return err
+	}
 	co := cfg.Carriers
 	co.Relay, co.FrontToken = cfg.Relay, string(cfg.Token)
 	carriers, closeCarriers, err := OpenCarriers(ctx, log, co)
@@ -78,21 +89,29 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	defer closeCarriers()
 
 	log.Info("starting", "relay", cfg.Relay, "version", Version(), "os", runtime.GOOS, "arch", runtime.GOARCH,
-		"carriers", carrierNames(carriers), "split_tcp", cfg.SplitTCP, "share_diagnostics", cfg.Diagnostics != nil)
+		"carriers", carrierNames(carriers), "split_tcp", cfg.SplitTCP, "service_subnet", cfg.ServiceSubnet, "share_diagnostics", cfg.Diagnostics != nil)
 	ecfg := engine.ClientConfig{
 		Session: session.ClientConfig{
 			Static: cfg.Static, RelayPublic: cfg.RelayKey[:], Credential: cfg.Token, Redundancy: cfg.Redundancy, FEC: cfg.FEC,
 		},
 		Relay: cfg.Relay, Carriers: carriers, TUN: dev, Logger: log,
 		StatusInterval: cfg.StatusInterval, SplitTCP: cfg.SplitTCP, Diagnostics: cfg.Diagnostics,
+		ServiceSubnet: cfg.ServiceSubnet,
 	}
-	if cfg.OnNetwork != nil {
-		ecfg.OnEstablished = func(r wire.AuthResult) error {
-			if err := cfg.OnNetwork(networkOf(r)); err != nil {
-				return fmt.Errorf("applying the tunnel network: %w", err)
-			}
+	ecfg.OnEstablished = func(r wire.AuthResult) error {
+		n := networkOf(r)
+		n.ServiceSubnet = cfg.ServiceSubnet
+		// Checked on every session: a reconnect may lease another network.
+		if n.ServiceSubnet.IsValid() && n.ServiceSubnet.Overlaps(n.Addr.Masked()) {
+			return fmt.Errorf("the service subnet %v overlaps the tunnel network %v", n.ServiceSubnet, n.Addr.Masked())
+		}
+		if cfg.OnNetwork == nil {
 			return nil
 		}
+		if err := cfg.OnNetwork(n); err != nil {
+			return fmt.Errorf("applying the tunnel network: %w", err)
+		}
+		return nil
 	}
 	// RunClient sends its first handshake before it looks at ctx, so a
 	// stop during setup must be caught here.
@@ -100,6 +119,21 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 		return stopped(ctx, err)
 	}
 	return stopped(ctx, engine.RunClient(ctx, ecfg))
+}
+
+// CheckServiceSubnet checks a configured service subnet: an IPv4
+// prefix without host bits, not containing the relay's address (which
+// would loop the tunnel through itself). The zero prefix passes.
+func CheckServiceSubnet(p netip.Prefix, relay netip.Addr) error {
+	switch {
+	case !p.IsValid():
+		return nil
+	case !p.Addr().Is4() || p != p.Masked():
+		return fmt.Errorf("service subnet %v: want an IPv4 prefix without host bits", p)
+	case p.Contains(relay.Unmap()):
+		return fmt.Errorf("service subnet %v contains the relay address", p)
+	}
+	return nil
 }
 
 // stopped is err, or nil if err is the cancellation of ctx itself. A

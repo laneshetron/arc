@@ -429,6 +429,61 @@ Existing same-account peer reachability is unchanged. An upstream
 that should be available only through its registered endpoint should
 bind to loopback or enforce its own host/application access policy.
 
+**Phase 2 contract (implemented).**
+
+Client:
+- `arc-client -service-subnet PREFIX` and libarc's `service_subnet` take
+  the subnet from the operator, like the relay key. Overlapping the
+  relay's address is refused at startup. Overlapping the leased tunnel
+  network is refused on every session, and refusing it ends the run.
+- The subnet is routed through the tunnel. libarc repeats it in the
+  `network` event for the host app to route.
+- The userspace stack starts when a subnet is configured, even with
+  splitting off. A new TCP connection to the subnet is always split, and
+  is selected by destination when its SYN is seen.
+- Every other packet to the subnet is dropped, never sent: non-TCP,
+  fragments, packets of unknown flows, and anything while the relay
+  offers no streams. A relay without streams is logged.
+
+Relay:
+- An open to the gateway's current subnet is intercepted before the
+  ordinary dial policy. It is admitted by `Gateway.AuthorizeService`,
+  which checks the writer's gate, the lease, the subnet status, the
+  grant and expiry. Every refusal is UNAUTHORIZED, and the reason is
+  logged at debug level.
+- A device-provided service resets with CONNECT_FAILED until reverse
+  streams exist.
+- A relay-provided service dials its registered `tcp:` or `unix:`
+  upstream. The stream is bound to the service ID and generation it was
+  admitted at.
+
+Rechecks and teardown:
+- Bindings are rechecked against the applied state whenever a state is
+  applied (`ServicesChanged`), and every 5 s for expiry. A binding that
+  no longer admits is reset with UNAUTHORIZED and its upstream is
+  aborted. This covers a dial still in flight: its completion closes the
+  upstream connection, and a completion that races a policy change is
+  admitted again first.
+- The recheck uses the applied state and does not consult the gate.
+  Like sessions, established connections survive a writer that stops
+  serving until the state it then applies says otherwise. New opens are
+  refused meanwhile.
+
+Raw IP and stream modes:
+- Raw IP from clients to any address in the subnet is dropped before
+  forwarding, whatever the protocol, the fragment or the service state,
+  and RelayAccess does not exempt it. Ordinary dials into the subnet are
+  refused.
+- `arc-relay -split-tcp-services-only` advertises STREAMS but resets
+  non-service opens with UNAUTHORIZED. It leaves raw IP and diagnostics
+  unchanged, needs `-accounts-store`, and is exclusive with
+  `-no-split-tcp`.
+
+Remaining for phase 2:
+- per-service and per-principal quotas within the shared stream cap;
+- the throughput and latency benchmark against plain tunneled TCP;
+- validating Apple and other platform routes, and sleep or reconnect.
+
 ### 5.3 DNS and discovery
 
 Use ARC application DNS configuration (§17.3), not the DNS carrier.

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/bufpool"
 	"github.com/laneshetron/arc/internal/carrier/stream"
 	"github.com/laneshetron/arc/internal/diag"
@@ -40,6 +41,15 @@ type RelayConfig struct {
 	// AllowDial overrides Gateway.AllowDial, for tests: it sees only the
 	// destination, not the client's account.
 	AllowDial func(dst netip.AddrPort) bool
+
+	// ServicesOnly accepts only service streams (service-publication.md
+	// §5.2): streams to the service subnet, admitted by the registry.
+	// Other streams are reset with UNAUTHORIZED; raw IP is unaffected.
+	// Diagnostics are negotiated independently.
+	ServicesOnly bool
+	// DialService connects a service stream to its upstream, a
+	// tcp:IP:PORT or unix:PATH target; nil dials it with DialTimeout.
+	DialService func(ctx context.Context, target string) (net.Conn, error)
 
 	// Diagnostics, if set, keeps clients' diagnostics uploads (spec
 	// §11.4), and the relay advertises that it accepts them.
@@ -74,6 +84,9 @@ type dialResult struct {
 	key  streamKey
 	conn net.Conn
 	err  error
+	// service, if set, is the service the stream was admitted to; the
+	// completion is admitted again before it is bridged.
+	service *serviceBinding
 }
 
 // RunRelay runs the relay until ctx is canceled or an I/O error occurs. The
@@ -133,8 +146,34 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 	if cfg.AllowDial != nil {
 		allow = func(_ *session.RelaySession, dst netip.AddrPort) bool { return cfg.AllowDial(dst) }
 	}
+	dialSvc := cfg.DialService
+	if dialSvc == nil {
+		dialSvc = dialService
+	}
 	bridges := map[streamKey]*bridge{}
+	// services holds each service stream, dialing or bridged, with what
+	// it was admitted to.
+	services := map[streamKey]serviceBinding{}
 	bridgeEvents, dials := make(chan bridgeEvent, 64), make(chan dialResult, 64)
+	recheck := time.NewTicker(ServiceRecheck)
+	defer recheck.Stop()
+	// revokeServices resets the service streams the gateway no longer
+	// admits.
+	revokeServices := func(now time.Time) {
+		for k, b := range services {
+			if serviceAdmits(cfg.Gateway, k.s, b) {
+				continue
+			}
+			delete(services, k)
+			lease := netip.AddrFrom4(k.s.Config().IPv4)
+			log.Info("service connection closed: no longer admitted", "service", b.id, "address", lease,
+				"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
+			k.s.StreamReset(now, k.id, wire.CodeUnauthorized)
+			if br := bridges[k]; br != nil {
+				br.finish(true)
+			}
+		}
+	}
 	defer func() {
 		for _, b := range bridges {
 			b.finish(true)
@@ -197,20 +236,29 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 						b.finish(true)
 					}
 				}
+				for k := range services {
+					if k.s == e.Session {
+						delete(services, k) // a dial still running closes its connection when done
+					}
+				}
 			case session.StreamOpened:
 				k := streamKey{e.Session, e.ID}
 				if e.Diagnostics {
 					startDiagnostics(ctx, cfg, e, bridges, bridgeEvents, log)
 					continue
 				}
-				if cfg.Session.NoStreams || !allow(e.Session, e.Dst) {
+				if cfg.Gateway.IsService(e.Dst.Addr()) {
+					openService(ctx, cfg, e, services, dialSvc, dials, log)
+					continue
+				}
+				if cfg.Session.NoStreams || cfg.ServicesOnly || !allow(e.Session, e.Dst) {
 					e.Session.StreamReset(time.Now(), e.ID, wire.CodeUnauthorized)
 					continue
 				}
 				go func(dst netip.AddrPort) {
 					conn, err := dial(ctx, dst)
 					select {
-					case dials <- dialResult{k, conn, err}:
+					case dials <- dialResult{key: k, conn: conn, err: err}:
 					case <-ctx.Done():
 						if conn != nil {
 							conn.Close()
@@ -262,6 +310,27 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			}
 		case d := <-dials:
 			now := time.Now()
+			if d.service != nil {
+				b, ok := services[d.key]
+				switch {
+				case !ok:
+					// Closed or revoked while dialing: already reset.
+					if d.conn != nil {
+						d.conn.Close()
+					}
+					continue
+				case d.err != nil:
+					delete(services, d.key)
+					log.Warn("service upstream unreachable", "service", b.id, "err", d.err)
+				case !serviceAdmits(cfg.Gateway, d.key.s, b):
+					// A policy change raced the dial: the stale completion
+					// closes its connection (§4).
+					delete(services, d.key)
+					d.conn.Close()
+					d.key.s.StreamReset(now, d.key.id, wire.CodeUnauthorized)
+					continue
+				}
+			}
 			switch {
 			case d.err != nil:
 				d.key.s.StreamReset(now, d.key.id, wire.CodeConnectFailed)
@@ -280,9 +349,12 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				}
 				b := newBridge(d.key.id, d.key.s, conn, func() { abort() })
 				bridges[d.key] = b
-				b.forget = func() { delete(bridges, d.key) }
+				b.forget = func() { delete(bridges, d.key); delete(services, d.key) }
 				b.start(ctx, bridgeEvents)
 				b.service(now)
+			}
+			if bridges[d.key] == nil {
+				delete(services, d.key) // not bridged: nothing left to recheck
 			}
 		case e := <-bridgeEvents:
 			e.b.handle(time.Now(), e)
@@ -293,6 +365,12 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				log.Warn("session revoked", "address", addr, "account", cfg.Gateway.AccountName(addr),
 					"device", cfg.Gateway.DeviceName(addr), "reason", rv.Err)
 				r.Revoke(now, rv.Session, rv.Code, rv.Err)
+			}
+		case <-cfg.Gateway.ServicesChanged():
+			revokeServices(time.Now())
+		case <-recheck.C:
+			if len(services) > 0 {
+				revokeServices(time.Now())
 			}
 		case <-refusalTicker.C:
 			var tls stream.Refusals
@@ -317,6 +395,44 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			r.Tick(time.Now())
 		}
 	}
+}
+
+// openService admits a client's stream to the service subnet against
+// the registry and dials the service's upstream, or resets it. Every
+// refusal is UNAUTHORIZED, so unknown and unauthorized endpoints look
+// alike to the client (§4); the reason is logged.
+func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, services map[streamKey]serviceBinding,
+	dial func(context.Context, string) (net.Conn, error), dials chan<- dialResult, log *slog.Logger) {
+	now := time.Now()
+	lease := netip.AddrFrom4(e.Session.Config().IPv4)
+	x, err := cfg.Gateway.AuthorizeService(e.Session, e.Dst)
+	if err != nil {
+		log.Debug("service connection refused", "dst", e.Dst, "address", lease, "account", cfg.Gateway.AccountName(lease),
+			"device", cfg.Gateway.DeviceName(lease), "reason", err)
+		e.Session.StreamReset(now, e.ID, wire.CodeUnauthorized)
+		return
+	}
+	if x.Provider != accounts.ProviderRelay {
+		// Device-provided services need reverse streams (§6), not yet
+		// supported: the service is offline here.
+		e.Session.StreamReset(now, e.ID, wire.CodeConnectFailed)
+		return
+	}
+	k := streamKey{e.Session, e.ID}
+	b := serviceBinding{dst: e.Dst, id: x.ID, gen: x.Gen}
+	services[k] = b
+	log.Info("service connection", "service", x.ID, "name", x.Name, "dst", e.Dst, "address", lease,
+		"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
+	go func(target string) {
+		conn, err := dial(ctx, target)
+		select {
+		case dials <- dialResult{key: k, conn: conn, err: err, service: &b}:
+		case <-ctx.Done():
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}(x.Target)
 }
 
 // startDiagnostics stores a client's diagnostics upload, or refuses it.

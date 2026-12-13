@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,5 +260,74 @@ func TestRunCanceledBeforeStartSendsNothing(t *testing.T) {
 	relay.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 	if n, _, err := relay.ReadFromUDP(make([]byte, 2048)); err == nil {
 		t.Errorf("relay received a %d-byte datagram from a Run canceled before it started", n)
+	}
+}
+
+// TestRunReportsServiceSubnet: a configured service subnet reaches
+// OnNetwork to be routed; one overlapping the leased tunnel network ends
+// the run.
+func TestRunReportsServiceSubnet(t *testing.T) {
+	for _, tc := range []struct {
+		subnet string
+		ok     bool
+	}{{"10.78.0.0/24", true}, {"10.77.0.0/16", false}} {
+		t.Run(tc.subnet, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			quiet := slog.New(slog.DiscardHandler)
+			relayKey, _ := crypto.GenerateStaticKey(nil)
+			gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1300,
+				Tokens: [][]byte{[]byte("secret")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			relayConn, err := udp.Listen(netip.MustParseAddrPort("127.0.0.1:0"), udp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer relayConn.Close()
+			relayDev := newChanDevice()
+			defer close(relayDev.closed)
+			go engine.RunRelay(ctx, engine.RelayConfig{
+				Session: session.RelayConfig{Static: relayKey}, Conn: relayConn, TUN: relayDev, Gateway: gw, Logger: quiet,
+			})
+			clientKey, _ := crypto.GenerateStaticKey(nil)
+			var pin [32]byte
+			copy(pin[:], relayKey.Public)
+			networks := make(chan Network, 4)
+			clientDev := newChanDevice()
+			defer close(clientDev.closed)
+			done := make(chan error, 1)
+			go func() {
+				done <- Run(ctx, Config{
+					Relay: relayConn.LocalAddr(), RelayKey: pin, Token: []byte("secret"), Static: clientKey, Logger: quiet,
+					ServiceSubnet: netip.MustParsePrefix(tc.subnet),
+					OnNetwork:     func(n Network) error { networks <- n; return nil },
+				}, clientDev)
+			}()
+			select {
+			case n := <-networks:
+				if !tc.ok {
+					t.Fatalf("an overlapping service subnet was applied: %+v", n)
+				}
+				if n.ServiceSubnet != netip.MustParsePrefix(tc.subnet) {
+					t.Errorf("service subnet %v", n.ServiceSubnet)
+				}
+				cancel()
+				<-done
+			case err := <-done:
+				if tc.ok || err == nil || !strings.Contains(err.Error(), "overlaps") {
+					t.Errorf("Run: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("neither a network nor an error")
+			}
+		})
+	}
+	if err := CheckServiceSubnet(netip.MustParsePrefix("192.0.2.0/24"), netip.MustParseAddr("192.0.2.1")); err == nil {
+		t.Error("a service subnet holding the relay passed")
+	}
+	if err := CheckServiceSubnet(netip.MustParsePrefix("fd00::/64"), netip.MustParseAddr("192.0.2.1")); err == nil {
+		t.Error("an IPv6 service subnet passed")
 	}
 }
