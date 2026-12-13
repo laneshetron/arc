@@ -147,6 +147,7 @@ type Gateway struct {
 	revokedTokens map[[32]byte]time.Time    // revoked devices' token hashes, until their tombstones end
 	committing    int                       // commits for devices' requests not yet done
 	seen          map[accounts.ID]time.Time // when each device's last session ended
+	servicesErr   error                     // why st's services admit nothing, if they don't
 }
 
 // A pending is a device's request (an invite, a revocation) waiting for
@@ -254,6 +255,7 @@ func (g *Gateway) Apply(st *accounts.State) {
 	g.logMintedLocked(st)
 	g.logRevokedLocked(st)
 	g.creds, g.static, g.st = creds, nil, st
+	g.servicesErr = st.ServiceStatus(g.ServiceAvoid()...)
 	g.revokedTokens = map[[32]byte]time.Time{}
 	for _, t := range st.Revoked {
 		if t.TokenHash != ([32]byte{}) && t.Restored.IsZero() {
@@ -730,6 +732,61 @@ func (g *Gateway) sweepEnrolling(now time.Time) {
 // answered with the same invite, from the store's record.
 func (g *Gateway) MintInvite(s *session.RelaySession, req wire.InviteRequest) (wire.Invite, bool) {
 	return g.mint(netip.AddrFrom4(s.Config().IPv4), s, req)
+}
+
+// ServiceAvoid is what the service subnet must stay apart from
+// (service-publication.md §3.3): the tunnel network, denied networks and
+// the host's own addresses.
+func (g *Gateway) ServiceAvoid() []netip.Prefix {
+	avoid := append([]netip.Prefix{g.cfg.Network.Masked()}, g.cfg.Deny...)
+	for _, a := range g.cfg.HostAddrs {
+		avoid = append(avoid, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return avoid
+}
+
+// ServiceStatus reports whether the applied state's services may be
+// used: nil if they may, else why not (no state, no subnet, or a subnet
+// that overlaps ServiceAvoid, as one set while this relay was not
+// running may).
+func (g *Gateway) ServiceStatus() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.st == nil {
+		return errors.New("no accounts state")
+	}
+	return g.servicesErr
+}
+
+// AuthorizeService decides whether the session s may open a private
+// connection to dst (service-publication.md §4): by s's device's grants
+// in the applied state, failing closed while the gate (Config.Gate) is
+// closed or ServiceStatus fails. Every refusal is accounts.ErrNoService.
+func (g *Gateway) AuthorizeService(s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
+	return g.authorizeService(netip.AddrFrom4(s.Config().IPv4), s, dst)
+}
+
+func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
+	// One lock from the gate to the decision, as in AuthorizeSession: a
+	// writer that stops serving (its lease lost, or a change it made
+	// unresolved, so the applied state may be stale) admits nothing.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cfg.Gate != nil && !g.cfg.Gate() {
+		return nil, &accounts.ServiceDenied{Reason: "the relay is not serving accounts (lease lost or a change unresolved)"}
+	}
+	l, ok := g.leased[addr]
+	switch {
+	case !ok || l.session != s || l.revoked:
+		return nil, &accounts.ServiceDenied{Reason: "no live lease"}
+	case l.device.IsZero():
+		return nil, &accounts.ServiceDenied{Reason: "a static credential has no device"}
+	case g.st == nil:
+		return nil, &accounts.ServiceDenied{Reason: "no accounts state"}
+	case g.servicesErr != nil:
+		return nil, &accounts.ServiceDenied{Reason: g.servicesErr.Error()}
+	}
+	return g.st.AuthorizeService(l.device, dst, g.now())
 }
 
 // mint is MintInvite for the session s leasing addr.

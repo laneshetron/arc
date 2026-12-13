@@ -12,7 +12,7 @@
 #   git worktree add --detach /tmp/arc-old REF
 #   (cd /tmp/arc-old && GOOS=linux CGO_ENABLED=0 go build -o "$PWD/bin-old/" ./cmd/arc-client ./cmd/arc-relay)
 #   docker run --rm --privileged -v "$PWD/bin-old:/arc/old-bin:ro" arc-e2e compat
-FROM golang:1.26.11-bookworm AS build
+FROM golang:1.26.12-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

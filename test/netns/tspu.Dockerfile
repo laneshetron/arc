@@ -4,14 +4,14 @@
 #
 #   docker build -f test/netns/tspu.Dockerfile --build-context mini-tspu=../mini-tspu -t arc-tspu .
 #   docker run --rm --privileged arc-tspu [SCENARIO...]
-FROM golang:1.26.11-bookworm AS tspu
+FROM golang:1.26.12-bookworm AS tspu
 WORKDIR /src
 COPY --from=mini-tspu go.mod go.sum ./
 RUN go mod download
 COPY --from=mini-tspu . .
 RUN CGO_ENABLED=0 go build -o /out/ ./cmd/mini-tspu
 
-FROM golang:1.26.11-bookworm AS build
+FROM golang:1.26.12-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

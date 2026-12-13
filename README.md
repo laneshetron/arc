@@ -24,7 +24,7 @@ ARC is a multipath, carrier-agnostic overlay VPN. A TUN interface gives applicat
 
 ## Development
 
-Use Go 1.26.11 or a newer supported patched release. CI checks reachable
+Use Go 1.26.12 or a newer supported patched release. CI checks reachable
 vulnerabilities with govulncheck as well as running the tests.
 
 ```sh
@@ -337,6 +337,41 @@ arc-relay accounts revoke -descendants alexei/laptop
 
 Operator revocations are final, and `rotate` makes earlier revocations by
 devices final too.
+
+### Services
+
+A relay keeps a registry of named services: each a stable virtual
+address and TCP port in a service subnet, provided by an upstream on the
+relay or by a key-bound device, and reachable only by the devices and
+accounts it is granted to
+([spec/service-publication.md](spec/service-publication.md)). The
+registry lives in the accounts store, so it needs `-accounts-store`.
+This release has the registry and its authorization only; clients
+cannot connect to services yet.
+
+```sh
+arc-relay services subnet 10.78.0.0/16        # once; .1 is kept for the resolver
+arc-relay services add ops/mailbox -port 443 -provider relay -upstream unix:/run/mailbox.sock
+arc-relay services add alexei/ssh -port 22 -provider alexei/desktop   # the device maps label "ssh"
+arc-relay services grant alexei/ssh ops/laptop -ttl 72h   # a key-bound device
+arc-relay services grant ops/mailbox alexei               # every key-bound device of an account
+arc-relay services list
+```
+
+A service is named by a DNS label (lowercase letters, digits, inner
+`-`), and its canonical name is `NAME.ACCOUNT` in lowercase. The account
+must have a DNS-style name. Addresses are allocated in order and never
+reused. A removed service's canonical name is never registered again, so
+a stale address or name cannot reach another service. `list` shows what
+is left of each resource. Registry changes stop 64 KiB short of the
+store's size limit, which keeps room for revocations. If the subnet
+overlaps the relay's tunnel network, denied networks or host addresses,
+which a subnet set offline with `-store` can, the relay disables
+services and logs why, and `list` shows it as `DISABLED`. To recover,
+change the relay's networks. Revoking a device removes its grants and detaches the
+services it provides; restoring it brings neither back, and
+`arc-relay services provider ACCOUNT/NAME -provider ...` re-approves a
+provider.
 
 ### Diagnostics
 
