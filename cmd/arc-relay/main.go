@@ -184,6 +184,7 @@ func run(args []string) error {
 	tlsKey := fs.String("tls-key", "relay.tls.key", "TLS private key (PEM) for -tls-listen")
 	noFEC := fs.Bool("no-fec", false, "decline forward error correction for clients' traffic")
 	noStreams := fs.Bool("no-split-tcp", false, "decline to connect clients' TCP streams (split TCP)")
+	servicesOnly := fs.Bool("split-tcp-services-only", false, "accept clients' TCP streams to registered services only (see services), resetting all others; raw IP forwarding is unchanged (needs -accounts-store; exclusive with -no-split-tcp)")
 	noRedundancy := fs.Bool("no-redundancy", false, "decline clients' requests to duplicate downlink traffic on two paths")
 	maxSessions := fs.Int("max-sessions", 1024, "maximum authenticated sessions (pending handshakes have a separate budget)")
 	maxPending := fs.Int("max-pending", 4096, "maximum pending Noise handshakes")
@@ -387,6 +388,12 @@ func run(args []string) error {
 		streams, tlsAddr = front, front.Addr().String()
 	}
 
+	if *servicesOnly && *noStreams {
+		return errors.New("-split-tcp-services-only needs streams: drop -no-split-tcp")
+	}
+	if *servicesOnly && writer == nil {
+		return errors.New("-split-tcp-services-only needs -accounts-store, which holds the services")
+	}
 	log.Info("relay listening", "addr", conn.LocalAddr(), "tls", tlsAddr, "tun", dev.Name(), "network", netPrefix, "accounts_store", *storeURL,
 		"host_addrs", gwCfg.HostAddrs, "deny", deny, "diagnostics_dir", *diagDir,
 		"public_key", keyfile.Encode(static.Public))
@@ -397,7 +404,7 @@ func run(args []string) error {
 			MaxSessions: *maxSessions, MaxPending: *maxPending, HandshakesPerSecond: *handshakeRate, HandshakesPerSource: *sourceRate,
 		},
 		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: *status,
-		Attempts: attempts,
+		Attempts: attempts, ServicesOnly: *servicesOnly,
 	}
 	if *diagDir != "" {
 		if err := os.MkdirAll(*diagDir, 0o700); err != nil {

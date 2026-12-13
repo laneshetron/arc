@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/laneshetron/arc/internal/accounts"
@@ -148,6 +149,14 @@ type Gateway struct {
 	committing    int                       // commits for devices' requests not yet done
 	seen          map[accounts.ID]time.Time // when each device's last session ended
 	servicesErr   error                     // why st's services admit nothing, if they don't
+
+	// serviceNet is the applied state's service subnet, read per packet
+	// without the lock: raw IP to it is refused (service-publication.md
+	// §5.2).
+	serviceNet atomic.Pointer[netip.Prefix]
+	// services is kicked whenever a state is applied, so the relay
+	// rechecks its service connections.
+	services chan struct{}
 }
 
 // A pending is a device's request (an invite, a revocation) waiting for
@@ -197,7 +206,7 @@ func New(cfg Config) (*Gateway, error) {
 		}
 	}
 	g := &Gateway{cfg: cfg, accounts: map[accounts.ID]*Account{}, creds: map[[32]byte]credential{}, enrolling: map[enrollKey]*enrollment{}, minting: map[accounts.ID]*pending{}, revoking: map[accounts.ID]*pending{}, seen: map[accounts.ID]time.Time{},
-		next: cfg.Network.Masked().Addr().Next(), leased: map[netip.Addr]lease{}, kick: make(chan struct{}, 1)}
+		next: cfg.Network.Masked().Addr().Next(), leased: map[netip.Addr]lease{}, kick: make(chan struct{}, 1), services: make(chan struct{}, 1)}
 	for i := range accts {
 		a := &accts[i]
 		var id accounts.ID
@@ -256,6 +265,12 @@ func (g *Gateway) Apply(st *accounts.State) {
 	g.logRevokedLocked(st)
 	g.creds, g.static, g.st = creds, nil, st
 	g.servicesErr = st.ServiceStatus(g.ServiceAvoid()...)
+	subnet := st.ServiceNet.Prefix
+	g.serviceNet.Store(&subnet)
+	select {
+	case g.services <- struct{}{}:
+	default:
+	}
 	g.revokedTokens = map[[32]byte]time.Time{}
 	for _, t := range st.Revoked {
 		if t.TokenHash != ([32]byte{}) && t.Restored.IsZero() {
@@ -545,7 +560,12 @@ func (g *Gateway) allowForward(from netip.Addr, pkt []byte) bool {
 		return false
 	}
 	dst := netip.AddrFrom4([4]byte(pkt[16:20]))
-	if g.cfg.Network.Contains(dst) {
+	switch {
+	case g.IsService(dst):
+		// The whole service subnet, whatever the protocol, fragment or
+		// service state: services are reached by streams only.
+		return false
+	case g.cfg.Network.Contains(dst):
 		return g.allowTunnel(from, dst)
 	}
 	return g.allowDst(from, dst)
@@ -563,7 +583,7 @@ func (g *Gateway) AllowDial(s *session.RelaySession, dst netip.AddrPort) bool {
 func (g *Gateway) allowDial(from netip.Addr, dst netip.AddrPort) bool {
 	a := dst.Addr()
 	switch {
-	case !a.Is4() || dst.Port() == 0:
+	case !a.Is4() || dst.Port() == 0, g.IsService(a):
 		return false
 	case g.cfg.Network.Contains(a):
 		return a == g.cfg.Network.Addr() && g.allowTunnel(from, a)
@@ -745,6 +765,28 @@ func (g *Gateway) ServiceAvoid() []netip.Prefix {
 	return avoid
 }
 
+// ServiceSubnet is the applied state's service subnet, or the zero
+// prefix if it has none.
+func (g *Gateway) ServiceSubnet() netip.Prefix {
+	if p := g.serviceNet.Load(); p != nil {
+		return *p
+	}
+	return netip.Prefix{}
+}
+
+// IsService reports whether dst is in the service subnet: not reachable
+// by raw IP or an ordinary stream, only by a service stream
+// (AuthorizeService).
+func (g *Gateway) IsService(dst netip.Addr) bool {
+	p := g.ServiceSubnet()
+	return p.IsValid() && p.Contains(dst)
+}
+
+// ServicesChanged is signaled each time a state is applied, after which
+// the relay rechecks its service connections (AuthorizeService). It
+// holds at most one signal.
+func (g *Gateway) ServicesChanged() <-chan struct{} { return g.services }
+
 // ServiceStatus reports whether the applied state's services may be
 // used: nil if they may, else why not (no state, no subnet, or a subnet
 // that overlaps ServiceAvoid, as one set while this relay was not
@@ -766,6 +808,17 @@ func (g *Gateway) AuthorizeService(s *session.RelaySession, dst netip.AddrPort) 
 	return g.authorizeService(netip.AddrFrom4(s.Config().IPv4), s, dst)
 }
 
+// RecheckService is AuthorizeService for a connection already admitted,
+// by the applied state alone: it does not consult the gate. As with
+// sessions, a relay whose writer stops serving keeps what it admitted
+// until the state it then applies says otherwise (Apply signals
+// ServicesChanged), while refusing new connections.
+func (g *Gateway) RecheckService(s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.serviceLocked(netip.AddrFrom4(s.Config().IPv4), s, dst)
+}
+
 func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
 	// One lock from the gate to the decision, as in AuthorizeSession: a
 	// writer that stops serving (its lease lost, or a change it made
@@ -775,6 +828,10 @@ func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst
 	if g.cfg.Gate != nil && !g.cfg.Gate() {
 		return nil, &accounts.ServiceDenied{Reason: "the relay is not serving accounts (lease lost or a change unresolved)"}
 	}
+	return g.serviceLocked(addr, s, dst)
+}
+
+func (g *Gateway) serviceLocked(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
 	l, ok := g.leased[addr]
 	switch {
 	case !ok || l.session != s || l.revoked:

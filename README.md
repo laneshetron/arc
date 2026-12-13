@@ -346,8 +346,11 @@ relay or by a key-bound device, and reachable only by the devices and
 accounts it is granted to
 ([spec/service-publication.md](spec/service-publication.md)). The
 registry lives in the accounts store, so it needs `-accounts-store`.
-This release has the registry and its authorization only; clients
-cannot connect to services yet.
+Clients reach relay-provided services by address: give the client the
+relay's service subnet, and its TCP connections there are carried as
+streams to the relay, which admits each one against the registry and
+connects it to the service's upstream. Raw IP to the subnet goes
+nowhere. Device-provided services are not reachable yet.
 
 ```sh
 arc-relay services subnet 10.78.0.0/16        # once; .1 is kept for the resolver
@@ -357,6 +360,17 @@ arc-relay services grant alexei/ssh ops/laptop -ttl 72h   # a key-bound device
 arc-relay services grant ops/mailbox alexei               # every key-bound device of an account
 arc-relay services list
 ```
+
+```sh
+# Client: route the subnet; its TCP is always split, even with -split-tcp off.
+sudo bin/arc-client run ... -service-subnet 10.78.0.0/16
+curl http://10.78.0.2/            # ops/mailbox's address, from services list
+```
+
+A relay may accept service streams only, leaving clients' other TCP to
+raw IP: `arc-relay run ... -split-tcp-services-only`. Revoking a grant,
+the consumer or the provider, or changing the service, resets its open
+connections.
 
 A service is named by a DNS label (lowercase letters, digits, inner
 `-`), and its canonical name is `NAME.ACCOUNT` in lowercase. The account

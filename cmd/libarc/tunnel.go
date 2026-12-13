@@ -48,6 +48,7 @@ type config struct {
 	Redundancy     string `json:"redundancy"`
 	FEC            string `json:"fec"`
 	SplitTCP       string `json:"split_tcp"`
+	ServiceSubnet  string `json:"service_subnet"`
 	StatusInterval int    `json:"status_interval"`
 
 	LogLevel         string `json:"log_level"`
@@ -98,6 +99,14 @@ func (c config) clientConfig() (client.Config, error) {
 	}
 	if cc.SplitTCP, err = client.ParseSplitTCP(c.SplitTCP); err != nil {
 		return cc, fmt.Errorf("split_tcp: %w", err)
+	}
+	if c.ServiceSubnet != "" {
+		if cc.ServiceSubnet, err = netip.ParsePrefix(c.ServiceSubnet); err != nil {
+			return cc, fmt.Errorf("service_subnet: %w", err)
+		}
+		if err := client.CheckServiceSubnet(cc.ServiceSubnet, cc.Relay.Addr()); err != nil {
+			return cc, fmt.Errorf("service_subnet: %w", err)
+		}
 	}
 	if c.StatusInterval < 0 {
 		return cc, errors.New("status_interval: negative")
@@ -170,6 +179,9 @@ type networkEvent struct {
 	Prefix  int    `json:"prefix"`
 	MTU     int    `json:"mtu"`
 	DNS     string `json:"dns"`
+	// ServiceSubnet, if set, is to be routed through the tunnel too
+	// (service-publication.md §5.1).
+	ServiceSubnet string `json:"service_subnet,omitempty"`
 }
 
 type stoppedEvent struct {
@@ -260,6 +272,9 @@ func (t *tunnel) run(ctx context.Context, cfg config, cc client.Config, level sl
 		ev := networkEvent{Event: "network", Address: n.Addr.Addr().String(), Prefix: n.Addr.Bits(), MTU: n.MTU}
 		if !n.DNS.IsUnspecified() {
 			ev.DNS = n.DNS.String()
+		}
+		if n.ServiceSubnet.IsValid() {
+			ev.ServiceSubnet = n.ServiceSubnet.String()
 		}
 		if rc := events.emitJSON(ev); rc != 0 {
 			return fmt.Errorf("the app failed to apply the network settings (code %d)", rc)
