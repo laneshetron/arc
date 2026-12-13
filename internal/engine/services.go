@@ -54,3 +54,65 @@ func dialService(ctx context.Context, target string) (net.Conn, error) {
 	}
 	return nil, fmt.Errorf("unsupported service target %q", target)
 }
+
+// Service stream limits. Service streams share a session's stream cap
+// (256) with ordinary and diagnostics streams; these keep services from
+// exhausting it, and one busy service from taking the relay's sockets.
+// A refused open is reset with CAPACITY: nothing is preempted, and
+// nothing falls back to raw IP.
+const (
+	// DefaultMaxServiceStreams bounds the service streams of one
+	// session, dialing or bridged: half the session's stream cap.
+	DefaultMaxServiceStreams = 128
+	// DefaultMaxServiceConns bounds one service's connections across the
+	// relay, dialing or bridged.
+	DefaultMaxServiceConns = 1024
+)
+
+// serviceTable holds each service stream, dialing or bridged, with what
+// it was admitted to, and counts them per session and per service for
+// the limits.
+type serviceTable struct {
+	m         map[streamKey]serviceBinding
+	bySession map[*session.RelaySession]int
+	byService map[accounts.ServiceID]int
+}
+
+func newServiceTable() *serviceTable {
+	return &serviceTable{m: map[streamKey]serviceBinding{}, bySession: map[*session.RelaySession]int{},
+		byService: map[accounts.ServiceID]int{}}
+}
+
+func (t *serviceTable) add(k streamKey, b serviceBinding) {
+	t.remove(k)
+	t.m[k] = b
+	t.bySession[k.s]++
+	t.byService[b.id]++
+}
+
+// remove forgets k's stream, if it is held.
+func (t *serviceTable) remove(k streamKey) {
+	b, ok := t.m[k]
+	if !ok {
+		return
+	}
+	delete(t.m, k)
+	if t.bySession[k.s]--; t.bySession[k.s] <= 0 {
+		delete(t.bySession, k.s)
+	}
+	if t.byService[b.id]--; t.byService[b.id] <= 0 {
+		delete(t.byService, b.id)
+	}
+}
+
+// full reports which limit refuses another stream of s to service id,
+// or "" if none does.
+func (t *serviceTable) full(s *session.RelaySession, id accounts.ServiceID, perSession, perService int) string {
+	switch {
+	case t.bySession[s] >= perSession:
+		return "the session's service streams"
+	case t.byService[id] >= perService:
+		return "the service's connections"
+	}
+	return ""
+}
