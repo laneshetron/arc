@@ -370,7 +370,9 @@ curl http://10.78.0.2/            # ops/mailbox's address, from services list
 A relay may accept service streams only, leaving clients' other TCP to
 raw IP: `arc-relay run ... -split-tcp-services-only`. Revoking a grant,
 the consumer or the provider, or changing the service, resets its open
-connections.
+connections. A session holds at most `-max-service-streams` (128) service
+connections, and a service at most `-max-service-conns` (1024) across the
+relay; opens past them are reset.
 
 A service is named by a DNS label (lowercase letters, digits, inner
 `-`), and its canonical name is `NAME.ACCOUNT` in lowercase. The account

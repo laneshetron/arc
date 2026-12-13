@@ -479,8 +479,20 @@ Raw IP and stream modes:
   unchanged, needs `-accounts-store`, and is exclusive with
   `-no-split-tcp`.
 
+Limits: service streams share the session's 256-stream cap with
+ordinary and diagnostics streams.
+- `-max-service-streams` (default 128) bounds one session's service
+  streams.
+- `-max-service-conns` (default 1024) bounds one service's connections
+  across the relay.
+- Both count connections dialing and bridged.
+- An open past either limit is reset with CAPACITY and logged, naming
+  the limit. Nothing is preempted, nothing falls back, and a closed
+  connection frees its place.
+- Diagnostics get no reserved capacity: a session that saturates its
+  cap with ordinary streams can still crowd them out.
+
 Remaining for phase 2:
-- per-service and per-principal quotas within the shared stream cap;
 - the throughput and latency benchmark against plain tunneled TCP;
 - validating Apple and other platform routes, and sleep or reconnect.
 
