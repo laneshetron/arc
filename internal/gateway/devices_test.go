@@ -333,3 +333,34 @@ func TestAuthRevokedExpires(t *testing.T) {
 		t.Errorf("token past its tombstone: %v", err)
 	}
 }
+
+// TestRevokeSelfRepeat: a device revokes itself, and its client repeats
+// the request after the relay applied the revocation but before the
+// session's CLOSE(REVOKED) reached it. The repeat is left unanswered,
+// for the CLOSE to answer, and is not refused: a refusal arriving first
+// would tell the client its revocation failed.
+func TestRevokeSelfRepeat(t *testing.T) {
+	f := newManageFixture(t)
+	desktop := f.device("desktop")
+	req := wire.RevokeRequest{RequestID: [8]byte{1}, DeviceID: desktop.ID}
+	if a, ok := f.g.revokeDevice(f.desktop, nil, req); ok {
+		t.Fatalf("answered before the commit: %+v", a)
+	}
+	for i := 0; f.device("desktop") != nil; i++ {
+		if i == 500 {
+			t.Fatal("the desktop was never revoked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.g.mu.Lock()
+	revoked := f.g.leased[f.desktop].revoked
+	f.g.mu.Unlock()
+	if !revoked {
+		t.Fatal("the desktop's lease survives its revocation")
+	}
+	for range 3 {
+		if a, ok := f.g.revokeDevice(f.desktop, nil, req); ok {
+			t.Fatalf("repeat after the apply answered: %+v", a)
+		}
+	}
+}
