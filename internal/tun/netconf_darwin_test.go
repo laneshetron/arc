@@ -175,3 +175,46 @@ destination: default
 		t.Fatal("no default route parsed as one")
 	}
 }
+
+// TestServiceRoute: the service subnet's route replaces the previous
+// subnet's, and never a route of the host's to the same prefix.
+func TestServiceRoute(t *testing.T) {
+	calls := fakeCommands(t, nil)
+	d := &Device{name: "utun7"}
+	for _, p := range []string{"10.78.0.0/16", "10.78.0.0/16", "10.79.0.0/16"} {
+		if err := d.SetServiceRoute(netip.MustParsePrefix(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.SetServiceRoute(netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"route -n add -inet -net 10.78.0.0/16 -interface utun7",
+		"route -n delete -inet -net 10.78.0.0/16 -interface utun7",
+		"route -n add -inet -net 10.79.0.0/16 -interface utun7",
+		"route -n delete -inet -net 10.79.0.0/16 -interface utun7",
+	}
+	if !reflect.DeepEqual(*calls, want) {
+		t.Fatalf("commands:\n%s", strings.Join(*calls, "\n"))
+	}
+
+	calls = fakeCommands(t, func(cmd string) error {
+		if strings.Contains(cmd, " add ") {
+			return errors.New("route: writing to routing socket: File exists")
+		}
+		return nil
+	})
+	d = &Device{name: "utun7"}
+	if err := d.SetServiceRoute(netip.MustParsePrefix("192.168.1.0/24")); err == nil {
+		t.Fatal("replaced the host's route")
+	}
+	for _, c := range *calls {
+		if strings.Contains(c, " change ") {
+			t.Errorf("ran %q", c)
+		}
+	}
+	if d.service.IsValid() {
+		t.Errorf("recorded %v as routed", d.service)
+	}
+}

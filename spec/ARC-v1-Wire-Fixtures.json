@@ -409,6 +409,14 @@
       }
     },
     {
+      "name": "SERVICE_SUBNET",
+      "type": 131,
+      "frame_hex": "8300050a4e000010",
+      "fields": {
+        "prefix": "10.78.0.0/16"
+      }
+    },
+    {
       "name": "UNKNOWN_EXTENSION",
       "type": 159,
       "frame_hex": "9f0002aabb",
@@ -721,6 +729,18 @@
     {
       "name": "revoke_result wrong size",
       "hex": "1e00080100000000000000"
+    },
+    {
+      "name": "service_subnet wrong size",
+      "hex": "8300040a4e0000"
+    },
+    {
+      "name": "service_subnet host bits",
+      "hex": "8300050a4e000110"
+    },
+    {
+      "name": "service_subnet prefix too long",
+      "hex": "8300050a4e000021"
     },
     {
       "name": "redundancy unknown mode",

@@ -247,6 +247,28 @@ func validServiceSubnet(p netip.Prefix) error {
 	return nil
 }
 
+// privateRanges are the ranges a service subnet must lie within, wholly:
+// RFC 1918 private space and RFC 6598 shared (CGNAT) space. Clients route
+// the subnet the relay announces into the tunnel (§5.1), so it must never
+// claim public addresses.
+var privateRanges = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+}
+
+// PrivateServiceSubnet reports whether p lies wholly within one of the
+// private ranges a service subnet may use: nil if it does.
+func PrivateServiceSubnet(p netip.Prefix) error {
+	for _, r := range privateRanges {
+		if p.Bits() >= r.Bits() && r.Contains(p.Addr()) {
+			return nil
+		}
+	}
+	return fmt.Errorf("the service subnet %v is not within 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10", p)
+}
+
 // CheckServiceSubnet reports whether the state's service subnet overlaps
 // the relay's tunnel network or another prefix it must stay apart from
 // (§3.3). A state without a subnet passes.
@@ -269,6 +291,9 @@ func (s *State) CheckServiceSubnet(avoid ...netip.Prefix) error {
 func (s *State) ServiceStatus(avoid ...netip.Prefix) error {
 	if !s.ServiceNet.Prefix.IsValid() {
 		return errors.New("no service subnet")
+	}
+	if err := PrivateServiceSubnet(s.ServiceNet.Prefix); err != nil {
+		return fmt.Errorf("%w; services are disabled until the subnet changes", err)
 	}
 	if err := s.CheckServiceSubnet(avoid...); err != nil {
 		return fmt.Errorf("%w; services are disabled until the relay's networks or the subnet change", err)
@@ -805,6 +830,9 @@ func SetServiceSubnet(st *State, prefix string, avoid ...netip.Prefix) (string, 
 		return "", fmt.Errorf("service subnet: %w", err)
 	}
 	if err := validServiceSubnet(p); err != nil {
+		return "", err
+	}
+	if err := PrivateServiceSubnet(p); err != nil {
 		return "", err
 	}
 	if err := (&State{ServiceNet: ServiceSubnet{Prefix: p}}).CheckServiceSubnet(avoid...); err != nil {

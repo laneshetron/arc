@@ -383,7 +383,31 @@ func (g *Gateway) AuthorizeSession(credential, clientStatic []byte, prior *wire.
 		return g.enrollLocked(credential, clientStatic, prior)
 	}
 	r, err := g.authorizeLocked(credential, clientStatic, prior)
-	return session.Authorization{Result: r}, err
+	a := session.Authorization{Result: r}
+	if prior == nil {
+		a.ServiceSubnet = g.announcedLocked()
+	}
+	return a, err
+}
+
+// announcedLocked is the service subnet a new session is announced: the
+// applied state's, if its services may be used, else none.
+func (g *Gateway) announcedLocked() netip.Prefix {
+	if g.st == nil || g.servicesErr != nil {
+		return netip.Prefix{}
+	}
+	return g.ServiceSubnet()
+}
+
+// AnnouncedServiceSubnet is the service subnet a session authenticating
+// now is announced (session.Authorization.ServiceSubnet): the applied
+// state's while its services may be used, else the zero prefix. A
+// session keeps the prefix it was announced, so the relay reconnects
+// sessions announced another.
+func (g *Gateway) AnnouncedServiceSubnet() netip.Prefix {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.announcedLocked()
 }
 
 func (g *Gateway) authorizeLocked(token, clientStatic []byte, prior *wire.AuthResult) (wire.AuthResult, error) {
@@ -539,7 +563,16 @@ func (g *Gateway) Lookup(pkt []byte) *session.RelaySession {
 // lease (§11), so the policy follows the session's lease, not the packet:
 // see allowForward.
 func (g *Gateway) AllowForward(s *session.RelaySession, pkt []byte) bool {
-	from := netip.AddrFrom4(s.Config().IPv4)
+	return g.allowForwardFor(netip.AddrFrom4(s.Config().IPv4), s.ServiceSubnet(), pkt)
+}
+
+// allowForwardFor is AllowForward for the session leasing from that was
+// announced the service subnet announced: that subnet is refused too,
+// even once the relay's has changed.
+func (g *Gateway) allowForwardFor(from netip.Addr, announced netip.Prefix, pkt []byte) bool {
+	if len(pkt) >= 20 && pkt[0]>>4 == 4 && announced.Contains(netip.AddrFrom4([4]byte(pkt[16:20]))) {
+		return false
+	}
 	return !g.isRevoked(from) && g.allowForward(from, pkt)
 }
 
@@ -576,8 +609,13 @@ func (g *Gateway) allowForward(from netip.Addr, pkt []byte) bool {
 // terminates streams at the relay, so a stream to another client is
 // refused even within an account.
 func (g *Gateway) AllowDial(s *session.RelaySession, dst netip.AddrPort) bool {
-	from := netip.AddrFrom4(s.Config().IPv4)
-	return !g.isRevoked(from) && g.allowDial(from, dst)
+	return g.allowDialFor(netip.AddrFrom4(s.Config().IPv4), s.ServiceSubnet(), dst)
+}
+
+// allowDialFor is AllowDial for the session leasing from that was
+// announced the service subnet announced, refused like the relay's.
+func (g *Gateway) allowDialFor(from netip.Addr, announced netip.Prefix, dst netip.AddrPort) bool {
+	return !g.isServiceFor(announced, dst.Addr()) && !g.isRevoked(from) && g.allowDial(from, dst)
 }
 
 func (g *Gateway) allowDial(from netip.Addr, dst netip.AddrPort) bool {
@@ -780,6 +818,18 @@ func (g *Gateway) ServiceSubnet() netip.Prefix {
 func (g *Gateway) IsService(dst netip.Addr) bool {
 	p := g.ServiceSubnet()
 	return p.IsValid() && p.Contains(dst)
+}
+
+// IsServiceFor reports whether dst is service space for session s: in
+// the service subnet, or in the one s was announced, should the two
+// differ (until the relay reconnects s). Such a destination is reached
+// only by a service stream, never by raw IP or ordinary egress.
+func (g *Gateway) IsServiceFor(s *session.RelaySession, dst netip.Addr) bool {
+	return g.isServiceFor(s.ServiceSubnet(), dst)
+}
+
+func (g *Gateway) isServiceFor(announced netip.Prefix, dst netip.Addr) bool {
+	return g.IsService(dst) || announced.Contains(dst)
 }
 
 // ServicesChanged is signaled each time a state is applied, after which

@@ -147,8 +147,8 @@ The registry PR must document a lifetime allocation budget, including
 retired services and reserved addresses, not merely live registrations.
 For illustration, a /16 has 65,536 address slots before reservations;
 creation/deletion churn consumes that budget. Expose remaining capacity
-and warn before exhaustion. A new subnet requires distributing trusted
-configuration and updating routes and forced-split rules on consumers;
+and warn before exhaustion. A new subnet reconnects consumers' sessions, which
+learn it from the relay and update routes and forced-split rules;
 keep old retired ranges denied, including during migration. Persist
 allocation and retirement atomically with registration. Restore/rollback
 must not lose the allocation history.
@@ -321,13 +321,13 @@ never replay TCP bytes or application mutations across reconnects.
 ### 5.1 Consumer configuration and packet path
 
 All platforms use ordinary application TCP/IP to virtual service
-endpoints. Configure the service subnet in the client from trusted,
-relay-bound configuration. Full-tunnel routing may already cover it;
+endpoints. The relay announces the service subnet to each session in
+an optional `SERVICE_SUBNET` frame (§5.2); the client takes it from no
+other source. Full-tunnel routing may already cover it;
 split-tunnel deployments must install explicit routes. Existing
 AUTH_RESULT lease/prefix and DNS fields are not a service-prefix
-announcement; do not repurpose them. No new consumer wire frames
-are needed. Validate overlaps and route precedence, including on
-reconnect. An enabled service namespace must not intentionally route
+announcement; do not repurpose them. Validate overlaps and route
+precedence, including on reconnect. An enabled service namespace must not intentionally route
 outside ARC; tunnel-loss behavior must not be described as a
 system-wide kill switch unless one is implemented.
 
@@ -338,8 +338,8 @@ subnet is configured even if ordinary splitting is off. Select by
 destination at flow creation, retain the selection for its lifetime,
 and reuse the existing STREAM_OPEN(addr:port), reliability and bridge
 implementation. Non-service destinations retain their current behavior.
-This is an explicit service-mode configuration, not a change to the
-default for ordinary traffic. All service TCP inherits §11.3's
+This is an explicit service mode, enabled by the relay's announcement, not a
+change to the default for ordinary traffic. All service TCP inherits §11.3's
 stream transport even on healthy links: primary-path scheduling,
 no stream redundancy or FEC, and delay-based rate control which
 can yield to competing loss-based TCP with a standing queue. Bulk
@@ -362,8 +362,8 @@ the existing packet-tunnel netstack is used, not a local network
 listener/proxy inside the extension (see Apple's
 [TN3120](https://developer.apple.com/documentation/Technotes/tn3120-expected-use-cases-for-network-extension-packet-tunnel-providers)).
 Validate real macOS/iOS route, DNS, packet-path and sleep/reconnect
-behavior as part of platform rollout. Existing clients without the
-service-subnet configuration/forced-split rule are not promised
+behavior as part of platform rollout. Existing clients, which ignore
+the announcement and have no forced-split rule, are not promised
 transparent service access; an existing always-split client may
 work if configured routing and stream support suffice. There is
 no new local proxy or application SDK requirement.
@@ -378,7 +378,7 @@ arc-relay services grant engineering/desktop --device engineering/laptop
 # Desktop: local opt-in, using the authenticated ARC runtime
 arc expose tcp 127.0.0.1:22 --name engineering/desktop
 
-# Consumer (with service-subnet configuration and DNS)
+# Consumer (subnet announced by the relay; DNS from phase 3)
 ssh experiment@desktop.engineering.arc.internal
 curl https://mailbox.engineering.arc.internal
 ```
@@ -412,7 +412,7 @@ their meanings; services-only is explicit opt-in, not an implicit
 change to -no-split-tcp. Diagnostics negotiation remains independent.
 Configure consumers of services-only relays with ordinary splitting
 off; old clients that split arbitrary destinations may receive resets.
-No new capability bit or change to the wire protocol is needed.
+Services-only needs no capability bit of its own.
 
 In the relay PollIP path, deny raw IP packets destined for the entire
 service subnet before ordinary gateway/TUN/host forwarding, except
@@ -431,19 +431,60 @@ bind to loopback or enforce its own host/application access policy.
 
 **Phase 2 contract (implemented).**
 
+Announcement (wire):
+- A relay with a usable subnet and streams sets `AUTH_RESULT` features
+  bit 6 (`SERVICES`) and sends `SERVICE_SUBNET` (`0x83`, 5 bytes: IPv4
+  network address and prefix length, no host bits) in the same flight.
+  `AUTH_RESULT` keeps its fixed length. Both frames are reliable and
+  repeated with every answer to a duplicate `AUTH` and every refresh, so
+  loss, duplication and reordering are tolerated.
+- Bit 6 is meaningful only with bit 2 (`STREAMS`). A client seeing bit 6
+  without bit 2 ignores it, and a relay never sends it so.
+- With bit 6, the client does not consider the session established
+  until it has both frames, in either order, and keeps the first
+  `SERVICE_SUBNET` of the session. Without bit 6, the session has no
+  service subnet and any `SERVICE_SUBNET` is ignored.
+- The subnet is fixed for the session. When the relay's subnet changes
+  (or services become disabled or enabled), the relay closes every
+  session whose announced subnet differs, and the clients reconnect and
+  learn the new one. Until a session is closed, its old subnet is still
+  denied raw IP and ordinary dials, so a stale destination never falls
+  through to egress.
+- Old clients ignore the frame (`0x80`–`0xFF` are ignorable) and get
+  ordinary connectivity. New clients of old relays see no bit 6 and do
+  the same. No version change.
+
+Validation:
+- The whole subnet must lie within 10/8, 172.16/12, 192.168/16 or
+  100.64/10. The registry refuses anything else, and an already-stored
+  subnet outside them disables services until it changes.
+- The client checks the announcement again: a masked IPv4 private
+  prefix, disjoint from the leased tunnel network, the relay's address
+  and every carrier endpoint, including those resolved later. Refusing
+  it leaves the session up without services and logs a warning; the
+  subnet's packets are then sent as ordinary traffic, which the relay
+  drops.
+- A route for the subnet is installed only if it would not replace or
+  shadow a route on another interface. On Linux, any overlapping
+  non-default route refuses it. On macOS, an existing route for the
+  exact prefix refuses it; more-specific routes are not detected yet.
+  A refused route leaves services unreachable rather than rerouting
+  local traffic.
+
 Client:
-- `arc-client -service-subnet PREFIX` and libarc's `service_subnet` take
-  the subnet from the operator, like the relay key. Overlapping the
-  relay's address is refused at startup. Overlapping the leased tunnel
-  network is refused on every session, and refusing it ends the run.
-- The subnet is routed through the tunnel. libarc repeats it in the
-  `network` event for the host app to route.
-- The userspace stack starts when a subnet is configured, even with
+- There is no client option for the subnet: `arc-client -service-subnet`
+  and libarc's `service_subnet` input are gone. The subnet comes from the
+  session, and libarc reports it in the `network` event for the host app
+  to route; the host replaces or removes the previous route on every
+  event.
+- The userspace stack starts when a subnet is announced, even with
   splitting off. A new TCP connection to the subnet is always split, and
   is selected by destination when its SYN is seen.
 - Every other packet to the subnet is dropped, never sent: non-TCP,
   fragments, packets of unknown flows, and anything while the relay
-  offers no streams. A relay without streams is logged.
+  offers no streams.
+- When a session ends, its split flows into the subnet are discarded,
+  so a reconnect never resumes them against a new subnet.
 
 Relay:
 - An open to the gateway's current subnet is intercepted before the
@@ -509,18 +550,19 @@ ordinary and diagnostics streams.
   cap with ordinary streams can still crowd them out.
 
 Carrier endpoints: a TLS or front endpoint that resolves into the
-service subnet is never dialed, at startup or on a later lookup, since
-the subnet is routed into the tunnel. An endpoint that resolves only
-there stops the client at startup, or fails that connection attempt.
-Real-platform route validation must confirm this.
+announced subnet is never dialed on a later lookup, since the subnet is
+routed into the tunnel; an announcement containing an endpoint already
+resolved is refused. An endpoint that resolves only there fails that
+connection attempt. Real-platform route validation must confirm this.
 
 Ordinary connections follow `-split-tcp` alone. A service subnet runs
 the userspace stack even with splitting off, and then splits nothing
 else.
 
-Remaining for phase 2:
+Remaining for phase 2 (rollout gates):
 - the throughput and latency benchmark against plain tunneled TCP;
-- validating Apple and other platform routes, and sleep or reconnect.
+- validating Apple and other platform routes, including detecting
+  more-specific routes on macOS, and sleep or reconnect.
 
 ### 5.3 DNS and discovery
 
@@ -769,11 +811,12 @@ commands or message contents by default.
    endpoint retirement, lifetime subnet capacity, validation, ACLs,
    revocation and CLI; no public listeners or application-specific
    accounts records.
-2. **Relay-local private ingress.** Configure trusted service routes
-   and force splitting for the subnet in arc-client/libarc. Intercept
+2. **Relay-local private ingress.** The relay announces the subnet
+   per session (`SERVICE_SUBNET`, features bit 6); arc-client/libarc
+   route it and force splitting for it. Intercept
    existing STREAM_OPEN on the relay and deny raw IP before forwarding.
    Add explicit services-only stream admission independently of
-   ordinary split-TCP egress. No new consumer-side wire protocol or
+   ordinary split-TCP egress. No named-open protocol or
    relay-side TCP stack. Demonstrate an independent HTTP/mailbox
    upstream by literal IP without broad RelayAccess; validate
    supported client platforms, shared stream-cap contention and
@@ -844,7 +887,7 @@ introducing dependencies in ARC core.
 ## 12. Open decisions and spec integration
 
 Phase 2 must review forced-split client flow selection, trusted
-subnet/routes, raw IP denial and failure behavior. Phase 3 must
+subnet announcement and routes, raw IP denial and failure behavior. Phase 3 must
 settle dedicated resolver placement, session-bound UDP/TCP ingress
 and scoped caching. Phase 4 must
 settle provider frame/ID namespace and backward-compatible flow
@@ -856,6 +899,8 @@ needed to resolve any of these.
 Amend ARC/1 §11.3 and §17.2–17.3 for configured forced splitting,
 virtual-subnet interception, stream admission policy, routing and
 private DNS; document named service semantics in §18 if useful.
-Amend §10/§11.3 and wire-registry.md only for the negotiated provider
-extension, with fixtures and compatibility review. This draft
-changes no existing wire behavior.
+Phase 2 adds the `SERVICE_SUBNET` extension frame and features bit 6
+(ARC/1 §11.5, wire-registry.md, fixtures). Amend §10/§11.3 and
+wire-registry.md otherwise only for the negotiated provider
+extension, with fixtures and compatibility review. Neither changes
+existing wire behavior.

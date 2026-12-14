@@ -7,10 +7,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/carrier/udp"
 	"github.com/laneshetron/arc/internal/crypto"
 	"github.com/laneshetron/arc/internal/engine"
@@ -263,24 +263,31 @@ func TestRunCanceledBeforeStartSendsNothing(t *testing.T) {
 	}
 }
 
-// TestRunReportsServiceSubnet: a configured service subnet reaches
-// OnNetwork to be routed; one overlapping the leased tunnel network ends
-// the run.
+// TestRunReportsServiceSubnet: the service subnet the relay announces
+// reaches OnNetwork to be routed; a relay with none announces none.
 func TestRunReportsServiceSubnet(t *testing.T) {
-	for _, tc := range []struct {
-		subnet string
-		ok     bool
-	}{{"10.78.0.0/24", true}, {"10.77.0.0/16", false}} {
-		t.Run(tc.subnet, func(t *testing.T) {
+	for _, subnet := range []string{"10.78.0.0/24", ""} {
+		t.Run(subnet, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			quiet := slog.New(slog.DiscardHandler)
 			relayKey, _ := crypto.GenerateStaticKey(nil)
-			gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1300,
-				Tokens: [][]byte{[]byte("secret")}})
+			gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1300})
 			if err != nil {
 				t.Fatal(err)
 			}
+			st := &accounts.State{}
+			accounts.AddAccount(st, "ops", false, 0)
+			_, token, err := accounts.AddToken(st, "ops", "laptop", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if subnet != "" {
+				if _, err := accounts.SetServiceSubnet(st, subnet); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gw.Apply(st)
 			relayConn, err := udp.Listen(netip.MustParseAddrPort("127.0.0.1:0"), udp.Options{})
 			if err != nil {
 				t.Fatal(err)
@@ -300,34 +307,26 @@ func TestRunReportsServiceSubnet(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				done <- Run(ctx, Config{
-					Relay: relayConn.LocalAddr(), RelayKey: pin, Token: []byte("secret"), Static: clientKey, Logger: quiet,
-					ServiceSubnet: netip.MustParsePrefix(tc.subnet),
-					OnNetwork:     func(n Network) error { networks <- n; return nil },
+					Relay: relayConn.LocalAddr(), RelayKey: pin, Token: []byte(token), Static: clientKey, Logger: quiet,
+					OnNetwork: func(n Network) error { networks <- n; return nil },
 				}, clientDev)
 			}()
 			select {
 			case n := <-networks:
-				if !tc.ok {
-					t.Fatalf("an overlapping service subnet was applied: %+v", n)
+				want := netip.Prefix{}
+				if subnet != "" {
+					want = netip.MustParsePrefix(subnet)
 				}
-				if n.ServiceSubnet != netip.MustParsePrefix(tc.subnet) {
-					t.Errorf("service subnet %v", n.ServiceSubnet)
+				if n.ServiceSubnet != want {
+					t.Errorf("service subnet %v, want %v", n.ServiceSubnet, want)
 				}
 				cancel()
 				<-done
 			case err := <-done:
-				if tc.ok || err == nil || !strings.Contains(err.Error(), "overlaps") {
-					t.Errorf("Run: %v", err)
-				}
+				t.Fatalf("Run: %v", err)
 			case <-ctx.Done():
-				t.Fatal("neither a network nor an error")
+				t.Fatal("no network")
 			}
 		})
-	}
-	if err := CheckServiceSubnet(netip.MustParsePrefix("192.0.2.0/24"), netip.MustParseAddr("192.0.2.1")); err == nil {
-		t.Error("a service subnet holding the relay passed")
-	}
-	if err := CheckServiceSubnet(netip.MustParsePrefix("fd00::/64"), netip.MustParseAddr("192.0.2.1")); err == nil {
-		t.Error("an IPv6 service subnet passed")
 	}
 }
