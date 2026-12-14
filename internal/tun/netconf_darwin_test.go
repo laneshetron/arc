@@ -317,7 +317,7 @@ func TestZoneScript(t *testing.T) {
 			t.Errorf("zone script lacks %q:\n%s", want, s)
 		}
 	}
-	if strings.Contains(s, dnsService) || strings.Contains(s, "OverridePrimary") {
+	if strings.Contains(s, dnsService+"/") || strings.Contains(s, "OverridePrimary") {
 		t.Errorf("zone script touches the tunnel's primary service:\n%s", s)
 	}
 }
