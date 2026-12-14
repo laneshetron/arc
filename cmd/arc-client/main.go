@@ -289,12 +289,14 @@ func run(args []string, console io.Writer) error {
 		}
 		// The relay's service subnet replaces the previous session's, if
 		// any. One overlapping a route of the host's (a LAN, another VPN)
-		// is left unrouted rather than taking that route over.
+		// is left unrouted rather than taking that route over, and the
+		// client then turns services off for the session (refused).
+		var refused error
 		if err := dev.SetServiceRoute(n.ServiceSubnet); err != nil {
-			log.Warn("not routing the relay's service subnet; its services are unreachable from here", "service_subnet", n.ServiceSubnet, "err", err)
 			if err := dev.SetServiceRoute(netip.Prefix{}); err != nil {
 				return err
 			}
+			refused = fmt.Errorf("%w: %v", client.ErrServiceSubnetRefused, err)
 		}
 		if *fullTunnel && cleanup == nil {
 			if cleanup, err = dev.FullTunnel(uint32(*mark), *table); err != nil {
@@ -312,7 +314,7 @@ func run(args []string, console io.Writer) error {
 		} else if !resolver.IsUnspecified() {
 			log.Info("relay offers a resolver; configure split-tunnel DNS with your resolver manager", "dns", resolver)
 		}
-		return nil
+		return refused
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

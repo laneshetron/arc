@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -266,8 +267,12 @@ func TestRunCanceledBeforeStartSendsNothing(t *testing.T) {
 // TestRunReportsServiceSubnet: the service subnet the relay announces
 // reaches OnNetwork to be routed; a relay with none announces none.
 func TestRunReportsServiceSubnet(t *testing.T) {
-	for _, subnet := range []string{"10.78.0.0/24", ""} {
-		t.Run(subnet, func(t *testing.T) {
+	for _, tc := range []struct {
+		subnet string
+		refuse bool // OnNetwork leaves the subnet unrouted
+	}{{"10.78.0.0/24", false}, {"", false}, {"10.78.0.0/24", true}} {
+		subnet := tc.subnet
+		t.Run(fmt.Sprintf("%s refuse=%v", subnet, tc.refuse), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			quiet := slog.New(slog.DiscardHandler)
@@ -308,7 +313,13 @@ func TestRunReportsServiceSubnet(t *testing.T) {
 			go func() {
 				done <- Run(ctx, Config{
 					Relay: relayConn.LocalAddr(), RelayKey: pin, Token: []byte(token), Static: clientKey, Logger: quiet,
-					OnNetwork: func(n Network) error { networks <- n; return nil },
+					OnNetwork: func(n Network) error {
+						networks <- n
+						if tc.refuse && n.ServiceSubnet.IsValid() {
+							return fmt.Errorf("%w: overlaps a host route", ErrServiceSubnetRefused)
+						}
+						return nil
+					},
 				}, clientDev)
 			}()
 			select {
@@ -319,6 +330,16 @@ func TestRunReportsServiceSubnet(t *testing.T) {
 				}
 				if n.ServiceSubnet != want {
 					t.Errorf("service subnet %v, want %v", n.ServiceSubnet, want)
+				}
+				if tc.refuse {
+					// Not a failure: the session stays up, unreconnected.
+					select {
+					case err := <-done:
+						t.Fatalf("Run ended on a refused route: %v", err)
+					case n := <-networks:
+						t.Fatalf("the session was set up again: %+v", n)
+					case <-time.After(time.Second):
+					}
 				}
 				cancel()
 				<-done

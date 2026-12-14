@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -154,7 +155,52 @@ func TestServiceGuard(t *testing.T) {
 	if err := g.accept(netip.Prefix{}); err != nil || g.routed().IsValid() {
 		t.Errorf("no subnet: %v, routed %v", err, g.routed())
 	}
-	if (*serviceGuard)(nil).routed().IsValid() {
+	if (*serviceGuard)(nil).routed().IsValid() || (*serviceGuard)(nil).claimer() != nil {
 		t.Error("a nil guard routes a subnet")
+	}
+}
+
+// TestServiceGuardLateEndpoint: a stream endpoint resolved only when the
+// carrier connects (the startup lookup failed) is claimed before it is
+// dialed, so a subnet announced afterwards that holds it is refused; and
+// once a subnet is accepted, an endpoint in it is refused instead.
+func TestServiceGuardLateEndpoint(t *testing.T) {
+	g := &serviceGuard{}
+	if err := g.claim(netip.MustParseAddr("10.78.0.9")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.accept(netip.MustParsePrefix("10.78.0.0/16")); err == nil {
+		t.Fatal("accepted a subnet holding an endpoint claimed later")
+	}
+	if err := g.accept(netip.MustParsePrefix("10.79.0.0/16")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.claim(netip.MustParseAddr("::ffff:10.79.1.2")); err == nil {
+		t.Fatal("claimed an endpoint in the accepted subnet")
+	}
+	if err := g.accept(netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.claim(netip.MustParseAddr("10.79.1.2")); err != nil {
+		t.Fatalf("no subnet: %v", err)
+	}
+}
+
+// TestServiceGuardRace: claims and acceptances racing never leave an
+// accepted subnet holding a claimed endpoint.
+func TestServiceGuardRace(t *testing.T) {
+	subnet := netip.MustParsePrefix("10.78.0.0/16")
+	for i := range 200 {
+		g := &serviceGuard{}
+		ep := netip.AddrFrom4([4]byte{10, 78, byte(i), 9})
+		var claimErr, acceptErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); claimErr = g.claim(ep) }()
+		go func() { defer wg.Done(); acceptErr = g.accept(subnet) }()
+		wg.Wait()
+		if (claimErr == nil) == (acceptErr == nil) {
+			t.Fatalf("claim %v, accept %v: exactly one must win", claimErr, acceptErr)
+		}
 	}
 }
