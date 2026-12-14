@@ -41,9 +41,16 @@ type Config struct {
 	// OnNetwork applies the network the relay assigned: the platform's
 	// address, MTU, routes and DNS. It runs each time a session becomes
 	// active, since a reconnect may lease a different address. An error
-	// ends the session.
+	// ends the session, except one wrapping ErrServiceSubnetRefused: the
+	// rest of the network is applied but Network.ServiceSubnet was not
+	// routed (it would replace or shadow a route of the host's), and the
+	// session continues without services.
 	OnNetwork func(Network) error
 }
+
+// ErrServiceSubnetRefused, wrapped in an OnNetwork error, says the
+// service subnet was left unrouted and services are to be turned off.
+var ErrServiceSubnetRefused = engine.ErrServiceSubnetRefused
 
 // Network is what the relay assigned this client for the tunnel.
 type Network struct {
@@ -117,20 +124,42 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 // serviceGuard keeps the service subnet a relay announces apart from
 // the carriers' own endpoints: a subnet holding one is refused, since
 // routing it into the tunnel would route the carrier through itself,
-// and stream carriers never dial into the subnet routed now.
+// and stream carriers never dial into the subnet accepted now. One lock
+// orders the two: an endpoint claimed before a subnet is accepted makes
+// the subnet refused, and one claimed after is refused itself.
 type serviceGuard struct {
 	mu        sync.Mutex
-	endpoints []netip.Addr // resolved stream endpoints
-	subnet    netip.Prefix // routed into the tunnel now
+	endpoints map[netip.Addr]struct{} // stream endpoints resolved or dialed
+	subnet    netip.Prefix            // accepted, and routed unless refused later
 }
 
-// add records resolved stream endpoints.
+// add records stream endpoints resolved at startup.
 func (g *serviceGuard) add(eps []netip.AddrPort) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, ep := range eps {
-		g.endpoints = append(g.endpoints, ep.Addr().Unmap())
+		g.addLocked(ep.Addr().Unmap())
 	}
+}
+
+func (g *serviceGuard) addLocked(a netip.Addr) {
+	if g.endpoints == nil {
+		g.endpoints = map[netip.Addr]struct{}{}
+	}
+	g.endpoints[a] = struct{}{}
+}
+
+// claim is a stream carrier's Claim: it refuses an endpoint in the
+// subnet accepted now, and otherwise records it before it is dialed.
+func (g *serviceGuard) claim(a netip.Addr) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	a = a.Unmap()
+	if g.subnet.IsValid() && g.subnet.Contains(a) {
+		return fmt.Errorf("%v is in the service subnet %v, routed into the tunnel", a, g.subnet)
+	}
+	g.addLocked(a)
+	return nil
 }
 
 // accept takes the subnet a session was announced (engine
@@ -139,13 +168,23 @@ func (g *serviceGuard) add(eps []netip.AddrPort) {
 func (g *serviceGuard) accept(p netip.Prefix) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, a := range g.endpoints {
-		if p.IsValid() && p.Contains(a) {
-			return fmt.Errorf("%v contains the relay's stream endpoint %v", p, a)
+	if p.IsValid() {
+		for a := range g.endpoints {
+			if p.Contains(a) {
+				return fmt.Errorf("%v contains the relay's stream endpoint %v", p, a)
+			}
 		}
 	}
 	g.subnet = p
 	return nil
+}
+
+// claimer is the guard's claim, or nil for no guard.
+func (g *serviceGuard) claimer() func(netip.Addr) error {
+	if g == nil {
+		return nil
+	}
+	return g.claim
 }
 
 // routed is the subnet routed into the tunnel now, or the zero prefix.

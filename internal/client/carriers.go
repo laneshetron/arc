@@ -173,7 +173,7 @@ func OpenCarriers(ctx context.Context, log *slog.Logger, o CarrierOptions) ([]en
 			}
 			name += "/" + sc.kind
 			conn := stream.Dial(stream.ClientOptions{
-				Addr: sc.addr, Endpoints: endpoints, TLS: tlsConfig, Peer: o.Relay, Avoid: o.guard.routed,
+				Addr: sc.addr, Endpoints: endpoints, TLS: tlsConfig, Peer: o.Relay, Claim: o.guard.claimer(),
 				Camouflage: camo, Front: sc.front, RotateBytes: o.RotateBytes,
 				Sockopt: sockopt.Options{Mark: sockOpts.Mark, Device: iface},
 				OnState: func(err error) {

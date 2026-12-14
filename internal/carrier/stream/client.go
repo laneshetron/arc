@@ -39,11 +39,13 @@ type ClientOptions struct {
 	// at startup (DNS not up yet) delays the carrier instead of stopping
 	// the client.
 	Endpoints []netip.AddrPort
-	// Avoid, if set, returns a prefix routed into the tunnel (the
-	// service subnet the relay announced), or the zero prefix: endpoints
-	// in it are never dialed, and an attempt with only those fails.
-	// It is read at each attempt, since the prefix may change.
-	Avoid func() netip.Prefix
+	// Claim, if set, is asked before each endpoint is dialed, whether it
+	// came from Endpoints or a later lookup. An error means the endpoint
+	// is routed into the tunnel (the service subnet the relay announced)
+	// and must not be dialed; the next one is tried, and an attempt with
+	// none left fails. A nil return records the endpoint, so that a
+	// subnet holding it is refused from then on (client.serviceGuard).
+	Claim func(netip.Addr) error
 	// TLS verifies the relay's certificate (ServerName, RootCAs). The
 	// carrier requires TLS 1.3 and ALPN "arc/1", unless Camouflage is
 	// set: then the outer handshake is cover and the ARC session
@@ -514,19 +516,12 @@ func (c *Client) dialTLS(ctx context.Context) (net.Conn, *trackingConn, netip.Ad
 		}
 		c.endpoints = eps
 	}
-	var routed netip.Prefix
-	if c.opts.Avoid != nil {
-		routed = c.opts.Avoid()
-	}
-	usable := avoid(c.endpoints, routed)
-	if len(usable) == 0 {
-		err := fmt.Errorf("%s resolves only into %v, which is routed into the tunnel", c.opts.Addr, routed)
+	dest, err := c.nextDest()
+	if err != nil {
 		return nil, nil, netip.AddrPort{}, "", classifyConnect(err)
 	}
 	// The TLS server name still comes from Addr (see handshakeTLS).
-	dest := usable[c.nextEndpoint%len(usable)]
 	addr := dest.String()
-	c.nextEndpoint = (c.nextEndpoint + 1) % len(usable)
 	tcp, err := (&net.Dialer{
 		Control:   sockopt.Control(c.opts.Sockopt),
 		KeepAlive: 15 * time.Second,
@@ -660,16 +655,24 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// avoid is eps without the endpoints in p.
-func avoid(eps []netip.AddrPort, p netip.Prefix) []netip.AddrPort {
-	if !p.IsValid() {
-		return eps
-	}
-	var kept []netip.AddrPort
-	for _, ep := range eps {
-		if !p.Contains(ep.Addr().Unmap()) {
-			kept = append(kept, ep)
+// nextDest picks the endpoint to dial, rotating through c.endpoints and
+// skipping those Claim refuses.
+func (c *Client) nextDest() (netip.AddrPort, error) {
+	var refused error
+	for range c.endpoints {
+		ep := c.endpoints[c.nextEndpoint%len(c.endpoints)]
+		c.nextEndpoint = (c.nextEndpoint + 1) % len(c.endpoints)
+		if c.opts.Claim == nil {
+			return ep, nil
 		}
+		err := c.opts.Claim(ep.Addr().Unmap())
+		if err == nil {
+			return ep, nil
+		}
+		refused = err
 	}
-	return kept
+	if refused == nil {
+		return netip.AddrPort{}, fmt.Errorf("%s has no endpoints", c.opts.Addr)
+	}
+	return netip.AddrPort{}, fmt.Errorf("%s has no endpoint outside the tunnel: %w", c.opts.Addr, refused)
 }

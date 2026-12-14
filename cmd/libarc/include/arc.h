@@ -16,6 +16,14 @@
 
 #include <stdint.h>
 
+/*
+ * Returned for a "network" event with a service_subnet the host applied
+ * everything else of, but would not route (it overlaps a route the host
+ * keeps): the tunnel continues, with the relay's services turned off for
+ * the session.
+ */
+#define ARC_SERVICE_SUBNET_REFUSED 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,13 +38,15 @@ extern "C" {
  *              dns is "" when the relay offers no resolver. When the
  *              relay announces a service subnet for the session, it is
  *              given as "service_subnet":"10.78.0.0/16": route it
- *              through the tunnel too, without replacing a route that
- *              already covers it. Each event replaces the last, so
- *              remove a previous session's subnet route when it is
- *              absent or different. Return 0 once
- *              the settings are applied, or nonzero to end the tunnel; the
- *              tunnel waits for the return, and carries no traffic until
- *              then.
+ *              through the tunnel too, unless that would replace or
+ *              shadow a route of the host's (one covering it, inside it
+ *              or equal to it); then leave it unrouted and return
+ *              ARC_SERVICE_SUBNET_REFUSED. Each event replaces the last,
+ *              so remove a previous session's subnet route when it is
+ *              absent or different. Return 0 once the settings are
+ *              applied, or any other nonzero value to end the tunnel;
+ *              the tunnel waits for the return, and carries no traffic
+ *              until then.
  *   "log"      A log record: {"event":"log","time":...,"level":"INFO",
  *              "msg":..., plus the record's own members}. The return
  *              value is ignored.

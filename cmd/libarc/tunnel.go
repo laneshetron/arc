@@ -164,6 +164,9 @@ func (e *emitter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// serviceSubnetRefused is arc.h's ARC_SERVICE_SUBNET_REFUSED.
+const serviceSubnetRefused = 2
+
 type networkEvent struct {
 	Event   string `json:"event"`
 	Address string `json:"address"`
@@ -267,7 +270,10 @@ func (t *tunnel) run(ctx context.Context, cfg config, cc client.Config, level sl
 		if n.ServiceSubnet.IsValid() {
 			ev.ServiceSubnet = n.ServiceSubnet.String()
 		}
-		if rc := events.emitJSON(ev); rc != 0 {
+		switch rc := events.emitJSON(ev); {
+		case rc == serviceSubnetRefused && ev.ServiceSubnet != "":
+			return fmt.Errorf("%w by the app", client.ErrServiceSubnetRefused)
+		case rc != 0:
 			return fmt.Errorf("the app failed to apply the network settings (code %d)", rc)
 		}
 		return nil

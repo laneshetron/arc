@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/carrier/udp"
 	"github.com/laneshetron/arc/internal/crypto"
 	"github.com/laneshetron/arc/internal/engine"
@@ -248,6 +250,86 @@ func TestTunnelAppRejectsNetwork(t *testing.T) {
 	}
 	if !dev.isClosed() {
 		t.Error("device still open after the tunnel ended")
+	}
+}
+
+// startServiceRelay runs a relay authenticating from an accounts state
+// with service subnet 10.78.0.0/24, returning a token of it too.
+func startServiceRelay(t *testing.T) (netip.AddrPort, []byte, string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	key, _ := crypto.GenerateStaticKey(nil)
+	gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &accounts.State{}
+	accounts.AddAccount(st, "ops", false, 0)
+	_, token, err := accounts.AddToken(st, "ops", "laptop", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := accounts.SetServiceSubnet(st, "10.78.0.0/24"); err != nil {
+		t.Fatal(err)
+	}
+	gw.Apply(st)
+	conn, err := udp.Listen(netip.MustParseAddrPort("127.0.0.1:0"), udp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	dev := newChanDevice()
+	t.Cleanup(func() { dev.Close() })
+	go engine.RunRelay(ctx, engine.RelayConfig{
+		Session: session.RelayConfig{Static: key}, Conn: conn, TUN: dev, Gateway: gw,
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	return conn.LocalAddr(), key.Public, string(token)
+}
+
+// TestTunnelAppRefusesServiceSubnet: answering a network event that
+// names a service subnet with ARC_SERVICE_SUBNET_REFUSED keeps the tunnel
+// up, with services off; the same code for an event naming none is an
+// ordinary failure.
+func TestTunnelAppRefusesServiceSubnet(t *testing.T) {
+	relay, relayKey, token := startServiceRelay(t)
+	rec := newRecorder(serviceSubnetRefused)
+	dev := newChanDevice()
+	tn, err := start(configFor(t, relay, relayKey, map[string]any{"token": token, "log_level": "debug"}), dev, rec.fn(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn.begin()
+	if ev := rec.waitFor(t, "network"); ev["service_subnet"] != "10.78.0.0/24" {
+		t.Fatalf("network event %v, want service_subnet 10.78.0.0/24", ev)
+	}
+	time.Sleep(500 * time.Millisecond)
+	warned := false
+	for _, ev := range rec.snapshot() {
+		if ev["event"] == "stopped" {
+			t.Fatalf("the tunnel stopped: %v", ev)
+		}
+		if ev["event"] == "log" && ev["msg"] == "refusing the relay's service subnet; services are unreachable" {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Error("no warning that services are off")
+	}
+	tn.stop()
+
+	relay2, _, relayKey2 := startRelay(t)
+	rec = newRecorder(serviceSubnetRefused)
+	dev = newChanDevice()
+	tn, err = start(configFor(t, relay2, relayKey2, nil), dev, rec.fn(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn.begin()
+	defer tn.stop()
+	if ev := rec.waitFor(t, "stopped"); !strings.Contains(fmt.Sprint(ev["error"]), "code 2") {
+		t.Errorf("stopped event %v, want an error naming code 2", ev)
 	}
 }
 

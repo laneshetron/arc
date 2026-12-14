@@ -379,12 +379,16 @@ func (g *Gateway) AuthorizeSession(credential, clientStatic []byte, prior *wire.
 	if g.cfg.Gate != nil && !g.cfg.Gate() {
 		return session.Authorization{}, ErrNotServing
 	}
+	var a session.Authorization
+	var err error
 	if invite.IsEnrollment(credential) {
-		return g.enrollLocked(credential, clientStatic, prior)
+		a, err = g.enrollLocked(credential, clientStatic, prior)
+	} else {
+		a.Result, err = g.authorizeLocked(credential, clientStatic, prior)
 	}
-	r, err := g.authorizeLocked(credential, clientStatic, prior)
-	a := session.Authorization{Result: r}
-	if prior == nil {
+	// A new session, however it authenticated, is announced the subnet
+	// under the same lock; a refresh keeps the one it was announced.
+	if err == nil && a.Result.Status == 0 && prior == nil {
 		a.ServiceSubnet = g.announcedLocked()
 	}
 	return a, err

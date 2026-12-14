@@ -176,12 +176,20 @@ destination: default
 	}
 }
 
+// fakeRouteTable makes routeTable return table.
+func fakeRouteTable(t *testing.T, table string) {
+	saved := routeTable
+	routeTable = func() ([]byte, error) { return []byte(table), nil }
+	t.Cleanup(func() { routeTable = saved })
+}
+
 // TestServiceRoute: the service subnet's route replaces the previous
-// subnet's, and never a route of the host's to the same prefix.
+// session's, and the zero prefix removes it.
 func TestServiceRoute(t *testing.T) {
 	calls := fakeCommands(t, nil)
+	fakeRouteTable(t, netstatSample)
 	d := &Device{name: "utun7"}
-	for _, p := range []string{"10.78.0.0/16", "10.78.0.0/16", "10.79.0.0/16"} {
+	for _, p := range []string{"172.21.0.0/16", "172.21.0.0/16", "100.64.0.0/16"} {
 		if err := d.SetServiceRoute(netip.MustParsePrefix(p)); err != nil {
 			t.Fatal(err)
 		}
@@ -190,23 +198,44 @@ func TestServiceRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"route -n add -inet -net 10.78.0.0/16 -interface utun7",
-		"route -n delete -inet -net 10.78.0.0/16 -interface utun7",
-		"route -n add -inet -net 10.79.0.0/16 -interface utun7",
-		"route -n delete -inet -net 10.79.0.0/16 -interface utun7",
+		"route -n add -inet -net 172.21.0.0/16 -interface utun7",
+		"route -n delete -inet -net 172.21.0.0/16 -interface utun7",
+		"route -n add -inet -net 100.64.0.0/16 -interface utun7",
+		"route -n delete -inet -net 100.64.0.0/16 -interface utun7",
 	}
 	if !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("commands:\n%s", strings.Join(*calls, "\n"))
 	}
+}
 
+// TestServiceRouteOverlap: a subnet overlapping a route through another
+// interface, covering it, inside it or equal to it, is refused without
+// touching the routing table, and nothing is recorded as routed.
+func TestServiceRouteOverlap(t *testing.T) {
+	calls := fakeCommands(t, nil)
+	fakeRouteTable(t, netstatSample)
+	for _, p := range []string{"10.78.0.0/16", "172.20.0.0/16", "192.168.1.0/24", "192.168.1.0/30"} {
+		d := &Device{name: "utun7"}
+		if err := d.SetServiceRoute(netip.MustParsePrefix(p)); err == nil || !strings.Contains(err.Error(), "overlaps") {
+			t.Errorf("%s: %v", p, err)
+		}
+		if d.service.IsValid() {
+			t.Errorf("%s: recorded %v as routed", p, d.service)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("commands:\n%s", strings.Join(*calls, "\n"))
+	}
+
+	// An exact route added since the table was read is not replaced.
 	calls = fakeCommands(t, func(cmd string) error {
 		if strings.Contains(cmd, " add ") {
 			return errors.New("route: writing to routing socket: File exists")
 		}
 		return nil
 	})
-	d = &Device{name: "utun7"}
-	if err := d.SetServiceRoute(netip.MustParsePrefix("192.168.1.0/24")); err == nil {
+	d := &Device{name: "utun7"}
+	if err := d.SetServiceRoute(netip.MustParsePrefix("172.21.0.0/16")); err == nil {
 		t.Fatal("replaced the host's route")
 	}
 	for _, c := range *calls {
@@ -216,5 +245,50 @@ func TestServiceRoute(t *testing.T) {
 	}
 	if d.service.IsValid() {
 		t.Errorf("recorded %v as routed", d.service)
+	}
+}
+
+// TestServiceRouteRemovalFails: a route that could not be removed stays
+// recorded and is removed on the next call, including one for a session
+// with no subnet; a route already gone counts as removed.
+func TestServiceRouteRemovalFails(t *testing.T) {
+	fakeRouteTable(t, netstatSample)
+	failing := true
+	calls := fakeCommands(t, func(cmd string) error {
+		if failing && strings.Contains(cmd, " delete ") {
+			return errors.New("route: writing to routing socket: Operation not permitted")
+		}
+		return nil
+	})
+	d := &Device{name: "utun7"}
+	if err := d.SetServiceRoute(netip.MustParsePrefix("172.21.0.0/16")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetServiceRoute(netip.MustParsePrefix("100.64.0.0/16")); err == nil {
+		t.Fatal("a failed removal was not reported")
+	}
+	if d.service != netip.MustParsePrefix("172.21.0.0/16") {
+		t.Fatalf("tracking %v after a failed removal", d.service)
+	}
+	if err := d.SetServiceRoute(netip.Prefix{}); err == nil {
+		t.Fatal("a failed removal was not reported")
+	}
+	failing = false
+	if err := d.SetServiceRoute(netip.Prefix{}); err != nil || d.service.IsValid() {
+		t.Fatalf("retry: %v, tracking %v", err, d.service)
+	}
+	if n := strings.Count(strings.Join(*calls, "\n"), "delete -inet -net 172.21.0.0/16"); n != 3 {
+		t.Errorf("%d removals, want 3:\n%s", n, strings.Join(*calls, "\n"))
+	}
+
+	calls = fakeCommands(t, func(cmd string) error {
+		if strings.Contains(cmd, " delete ") {
+			return errors.New("route: writing to routing socket: not in table")
+		}
+		return nil
+	})
+	d = &Device{name: "utun7", service: netip.MustParsePrefix("172.21.0.0/16")}
+	if err := d.SetServiceRoute(netip.Prefix{}); err != nil || d.service.IsValid() {
+		t.Fatalf("route already gone: %v, tracking %v", err, d.service)
 	}
 }
