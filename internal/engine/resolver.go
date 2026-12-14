@@ -61,6 +61,9 @@ type resolverGateway interface {
 	// lease live and bound to it (Gateway.AllowResolver).
 	AllowResolver(s *session.RelaySession) bool
 	ResolveService(s *session.RelaySession, canonical string) (*accounts.Service, error)
+	// ResolveDevice returns the tunnel addresses of the device of s's
+	// account with host name name, if any (Gateway.ResolveDevice).
+	ResolveDevice(s *session.RelaySession, name string) []netip.Addr
 }
 
 // resolver answers sessions' DNS. Its forwards are the relay loop's;
@@ -311,24 +314,29 @@ func (r *resolver) answer(s *session.RelaySession, q []byte) (resp []byte, forwa
 		}
 		return r.message(h, qs, dnsmessage.RCodeSuccess, true, nil, false), false
 	}
-	// Every name in the zone that is not a service the device may use,
-	// whether no such service exists or the device has no grant, has
-	// the same answer: the name exists, with no records. (Not NXDOMAIN:
-	// a name such as ACCOUNT.arc.internal has names below it, and an
+	// A name in the zone is a service's or a device's of the asker's
+	// account. Every other name, and a service the device may not use,
+	// whether no such service exists or the device has no grant, has the
+	// same answer: the name exists, with no records. (Not NXDOMAIN: a
+	// name such as ACCOUNT.arc.internal has names below it, and an
 	// account's name may have several labels.)
-	var a []byte
-	if x, err := r.gw.ResolveService(s, strings.TrimSuffix(name, "."+zone)); err == nil &&
-		(question.Type == dnsmessage.TypeA || question.Type == dnsmessage.TypeALL) {
-		a = x.Addr.AsSlice()
+	var addrs []netip.Addr
+	if question.Type == dnsmessage.TypeA || question.Type == dnsmessage.TypeALL {
+		host := strings.TrimSuffix(name, "."+zone)
+		if x, err := r.gw.ResolveService(s, host); err == nil {
+			addrs = []netip.Addr{x.Addr}
+		} else {
+			addrs = r.gw.ResolveDevice(s, host)
+		}
 	}
-	return r.message(h, qs, dnsmessage.RCodeSuccess, true, a, false), false
+	return r.message(h, qs, dnsmessage.RCodeSuccess, true, addrs, false), false
 }
 
 // message builds a reply to the query with header h and questions qs:
-// rcode, authoritative for the zone, with an A record of addr if given,
+// rcode, authoritative for the zone, with an A record of each of addrs,
 // the zone's SOA as an answer if soa, and otherwise, for a reply in the
 // zone with no answer, the SOA as its negative TTL.
-func (r *resolver) message(h dnsmessage.Header, qs []dnsmessage.Question, rcode dnsmessage.RCode, auth bool, addr []byte, soa bool) []byte {
+func (r *resolver) message(h dnsmessage.Header, qs []dnsmessage.Question, rcode dnsmessage.RCode, auth bool, addrs []netip.Addr, soa bool) []byte {
 	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: h.ID, Response: true, Authoritative: auth, RecursionDesired: h.RecursionDesired,
 		RecursionAvailable: r.upstream.IsValid(), RCode: rcode})
 	b.EnableCompression()
@@ -352,10 +360,12 @@ func (r *resolver) message(h dnsmessage.Header, qs []dnsmessage.Question, rcode 
 		return nil
 	}
 	switch {
-	case addr != nil:
-		if b.AResource(dnsmessage.ResourceHeader{Name: qs[0].Name, Class: dnsmessage.ClassINET, TTL: resolverTTL},
-			dnsmessage.AResource{A: [4]byte(addr)}) != nil {
-			return nil
+	case len(addrs) > 0:
+		for _, a := range addrs {
+			if b.AResource(dnsmessage.ResourceHeader{Name: qs[0].Name, Class: dnsmessage.ClassINET, TTL: resolverTTL},
+				dnsmessage.AResource{A: a.As4()}) != nil {
+				return nil
+			}
 		}
 	case soa:
 		if b.SOAResource(soaHeader, soaRecord) != nil {

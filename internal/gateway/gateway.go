@@ -920,6 +920,44 @@ func (g *Gateway) ResolveService(s *session.RelaySession, canonical string) (*ac
 	return g.st.ResolveService(l.device, canonical, g.now())
 }
 
+// ResolveDevice resolves a device's host name (accounts.DeviceHostName)
+// for session s, for the private resolver (service-publication.md §5.3):
+// the tunnel addresses of that device's live sessions, if it is in s's
+// account, which may reach them by IP already (allowTunnel). A name is
+// a device's only if it is no service's, live or retired, and only one
+// device in the account has it; otherwise there is no address. Like
+// AllowForward, it does not consult the gate.
+func (g *Gateway) ResolveDevice(s *session.RelaySession, name string) []netip.Addr {
+	return g.resolveDevice(netip.AddrFrom4(s.Config().IPv4), s, name)
+}
+
+// resolveDevice is ResolveDevice for the session s leasing addr.
+func (g *Gateway) resolveDevice(addr netip.Addr, s *session.RelaySession, name string) []netip.Addr {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	from, ok := g.leased[addr]
+	if !ok || from.session != s || from.revoked || (g.st != nil && g.st.NameTaken(name)) {
+		return nil
+	}
+	var addrs []netip.Addr
+	var device accounts.ID
+	for a, l := range g.leased {
+		if l.account != from.account || l.session == nil || l.revoked {
+			continue
+		}
+		if n, ok := accounts.DeviceHostName(l.account.Name, l.name); !ok || n != name {
+			continue
+		}
+		if len(addrs) > 0 && l.device != device {
+			return nil // two devices, one name: neither has it
+		}
+		device = l.device
+		addrs = append(addrs, a)
+	}
+	slices.SortFunc(addrs, netip.Addr.Compare)
+	return addrs
+}
+
 func (g *Gateway) serviceLocked(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
 	l, err := g.serviceLeaseLocked(addr, s)
 	if err != nil {

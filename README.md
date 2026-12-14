@@ -524,7 +524,12 @@ TCP), for each session alone
 ([spec/service-publication.md](spec/service-publication.md) §5.3). A
 service is `NAME.ACCOUNT.arc.internal`, and resolves only for a device
 granted it; an unknown name and one the device may not use get the same
-empty answer. Other names go to the relay's `dns` resolver, if set, else
+empty answer. A device is `DEVICE.ACCOUNT.arc.internal` too (its name
+lowercased), resolving to its tunnel address for the other devices of
+its account, which reach it there by IP already: `ssh
+desktop.alexei.arc.internal` with sshd running on the desktop. A
+service's name takes precedence, and a name two devices share resolves
+to neither. Other names go to the relay's `dns` resolver, if set, else
 are refused. The relay caches nothing, so a revoked grant stops resolving
 at once, and every connection is still checked. `services.dns: false`
 turns the resolver off.

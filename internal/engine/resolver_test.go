@@ -208,6 +208,11 @@ func TestPrivateResolver(t *testing.T) {
 	if ungranted.rcode != unknown.rcode || len(ungranted.answers) != 0 || ungranted.authorities != unknown.authorities {
 		t.Errorf("ungranted %+v differs from unknown %+v", ungranted, unknown)
 	}
+	// A device of the account: the laptop's own name is its address.
+	if self := parseReply(t, rig.udpAsk(t, query(t, 11, "Laptop.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second)); self.rcode != dnsmessage.RCodeSuccess ||
+		len(self.answers) != 1 || self.answers[0] != rig.lease {
+		t.Errorf("device name: %+v, want %v", self, rig.lease)
+	}
 	// Another type of a granted name: no records, not an error.
 	if aaaa := parseReply(t, rig.udpAsk(t, query(t, 9, "web.ops.arc.internal.", dnsmessage.TypeAAAA), 5*time.Second)); aaaa.rcode != dnsmessage.RCodeSuccess || len(aaaa.answers) != 0 {
 		t.Errorf("AAAA: %+v", aaaa)
@@ -316,6 +321,8 @@ func (g *fakeResolverGW) AllowResolver(*session.RelaySession) bool {
 func (g *fakeResolverGW) ResolveService(*session.RelaySession, string) (*accounts.Service, error) {
 	return nil, &accounts.ServiceDenied{Reason: "none"}
 }
+
+func (g *fakeResolverGW) ResolveDevice(*session.RelaySession, string) []netip.Addr { return nil }
 
 func newTestResolver(t *testing.T, upstream netip.AddrPort) (*resolver, *fakeResolverGW) {
 	t.Helper()
