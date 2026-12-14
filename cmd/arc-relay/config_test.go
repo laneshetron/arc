@@ -99,6 +99,7 @@ func TestConfigErrors(t *testing.T) {
 		{"limits", "limits:\n  sessions: 0\n", "limits must be positive"},
 		{"tls limits", "tls:\n  max-conns: -1\n", "tls limits"},
 		{"services limits", "services:\n  max-conns: 0\n", "services limits"},
+		{"private-dns contradicted", "private-dns: true\nservices:\n  dns: false\n", "disagree"},
 		{"mtu", "mtu: 576\n", "mtu 576"},
 		{"tls and front", "tls:\n  listen: a\nfront:\n  listen: b\n", "exclusive"},
 		{"services-only without store", "split-tcp: services-only\n", "needs accounts.store"},
@@ -250,5 +251,34 @@ func TestOperatorTargetCommands(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPrivateDNSSetting: private-dns turns the private resolver on or
+// off, by default on; services.dns, its former name, still does, and
+// may repeat private-dns but not contradict it. dns stays the upstream.
+func TestPrivateDNSSetting(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want bool
+	}{
+		{"", true},
+		{"private-dns: false\n", false},
+		{"private-dns: true\n", true},
+		{"services:\n  dns: false\n", false},
+		{"private-dns: false\nservices:\n  dns: false\n", false},
+		{"dns: 192.0.2.53\n", true},
+	} {
+		p := filepath.Join(t.TempDir(), "relay.yaml")
+		if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, _, err := readConfig(p, true)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.yaml, err)
+		}
+		if got := c.privateDNS(); got != tc.want {
+			t.Errorf("%q: private resolver %v, want %v", tc.yaml, got, tc.want)
+		}
 	}
 }

@@ -111,8 +111,7 @@ reset-secret-file: $WORK/reset.secret
 tokens-file: $WORK/tokens
 network: 10.77.0.1/16
 dns: 192.168.20.2
-services:
-  dns: $1
+private-dns: $1
 accounts:
   store: file:$WORK/accounts
   control: $CTL

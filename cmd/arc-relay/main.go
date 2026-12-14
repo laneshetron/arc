@@ -211,6 +211,9 @@ flags:`)
 	defer stopProfiles()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if cfg.Services.DNS != nil && cfg.PrivateDNS == nil {
+		log.Warn("services.dns is deprecated: set private-dns instead", "config", configFile)
+	}
 	listenAddr, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil {
 		return err
@@ -400,7 +403,7 @@ flags:`)
 		Attempts: attempts, ServicesOnly: cfg.SplitTCP == "services-only",
 		MaxServiceStreams: cfg.Services.MaxStreamsPerSession, MaxServiceConns: cfg.Services.MaxConnsPerService,
 		MaxServiceTotal: cfg.Services.MaxConns,
-		PrivateDNS:      cfg.Services.DNS,
+		PrivateDNS:      cfg.privateDNS(),
 	}
 	if gwCfg.DNS.IsValid() {
 		rcfg.DNSUpstream = netip.AddrPortFrom(gwCfg.DNS, 53)

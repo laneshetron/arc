@@ -184,7 +184,8 @@ reset-secret-file: reset.secret   # stateless reset secret; created if missing, 
 network: 10.77.0.1/16             # relay tunnel address and client network
 mtu: 1280                         # tunnel MTU
 tun: arc0                         # TUN interface name
-dns: ""                           # IPv4 resolver offered to clients (none)
+dns: ""                           # IPv4 resolver offered to clients, and the private resolver's upstream (none)
+private-dns: true                 # the private resolver, at the tunnel network's last host
 deny: []                          # IPv4 prefixes no client may reach, e.g. the relay's VPC
 tokens-file: tokens               # accounts (see Accounts), unless accounts.store is set
 diagnostics-dir: ""               # keep clients' diagnostics uploads here (off)
@@ -217,7 +218,6 @@ limits:
   handshakes-per-second: 256      # global Noise handshake work rate and burst
   handshakes-per-source: 8        # per-source-IP Noise handshake work rate and burst
 services:
-  dns: true                       # the private resolver at the service subnet's .1
   max-streams-per-session: 128    # of a session's 256 streams
   max-conns-per-service: 1024     # across the relay
   max-conns: 4096                 # all services and sessions
@@ -533,7 +533,7 @@ desktop.alexei.arc.internal` with sshd running on the desktop. A
 service's name takes precedence, and a name two devices share resolves
 to neither. Other names go to the relay's `dns` resolver, if set, else
 are refused. The relay caches nothing, so a revoked grant stops resolving
-at once, and every connection is still checked. `services.dns: false`
+at once, and every connection is still checked. `private-dns: false`
 turns the resolver off.
 
 The client routes `arc.internal` to the resolver through the host's

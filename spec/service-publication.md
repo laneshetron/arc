@@ -631,7 +631,8 @@ addresses, explicit routes and forced splitting, then add DNS.
   (`.1`), with bit 7 (only with bit 6), for clients that predate bit 8;
   a client given bit 8 uses it alone. A tunnel network smaller than
   /29 has no bit 8 (a /30's one client address stays leasable).
-  `services.dns` (default on) turns both off, leaving the addresses
+  `private-dns` (default on; formerly `services.dns`, still read) turns
+  both off, leaving the addresses
   dropped. (Phase 3 first placed the resolver at `.1` alone; moving it
   out of the service subnet keeps DNS independent of service
   publication, which may be retired.)
