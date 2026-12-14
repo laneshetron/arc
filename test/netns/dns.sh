@@ -204,7 +204,7 @@ unshare --mount="$NS/mnt" --propagation private sh -ec '
   mount -t tmpfs tmpfs /run/dbus
   mount -t tmpfs tmpfs /run/systemd
   mkdir -p /run/systemd/resolve
-  chown systemd-resolve: /run/systemd/resolve
+  chown systemd-resolve:systemd-resolve /run/systemd/resolve
   case "$RESOLV" in
     /run/systemd/*) mkdir -p "$(dirname "$RESOLV")"; cp "$WORK/resolv.conf" "$RESOLV" ;;
     *) mount --bind "$WORK/resolv.conf" "$RESOLV" ;;
