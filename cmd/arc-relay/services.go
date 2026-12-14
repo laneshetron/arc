@@ -20,7 +20,7 @@ func servicesCmd(args []string) error {
 	port := fs.Uint("port", 0, "add: the service's TCP port at its virtual address")
 	provider := fs.String("provider", "", "add, provider: relay, or the key-bound ACCOUNT/DEVICE that provides the service")
 	upstream := fs.String("upstream", "", "add, provider: with -provider relay, the exact upstream: tcp:IP:PORT or unix:/PATH")
-	label := fs.String("label", "", "add, provider: with a device provider, the local label it maps to an endpoint (default the service's name)")
+	devicePort := fs.Uint("device-port", 0, "add, provider: with a device provider, the TCP port at the device's tunnel address (default -port)")
 	ttl := fs.Duration("ttl", 0, "add, grant: expire the registration or grant after this long (default never)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), `usage: arc-relay services [flags] COMMAND
@@ -30,11 +30,11 @@ commands:
                                 is registered in it)
   add ACCOUNT/NAME              register a service at the subnet's next address;
                                 NAME is a lowercase DNS label
-                                (-port, -provider, -upstream or -label, -ttl)
+                                (-port, -provider, -upstream or -device-port, -ttl)
   remove ACCOUNT/NAME           delete a service and its grants; its name and
                                 address are never reused
   provider ACCOUNT/NAME         assign the service's provider (-provider,
-                                -upstream or -label), as after its device was
+                                -upstream or -device-port), as after its device was
                                 revoked; closes its connections
   grant ACCOUNT/NAME PRINCIPAL  let ACCOUNT/DEVICE (key-bound), or every
                                 key-bound device of ACCOUNT, connect (-ttl)
@@ -61,12 +61,15 @@ flags:`)
 	if *port > 65535 {
 		return fmt.Errorf("-port %d: at most 65535", *port)
 	}
-	if *upstream != "" && *label != "" {
-		return fmt.Errorf("give -upstream (relay provider) or -label (device provider), not both")
+	if *devicePort > 65535 {
+		return fmt.Errorf("-device-port %d: at most 65535", *devicePort)
+	}
+	if *upstream != "" && *devicePort != 0 {
+		return fmt.Errorf("give -upstream (relay provider) or -device-port (device provider), not both")
 	}
 	target := *upstream
-	if *label != "" {
-		target = "label:" + *label
+	if *devicePort != 0 {
+		target = fmt.Sprintf("port:%d", *devicePort)
 	}
 	req := accounts.Request{Op: "service-" + rest[0], Args: rest[1:],
 		Service: &accounts.ServiceRequest{Port: uint16(*port), Provider: *provider, Target: target, TTL: *ttl}}

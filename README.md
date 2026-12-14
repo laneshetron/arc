@@ -501,12 +501,24 @@ tunnel and carries its TCP connections there as streams to the relay,
 which admits each one against the registry and connects it to the
 service's upstream. The subnet must be private (10/8, 172.16/12,
 192.168/16 or 100.64/10); changing it reconnects the relay's sessions. Raw IP to the subnet goes
-nowhere, but for DNS to its resolver. Device-provided services are not reachable yet.
+nowhere, but for DNS to its resolver.
+
+A device-provided service is a port on one of an account's devices: the
+relay connects to it at the device's tunnel address, through the device's
+own session, so the device needs nothing but the service and an ordinary
+client, behind NAT or not. The service must listen on the tunnel
+interface (or all interfaces); the relay connects from the tunnel
+network's last address (`10.77.255.254` for a /16), the account's other
+devices reach it there anyway, and a host firewall can narrow it to those.
+The connection to the device is plain TCP through the tunnel, and it is
+reset when the device's session ends; while the device is offline,
+connecting to the service fails.
 
 ```sh
 arc-relay services subnet 10.78.0.0/16        # once; .1 is kept for the resolver
 arc-relay services add ops/mailbox -port 443 -provider relay -upstream unix:/run/mailbox.sock
-arc-relay services add alexei/ssh -port 22 -provider alexei/desktop   # the device maps label "ssh"
+arc-relay services add alexei/ssh -port 22 -provider alexei/desktop   # the desktop's sshd, port 22
+arc-relay services add alexei/dev -port 80 -provider alexei/desktop -device-port 3000
 arc-relay services grant alexei/ssh ops/laptop -ttl 72h   # a key-bound device
 arc-relay services grant ops/mailbox alexei               # every key-bound device of an account
 arc-relay services list

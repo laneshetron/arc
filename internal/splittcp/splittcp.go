@@ -63,11 +63,31 @@ type Stack struct {
 // New creates a stack whose packets are at most mtu bytes, which bounds
 // the MSS it advertises.
 func New(mtu uint32) (*Stack, error) {
+	s, ep, err := newStack(mtu)
+	if err != nil {
+		return nil, err
+	}
+	st := &Stack{s: s, ep: ep, accepts: make(chan *Conn, maxInFlight)}
+	// Accept packets for any address, and answer from it.
+	if err := s.SetPromiscuousMode(nicID, true); err != nil {
+		return nil, fmt.Errorf("splittcp: %v", err)
+	}
+	if err := s.SetSpoofing(nicID, true); err != nil {
+		return nil, fmt.Errorf("splittcp: %v", err)
+	}
+	fwd := tcp.NewForwarder(s, 0, maxInFlight, st.accept)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
+	return st, nil
+}
+
+// newStack creates a TCP/IPv4 stack with one NIC, routing everything to
+// it, whose packets are at most mtu bytes.
+func newStack(mtu uint32) (*stack.Stack, *channel.Endpoint, error) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
-	st := &Stack{s: s, ep: channel.New(queueLen, mtu, ""), accepts: make(chan *Conn, maxInFlight)}
+	ep := channel.New(queueLen, mtu, "")
 	sack := tcpip.TCPSACKEnabled(true)
 	moderate := tcpip.TCPModerateReceiveBufferOption(true)
 	opts := []tcpip.SettableTransportProtocolOption{
@@ -77,23 +97,16 @@ func New(mtu uint32) (*Stack, error) {
 	}
 	for _, o := range opts {
 		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, o); err != nil {
-			return nil, fmt.Errorf("splittcp: option %T: %v", o, err)
+			s.Close()
+			return nil, nil, fmt.Errorf("splittcp: option %T: %v", o, err)
 		}
 	}
-	if err := s.CreateNIC(nicID, st.ep); err != nil {
-		return nil, fmt.Errorf("splittcp: %v", err)
-	}
-	// Accept packets for any address, and answer from it.
-	if err := s.SetPromiscuousMode(nicID, true); err != nil {
-		return nil, fmt.Errorf("splittcp: %v", err)
-	}
-	if err := s.SetSpoofing(nicID, true); err != nil {
-		return nil, fmt.Errorf("splittcp: %v", err)
+	if err := s.CreateNIC(nicID, ep); err != nil {
+		s.Close()
+		return nil, nil, fmt.Errorf("splittcp: %v", err)
 	}
 	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
-	fwd := tcp.NewForwarder(s, 0, maxInFlight, st.accept)
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
-	return st, nil
+	return s, ep, nil
 }
 
 // accept completes a forwarded handshake and queues the connection; with
@@ -131,9 +144,11 @@ func (st *Stack) Accept() <-chan *Conn { return st.accepts }
 
 // Inject delivers an IPv4 packet from the TUN to the stack. It copies the
 // packet.
-func (st *Stack) Inject(pkt []byte) {
+func (st *Stack) Inject(pkt []byte) { inject(st.ep, pkt) }
+
+func inject(ep *channel.Endpoint, pkt []byte) {
 	pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)})
-	st.ep.InjectInbound(header.IPv4ProtocolNumber, pkb)
+	ep.InjectInbound(header.IPv4ProtocolNumber, pkb)
 	pkb.DecRef()
 }
 
@@ -142,7 +157,11 @@ var errClosed = errors.New("splittcp: closed")
 // ReadOutbound returns the packets the stack sends toward the TUN, up to
 // max of them, waiting for the first until ctx ends.
 func (st *Stack) ReadOutbound(ctx context.Context, max int) ([][]byte, error) {
-	pkb := st.ep.ReadContext(ctx)
+	return readOutbound(ctx, st.ep, max)
+}
+
+func readOutbound(ctx context.Context, ep *channel.Endpoint, max int) ([][]byte, error) {
+	pkb := ep.ReadContext(ctx)
 	if pkb == nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -151,7 +170,7 @@ func (st *Stack) ReadOutbound(ctx context.Context, max int) ([][]byte, error) {
 	}
 	out := [][]byte{take(pkb)}
 	for len(out) < max {
-		if pkb = st.ep.Read(); pkb == nil {
+		if pkb = ep.Read(); pkb == nil {
 			break
 		}
 		out = append(out, take(pkb))

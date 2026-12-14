@@ -3,9 +3,8 @@
 **Status:** draft design, revision 5; no implementation. Supersedes
 [PR #89](https://github.com/laneshetron/arc/pull/89).
 Companion to [ARC/1 handoff](ARC-v1-Protocol-and-Implementation-Handoff.md)
-and [wire registry](wire-registry.md). Only provider-side reverse
-connections require a new stream protocol; exact wire encoding is a
-separate review.
+and [wire registry](wire-registry.md). Device-hosted services need no
+new stream protocol: the relay dials the device's tunnel address (§6).
 
 ## 1. Purpose
 
@@ -101,7 +100,7 @@ Service {
     virtual_ipv4:    stable allocated service address
     virtual_port:    TCP port
     provider:        relay | device(immutable device ID)
-    target:          approved relay upstream | provider local label
+    target:          approved relay upstream | port at the device
     consume_grants:  principal selectors + permitted ingress modes
     ingress:         private | protected-http | public-http | public-tcp
     external_route:  operator-owned hostname/port, if enabled
@@ -214,8 +213,9 @@ retired NAME.ACCOUNT at=T
 ```
 
 Service IDs are 128-bit and random; other record IDs stay 64-bit. A
-target is `tcp:IP:PORT` or `unix:/PATH` for the relay and `label:NAME`
-for a device. Every byte is printable ASCII other than space
+target is `tcp:IP:PORT` or `unix:/PATH` for the relay and `port:PORT`
+for a device (a `label:NAME` from before phase 4 still loads, and
+reaches nothing). Every byte is printable ASCII other than space
 (0x21–0x7E), and a Unix path is at most 107 bytes, so a target that
 commits always reads back as written.
 
@@ -515,8 +515,8 @@ Relay:
   which checks the writer's gate, the lease, the subnet status, the
   grant and expiry. Every refusal is UNAUTHORIZED, and the reason is
   logged at debug level.
-- A device-provided service resets with CONNECT_FAILED until reverse
-  streams exist.
+- A device-provided service is dialed at its device's tunnel address
+  (§6); while the device has no session it resets with CONNECT_FAILED.
 - A relay-provided service dials its registered `tcp:` or `unix:`
   upstream. The stream is bound to the service ID and generation it was
   admitted at.
@@ -710,80 +710,91 @@ addresses, explicit routes and forced splitting, then add DNS.
   the libarc fields on iOS/macOS, are covered by unit tests only:
   validating them on real hosts is a rollout requirement.
 
-## 6. Device-hosted services (reverse transport)
+## 6. Device-hosted services
 
-Relay-local services terminate in an operator-configured exact TCP
-endpoint or Unix socket. For a device-hosted service, the provider
-maps an approved service ID/local label to a locally allowlisted
-endpoint (prefer loopback or Unix socket). No consumer-supplied
-address, port, path or shell command. LAN targets require explicit
-operator/provider approval; no implicit arbitrary proxying or
-management/metadata endpoint exposure.
+A device-hosted service is a port on an ARC device, behind NAT, reached
+through its outbound session. The device already has a tunnel address
+the relay routes to (ARC/1 §11, §17.2), so the relay reaches the
+service as it would any host: it opens a TCP connection to the port at
+the device's tunnel address, and the device's operating system answers.
+The device runs the service and an ordinary ARC client: no provider
+protocol, wire change or client upgrade. Consumers are unchanged from
+phase 2: their client splits TCP to the service's virtual address, and
+the relay admits each stream against the registry (§4), then bridges it
+to its connection to the device. No consumer-supplied address, port or
+path reaches the device: the registry fixes the port.
 
-ARC/1 §11.3 streams are currently client-initiated; the relay opens
-a socket to their destination. The existing stream engine supports
-reliability, flow control, half-close, reset and path migration.
-Extend it only for provider advertisement and relay-initiated opens.
-The consumer keeps using ordinary application TCP/IP, carried as
-existing STREAM_OPEN by its client. A public edge likewise enters
-through the same router.
+**Phase 4 contract (implemented).**
 
-Logical provider messages (wire names/allocations to be reviewed):
+- **Registration.** A device service's target is `port:PORT`, the TCP
+  port at its device's tunnel address (`-device-port`, by default the
+  service's own port). The device must be key-bound (§3.4). A `label:`
+  target, from before phase 4, still loads but reaches nothing until
+  the operator reassigns the service's provider with a port.
+- **Provider source.** The relay connects from a reserved address of
+  the tunnel network, its last host (`10.77.255.254` in a /16), never
+  leased, through an in-process TCP/IP stack (gVisor's netstack). Its
+  packets travel as IP packets in the device's session; a session's
+  packets to that address are taken before the gateway's forwarding
+  policy and given to the stack, so the relay host's kernel is not
+  involved, and no account needs RelayAccess for a device to answer.
+  The stack accepts no connections and resets anything not of its own:
+  each session's packets carry its own lease as their source (ARC/1
+  §11), so no session can reach another's connection. A tunnel network
+  smaller than /29 has no provider source, and its devices' services
+  are offline.
+- **Dial.** At each admitted open, the relay looks up the device's live
+  session (the most recently bound, should it briefly have two) and
+  connects to `LEASE:PORT` within the usual dial timeout, then admits
+  the stream again before bridging it, as for relay upstreams. A device
+  with no session, a detached service (its device revoked) or a legacy
+  label is offline: the stream is reset `CONNECT_FAILED`, as is a port
+  the device refuses. The relay-side TCP keeps keepalives on.
+- **Lifetime.** A device's connections are reset when its session
+  ends: a reconnecting device gets a new lease, and connections to the
+  old one would never be answered. Revocation, expiry, ungrant and
+  reassignment close connections through the service's generation, as
+  in phase 2; the service limits (§5.2) count device and relay
+  services alike.
+- **Device exposure.** The service listens on the device's tunnel
+  interface (or all interfaces), not loopback only. The account's other
+  devices reach it there by IP already (same-account routing; device
+  names, §5.3), and the provider source is the only other address that
+  does. A host firewall narrows it further: allow the provider source,
+  and the account's peers as wanted.
+- **Performance.** The device leg is plain TCP over the tunnel (with
+  the session's FEC and redundancy), not ARC streams: it does not get
+  split TCP's loss tolerance (ARC/1 §11.3).
+- **Validation.** `internal/engine` tests run a consumer and a
+  provider client through one relay: the connection reaches the
+  device's port from the provider source, a closed port and an offline
+  device refuse, and the device leaving resets its connections.
+  `test/netns/provider.sh` puts the device behind NAT with a real
+  kernel and TUN: a device of its account and one of another account
+  reach its web server by name and address, the server sees the
+  provider source, the account's device also reaches it by device name
+  and tunnel address and the other account's does not, a port bound to
+  loopback is not exposed, and the service is offline at once while
+  the device is, and returns with it.
 
-| Message | Direction | Purpose |
-|---|---|---|
-| SERVICE_READY / READY_OK | provider / relay | Explicit mutual opt-in |
-| SERVICE_ADVERTISE / WITHDRAW | provider -> relay | Availability of approved service ID + generation |
-| SERVICE_OFFER | relay -> provider | Open reverse stream to that service |
-| SERVICE_ACCEPT / REJECT | provider -> relay | Local validation and dial outcome |
-| SERVICE_CANCEL / RESET | either | Cancel pending offer or reset stream |
+### 6.1 Reverse streams (not adopted)
 
-Advertisements and offers are session-bound, idempotent and generation
-checked. The provider validates its local allowlist, consent and
-negotiated state before dialing, then accepts only after the local
-endpoint is connected. A duplicate offer never causes another dial.
-The relay must not send application bytes until acceptance; handle
-loss, reordering and cancellation without implicit authorization.
-
-Bridge the consumer stream (or edge socket) and provider stream
-with bounded backpressure, independent offsets/credit and correct
-FIN/reset behavior. Ordinary end-to-end application TCP
-acknowledgment is not preserved across terminated legs. Relay can
-read plaintext unless the application uses E2E SSH, TLS or equivalent.
-
-### 6.1 Wire review gate (provider extension only)
-
-Before reverse-stream implementation, amend the wire registry and
-§10/§11 with feature allocation, frame encodings, state machine,
-retransmission, limits and fixtures. Keep all existing consumer-side
-frames and old sessions unchanged.
-
-- Allocate a distinct capability; existing STREAMS and DIAGNOSTICS
-  bits do not imply provider support. Explicit readiness exchange
-  precedes offers; old clients never receive reverse offers.
-- Compare two candidates equally: disjoint client/relay ID subranges
-  in existing u32 stream space, or a separate negotiated reverse
-  frame class and ID namespace reusing the reliable stream engine.
-  Existing implicit creation on STREAM before STREAM_OPEN and
-  ordinary/diagnostics allocation must remain correct. If ranges
-  are shared, constrain allocators from session start. No ID reuse,
-  implicit creation of unapproved reverse streams or unbounded
-  state for reordered data/credit. Choose based on wire compatibility
-  and state-machine complexity.
-- Define idempotent advertise/offer/accept/reject/cancel, retries,
-  close/reset accounting, credit across namespaces, and bounds for
-  pending opens. No provider traffic on the DNS lifeline.
-
-An external reverse connector could be prototyped separately if
-native reverse streams prove disproportionate; it would need its
-own authenticated control/data binding and resource limits.
-The native extension is preferred to reuse ARC reliability and
-device identity. This choice does not block relay-local services.
+The earlier design gave the device's client a provider role on the
+wire: an opt-in feature bit, relay-initiated stream IDs, and
+offer/accept frames, with the client dialing an allowlisted local
+endpoint itself. Dialing the tunnel address needs none of that. What
+reverse streams would add is a service bound to loopback only, split
+TCP's loss tolerance on the device leg, and providers without a TUN
+(a libarc embedding without one, say). If any of those is needed, the
+extension can be added later beside this one; nothing here constrains
+its wire design. Self-service publication from the device's own
+session (its consent to public exposure, for §7) is a separate,
+smaller request/answer exchange.
 
 ## 7. External ingress (ngrok-like)
 
 An optional edge routes configured public hostnames or TCP ports
-to registered service IDs using the same router, provider protocol
+to registered service IDs using the same router, provider path
 and lifecycle. No second reverse-tunneling protocol. Authenticate
 the edge via protected local IPC or mutual authentication with
 scoped route/principal authority. It must never assert ARC-only
@@ -909,9 +920,9 @@ or unclassified/reordered frames may still exhaust the shared pool.
 On exhaustion use existing capacity/refusal semantics, without
 fallback or eviction of active streams. Measure contention, report
 capacity failures by class where known, and consider reservations
-only if measurements warrant them. The provider wire review must
-account for reverse streams within an explicit aggregate resource
-budget, not silently multiply the cap with a new namespace.
+only if measurements warrant them. Device services' connections are the relay's
+own TCP (§6), not streams in the provider's session, so they take
+none of its stream cap.
 Choose concrete defaults with load tests in implementation PRs. Audit registration/grants,
 availability and connection outcomes by immutable IDs; minimal
 metadata, bounded retention/cardinality, no payloads, tokens, shell
@@ -937,10 +948,11 @@ commands or message contents by default.
    an explicit infrastructure exception to TCP-only services; add
    TCP DNS fallback using split TCP, session-aware resolution and
    cache isolation, optional authenticated listing; no wire discovery.
-4. **Device-hosted services.** Review reverse-only wire amendment,
-   then implement provider opt-in, publication, offers, allowlist,
-   bridge and cancellation. Test SSH/HTTP through NAT and across
-   accounts. Phase 2 consumers need no provider upgrade.
+4. **Device-hosted services.** Device names in the resolver for
+   same-account peers; the relay dials a device's service at its
+   tunnel address from a reserved provider source (§6), with no wire
+   change. Test SSH/HTTP through NAT and across accounts. Neither
+   consumers nor providers need an upgrade.
 5. **External ingress.** Protected/public HTTP(S) edge and explicit
    public TCP; route/auth isolation and operational limits.
 6. **Optional identity propagation.** Independently reviewed app
@@ -986,10 +998,10 @@ introducing dependencies in ARC core.
   configured resolver accepts UDP/53 or TCP fallback; unauthorized
   queries/cache entries, stale sessions, malformed packets, and
   other UDP destinations cannot bypass policy.
-- Two devices behind NAT exchange SSH/HTTP; provider dials only
-  approved local endpoint; duplicates do not redial; no reverse
-  offers to old clients. Loss/reordering, half-close/reset,
-  credit accounting, ID exhaustion, quotas and race/fuzz tests.
+- Two devices behind NAT exchange SSH/HTTP; the relay reaches only
+  the registered port, from the provider source alone; an offline
+  device or closed port refuses; a device's reconnect resets its
+  connections and the next ones reach its new address.
 - Public/protected ingress shares provider routing without granting
   private identity; reject route collisions, bad auth/headers and
   slow clients. Public default off, application auth intact.
@@ -1001,9 +1013,8 @@ introducing dependencies in ARC core.
 Phase 2 must review forced-split client flow selection, trusted
 subnet announcement and routes, raw IP denial and failure behavior. Phase 3
 settled resolver placement (the relay, at `.1`), session-bound UDP/TCP
-ingress and caching (none in the relay; §5.3). Phase 4 must
-settle provider frame/ID namespace and backward-compatible flow
-accounting. Registry durability and account revoke/restore coupling
+ingress and caching (none in the relay; §5.3). Phase 4
+settled device-hosted services without a provider protocol (§6). Registry durability and account revoke/restore coupling
 are phase 1 gates. External edge placement and authenticated router
 adapter are phase 5 gates. No new consumer named-open protocol is
 needed to resolve any of these.
@@ -1013,7 +1024,6 @@ virtual-subnet interception, stream admission policy, routing and
 private DNS; document named service semantics in §18 if useful.
 Phase 2 adds the `SERVICE_SUBNET` extension frame and features bit 6
 (ARC/1 §11.5, wire-registry.md, fixtures); phase 3 adds features bit 7
-(ARC/1 §11.6), with no frame. Amend §10/§11.3 and
-wire-registry.md otherwise only for the negotiated provider
-extension, with fixtures and compatibility review. Neither changes
+(ARC/1 §11.6), with no frame. Phase 4 adds no wire change: ARC/1 §11.6 names devices, and its
+reserved provider source is the tunnel network's last host. Neither changes
 existing wire behavior.

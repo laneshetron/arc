@@ -104,11 +104,14 @@ type Service struct {
 	Addr     netip.Addr
 	Port     uint16
 	Provider int
-	Device   ID     // the providing device, with ProviderDevice
-	Target   string // tcp:IP:PORT or unix:PATH for the relay; label:NAME for a device
-	Gen      uint64
-	Created  time.Time
-	Expires  time.Time // zero: no expiry
+	Device   ID // the providing device, with ProviderDevice
+	// Target is tcp:IP:PORT or unix:PATH for the relay, and port:PORT,
+	// a port at its tunnel address, for a device. A device's label:NAME,
+	// from before phase 4, is kept but reaches nothing (§6).
+	Target  string
+	Gen     uint64
+	Created time.Time
+	Expires time.Time // zero: no expiry
 }
 
 // A Grant lets one device, or every key-bound device of one account,
@@ -662,7 +665,8 @@ func (s *State) validateServices(ids map[ID]bool) error {
 }
 
 // checkTarget checks a service's target against its provider: an exact
-// upstream for the relay, a local label for a device (§6). A target is
+// upstream for the relay, a port at its tunnel address for a device, or
+// a legacy label (§6), which reaches nothing. A target is
 // printable ASCII without spaces, so the record format, which splits on
 // any whitespace, reads back exactly what it wrote.
 func checkTarget(provider int, target string) error {
@@ -685,6 +689,10 @@ func checkTarget(provider int, target string) error {
 		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
 			return fmt.Errorf("bad upstream %q (want unix:/ABSOLUTE/PATH)", target)
 		}
+	case "port":
+		if p, err := strconv.ParseUint(v, 10, 16); err != nil || p == 0 || strconv.FormatUint(p, 10) != v {
+			return fmt.Errorf("bad device port %q (want port:1-65535)", target)
+		}
 	case "label":
 		if !ValidName(v) {
 			return fmt.Errorf("bad label %q", target)
@@ -693,10 +701,10 @@ func checkTarget(provider int, target string) error {
 		return fmt.Errorf("bad target %q", target)
 	}
 	switch {
-	case provider == ProviderRelay && kind == "label":
-		return errors.New("a relay service needs an upstream (tcp:IP:PORT or unix:PATH), not a label")
-	case provider == ProviderDevice && kind != "label":
-		return errors.New("a device service needs a local label, not an upstream")
+	case provider == ProviderRelay && (kind == "label" || kind == "port"):
+		return errors.New("a relay service needs an upstream (tcp:IP:PORT or unix:PATH), not a device port")
+	case provider == ProviderDevice && kind != "label" && kind != "port":
+		return errors.New("a device service needs a port at the device (port:PORT), not an upstream")
 	}
 	return nil
 }
@@ -844,7 +852,7 @@ func (s *State) parseServiceRecord(kind string, pos []string, opts map[string]st
 type ServiceRequest struct {
 	Port     uint16        `json:"port,omitempty"`
 	Provider string        `json:"provider,omitempty"` // relay, or ACCOUNT/DEVICE
-	Target   string        `json:"target,omitempty"`   // the relay's upstream, or a device's label
+	Target   string        `json:"target,omitempty"`   // the relay's upstream, or port:PORT at a device
 	TTL      time.Duration `json:"ttl,omitempty"`
 }
 
@@ -906,8 +914,9 @@ func (st *State) serviceNamed(qname string) (*Service, error) {
 }
 
 // provider resolves a ServiceRequest's provider and target: the relay
-// with an upstream, or ACCOUNT/DEVICE with a label, by default name.
-func (st *State) provider(req *ServiceRequest, name string) (kind int, device ID, target string, err error) {
+// with an upstream, or ACCOUNT/DEVICE with a port at its tunnel address,
+// by default the service's port.
+func (st *State) provider(req *ServiceRequest, port uint16) (kind int, device ID, target string, err error) {
 	if req.Provider == "relay" {
 		if req.Target == "" {
 			return 0, ID{}, "", errors.New("a relay service needs -upstream tcp:IP:PORT or unix:PATH")
@@ -930,7 +939,10 @@ func (st *State) provider(req *ServiceRequest, name string) (kind int, device ID
 	}
 	target = req.Target
 	if target == "" {
-		target = "label:" + name
+		target = "port:" + strconv.Itoa(int(port))
+	}
+	if !strings.HasPrefix(target, "port:") {
+		return 0, ID{}, "", errors.New("a device service needs a port at the device (port:PORT), not an upstream or label")
 	}
 	return ProviderDevice, d.ID, target, checkTarget(ProviderDevice, target)
 }
@@ -974,7 +986,7 @@ func AddService(st *State, qname string, req *ServiceRequest, now time.Time) (st
 		what, _ := c.limit()
 		return "", fmt.Errorf("no service capacity left: out of %s", what)
 	}
-	kind, dev, target, err := st.provider(req, name)
+	kind, dev, target, err := st.provider(req, req.Port)
 	if err != nil {
 		return "", err
 	}
@@ -1040,7 +1052,7 @@ func SetServiceProvider(st *State, qname string, req *ServiceRequest) (string, e
 	if req == nil {
 		req = &ServiceRequest{}
 	}
-	kind, dev, target, err := st.provider(req, x.Name)
+	kind, dev, target, err := st.provider(req, x.Port)
 	if err != nil {
 		return "", err
 	}

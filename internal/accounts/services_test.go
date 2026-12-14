@@ -95,9 +95,18 @@ func TestServiceRecordsRoundTrip(t *testing.T) {
 		t.Errorf("round trip changed it:\n%s\n---\n%s", data, again)
 	}
 	ssh, _ := got.serviceNamed("alexei/ssh")
-	if ssh.Addr != netip.MustParseAddr("10.78.0.3") || ssh.Target != "label:ssh" || ssh.Provider != ProviderDevice ||
+	if ssh.Addr != netip.MustParseAddr("10.78.0.3") || ssh.Target != "port:22" || ssh.Provider != ProviderDevice ||
 		len(got.Grants) != 2 || len(got.RetiredServices) != 1 || got.RetiredServices[0].Name != "gone.ops" {
 		t.Errorf("parsed %+v", got)
+	}
+	// A device's label target, from before phase 4, still loads: it
+	// reaches nothing until the service is given a port.
+	legacy, err := Parse([]byte(strings.Replace(string(data), "target=port:22 ", "target=label:ssh ", 1)), t0)
+	if err != nil {
+		t.Fatalf("legacy label target: %v", err)
+	}
+	if x, _ := legacy.serviceNamed("alexei/ssh"); x.Target != "label:ssh" {
+		t.Errorf("legacy target %q", x.Target)
 	}
 
 	// Registry records need version 3, and a later version is refused
@@ -223,6 +232,11 @@ func TestAddServiceChecks(t *testing.T) {
 		"relative socket":      {"ops/a", relay("unix:run/x.sock")},
 		"relay with label":     {"ops/a", relay("label:x")},
 		"device with upstream": {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "tcp:127.0.0.1:22"}},
+		"device with label":    {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "label:ssh"}},
+		"device port zero":     {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "port:0"}},
+		"device port padded":   {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "port:022"}},
+		"device port too big":  {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "port:65536"}},
+		"relay with port":      {"ops/a", relay("port:22")},
 		"legacy provider":      {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/old"}},
 		"unknown provider":     {"ops/a", &ServiceRequest{Port: 22, Provider: "alexei/nope"}},
 		"bad name":             {"ops/a b", relay("tcp:127.0.0.1:80")},
@@ -246,7 +260,13 @@ func TestAddServiceChecks(t *testing.T) {
 		t.Error("registered a name twice")
 	}
 	// The same name in another account is another service.
-	mustService(t, st, "alexei/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "label:sshd"})
+	if x := mustService(t, st, "alexei/a", &ServiceRequest{Port: 22, Provider: "alexei/desktop", Target: "port:2222"}); x.Target != "port:2222" {
+		t.Errorf("device target %q", x.Target)
+	}
+	// By default, the device's port is the service's.
+	if x := mustService(t, st, "alexei/b", &ServiceRequest{Port: 8080, Provider: "alexei/desktop"}); x.Target != "port:8080" {
+		t.Errorf("default device target %q", x.Target)
+	}
 }
 
 func TestAuthorizeService(t *testing.T) {
@@ -404,7 +424,7 @@ func TestRevocationDropsServices(t *testing.T) {
 func TestRemoveAccountRetiresServices(t *testing.T) {
 	st := registry(t)
 	mustService(t, st, "alexei/ssh", &ServiceRequest{Port: 22, Provider: "alexei/desktop"})
-	web := mustService(t, st, "ops/web", &ServiceRequest{Port: 443, Provider: "alexei/desktop", Target: "label:web"})
+	web := mustService(t, st, "ops/web", &ServiceRequest{Port: 443, Provider: "alexei/desktop"})
 	mustService(t, st, "ops/api", &ServiceRequest{Port: 443, Provider: "relay", Target: "tcp:127.0.0.1:8443"})
 	for _, g := range [][2]string{{"alexei/ssh", "ops/laptop"}, {"ops/api", "alexei"}, {"ops/api", "alexei/desktop"}, {"ops/api", "ops/laptop"}} {
 		if _, err := GrantService(st, g[0], g[1], nil, t0); err != nil {

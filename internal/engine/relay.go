@@ -15,6 +15,7 @@ import (
 	"github.com/laneshetron/arc/internal/diag"
 	"github.com/laneshetron/arc/internal/gateway"
 	"github.com/laneshetron/arc/internal/session"
+	"github.com/laneshetron/arc/internal/splittcp"
 	"github.com/laneshetron/arc/internal/wire"
 )
 
@@ -147,6 +148,32 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		t := time.NewTicker(resolverSweepInterval)
 		defer t.Stop()
 		resolverSweep = t.C
+	}
+	// The relay's connections to devices' services (service-publication.md
+	// §6) come from a stack of its own at the gateway's ProviderSource,
+	// whose packets travel in the devices' sessions, never the TUN.
+	var prov *splittcp.Dialer
+	var provOut chan [][]byte
+	if src := cfg.Gateway.ProviderSource(); src.IsValid() {
+		var err error
+		if prov, err = splittcp.NewDialer(src, uint32(cfg.Gateway.TunMTU())); err != nil {
+			return err
+		}
+		defer prov.Close()
+		provOut = make(chan [][]byte, 16)
+		go func() {
+			for {
+				pkts, err := prov.ReadOutbound(ctx, 64)
+				if err != nil {
+					return
+				}
+				select {
+				case provOut <- pkts:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
 	}
 	r := session.NewRelay(cfg.Session, time.Now())
 	timer := time.NewTimer(time.Hour)
@@ -320,6 +347,11 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				if res != nil {
 					res.closed(e.Session)
 				}
+				if prov != nil {
+					// Its device's services, if it provided any: nothing
+					// more of their connections would arrive.
+					prov.AbortTo(netip.AddrFrom4(e.Session.Config().IPv4))
+				}
 				for k, b := range bridges {
 					if k.s == e.Session {
 						b.finish(true)
@@ -353,7 +385,7 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 					continue
 				}
 				if cfg.Gateway.IsServiceFor(e.Session, e.Dst.Addr()) {
-					openService(ctx, cfg, e, services, limits, dialSvc, dials, log)
+					openService(ctx, cfg, e, services, limits, dialSvc, prov, dials, log)
 					continue
 				}
 				if cfg.Session.NoStreams || cfg.ServicesOnly || !allow(e.Session, e.Dst) {
@@ -388,6 +420,11 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		for s, p, ok := r.PollIP(); ok; s, p, ok = r.PollIP() {
 			if testHookRelayIP != nil {
 				testHookRelayIP(p)
+			}
+			if prov != nil && len(p) >= 20 && p[0]>>4 == 4 && netip.AddrFrom4([4]byte(p[16:20])) == prov.Addr() {
+				prov.Inject(p) // a device answering the relay's connection to its service
+				bufpool.Put(p)
+				continue
 			}
 			if res != nil && res.handleUDP(time.Now(), s, p) {
 				bufpool.Put(p) // the resolver's, answered or dropped
@@ -431,6 +468,13 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 					s.SendIP(now, p)
 				}
 				bufpool.Put(p) // SendIP copied what it needed
+			}
+		case pkts := <-provOut:
+			now := time.Now()
+			for _, p := range pkts {
+				if s := cfg.Gateway.LeaseSession(netip.AddrFrom4([4]byte(p[16:20]))); s != nil {
+					s.SendIP(now, p)
+				}
 			}
 		case d := <-dials:
 			now := time.Now()
@@ -490,8 +534,11 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 					break
 				}
 				abort := conn.Close
-				if tc, ok := d.conn.(*net.TCPConn); ok {
-					abort = func() error { abortTCP(tc)(); return nil }
+				switch c := d.conn.(type) {
+				case *net.TCPConn:
+					abort = func() error { abortTCP(c)(); return nil }
+				case interface{ Abort() }:
+					abort = func() error { c.Abort(); return nil }
 				}
 				b := newBridge(d.key.id, d.key.s, conn, func() { abort() })
 				bridges[d.key] = b
@@ -556,7 +603,7 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 // dial has its own context, canceled when the stream is dropped; its
 // result always comes back on dials, to settle its entry.
 func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, services *serviceTable, limits serviceLimits,
-	dial func(context.Context, string) (net.Conn, error), dials chan<- dialResult, log *slog.Logger) {
+	dial func(context.Context, string) (net.Conn, error), prov *splittcp.Dialer, dials chan<- dialResult, log *slog.Logger) {
 	now := time.Now()
 	lease := netip.AddrFrom4(e.Session.Config().IPv4)
 	if e.Session.StreamInfo(e.ID).Done {
@@ -569,11 +616,42 @@ func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, s
 		e.Session.StreamReset(now, e.ID, wire.CodeUnauthorized)
 		return
 	}
+	connect := func(ctx context.Context) (net.Conn, error) { return dial(ctx, x.Target) }
+	var provider netip.AddrPort
 	if x.Provider != accounts.ProviderRelay {
-		// Device-provided services need reverse streams (§6), not yet
-		// supported: the service is offline here.
-		e.Session.StreamReset(now, e.ID, wire.CodeConnectFailed)
-		return
+		// A device's service (§6): its port at the tunnel address of the
+		// device's live session, connected from the relay's own stack.
+		// Offline without one, without a provider (detached), or with a
+		// label from before phase 4.
+		var offline string
+		port, err := devicePort(x)
+		addr, live := cfg.Gateway.ProviderAddr(x.Device)
+		switch {
+		case x.Provider != accounts.ProviderDevice:
+			offline = "no provider"
+		case err != nil:
+			offline = err.Error()
+		case prov == nil:
+			offline = "the tunnel network has no provider source address (smaller than /29)"
+		case !live:
+			offline = "its device has no session"
+		}
+		if offline != "" {
+			log.Debug("service connection refused: the service is offline", "service", x.ID, "name", x.Name, "reason", offline,
+				"address", lease, "account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
+			e.Session.StreamReset(now, e.ID, wire.CodeConnectFailed)
+			return
+		}
+		provider = netip.AddrPortFrom(addr, port)
+		connect = func(ctx context.Context) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, DialTimeout)
+			defer cancel()
+			c, err := prov.Dial(ctx, provider)
+			if err != nil {
+				return nil, err // not a nil *DialConn in an interface
+			}
+			return c, nil
+		}
 	}
 	if limit := services.full(e.Session, x.ID, limits); limit != "" {
 		log.Warn("service connection refused: at capacity", "limit", limit, "service", x.ID, "address", lease,
@@ -585,10 +663,14 @@ func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, s
 	b := serviceBinding{dst: e.Dst, id: x.ID, gen: x.Gen}
 	dctx, cancel := context.WithCancel(ctx)
 	services.add(k, &serviceConn{binding: b, dialing: true, cancel: cancel})
-	log.Info("service connection", "service", x.ID, "name", x.Name, "dst", e.Dst, "address", lease,
-		"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease))
-	go func(target string) {
-		conn, err := dial(dctx, target)
+	attrs := []any{"service", x.ID, "name", x.Name, "dst", e.Dst, "address", lease,
+		"account", cfg.Gateway.AccountName(lease), "device", cfg.Gateway.DeviceName(lease)}
+	if provider.IsValid() {
+		attrs = append(attrs, "provider", provider)
+	}
+	log.Info("service connection", attrs...)
+	go func() {
+		conn, err := connect(dctx)
 		select {
 		case dials <- dialResult{key: k, conn: conn, err: err, service: &b}:
 		case <-ctx.Done():
@@ -596,7 +678,7 @@ func openService(ctx context.Context, cfg RelayConfig, e session.StreamOpened, s
 				conn.Close()
 			}
 		}
-	}(x.Target)
+	}()
 }
 
 // startDiagnostics stores a client's diagnostics upload, or refuses it.

@@ -401,6 +401,10 @@ type rigOptions struct {
 	// relayCtx, if set, runs the relay (else the rig's context), so a
 	// test can stop it alone; the rig's relayDone closes once it returns.
 	relayCtx context.Context
+	// provider, if set, also runs the device ops/desktop, key-bound, as
+	// a client on this context (the rig's desktop), once the laptop's
+	// session is up.
+	provider context.Context
 }
 
 // heldDialer holds the next service dial until released, reporting
@@ -470,6 +474,10 @@ type serviceRig struct {
 	clientTUN, relayTUN *memTUN
 	// relayDone is closed once RunRelay has returned.
 	relayDone chan struct{}
+	// desktop is the provider device's client, with rigOptions.provider:
+	// its lease, and its host (an application stack on its TUN).
+	desktopLease netip.Addr
+	desktop      *stack.Stack
 }
 
 // syncBuffer is a goroutine-safe log sink.
@@ -507,6 +515,14 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 		t.Fatal(err)
 	}
 	st.Devices[0].Key = clientKey.Public
+	desktopKey, _ := crypto.GenerateStaticKey(nil)
+	var desktopToken []byte
+	if o.provider != nil {
+		if _, desktopToken, err = accounts.AddToken(st, "ops", "desktop", now); err != nil {
+			t.Fatal(err)
+		}
+		st.Devices[len(st.Devices)-1].Key = desktopKey.Public
+	}
 	if _, err := accounts.SetServiceSubnet(st, "10.78.0.0/24"); err != nil {
 		t.Fatal(err)
 	}
@@ -585,6 +601,31 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	}
 	rig.lease, rig.clientTUN, rig.relayTUN = lease, clientTUN, relayTUN
 	rig.app = appStack(t, ctx, clientTUN, lease)
+	if o.provider != nil {
+		conn, _ := udp.Listen(loop, udp.Options{})
+		t.Cleanup(func() { conn.Close() })
+		tun := newMemTUN()
+		t.Cleanup(tun.Close)
+		up := make(chan wire.AuthResult, 1)
+		go RunClient(o.provider, ClientConfig{
+			Session: session.ClientConfig{Static: desktopKey, RelayPublic: relayKey.Public, Credential: desktopToken},
+			Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: conn}}, TUN: tun,
+			OnEstablished: func(r wire.AuthResult) error {
+				select {
+				case up <- r:
+				default:
+				}
+				return nil
+			},
+		})
+		select {
+		case r := <-up:
+			rig.desktopLease = netip.AddrFrom4(r.IPv4)
+		case <-ctx.Done():
+			t.Fatal("the desktop's session not established")
+		}
+		rig.desktop = appStack(t, ctx, tun, rig.desktopLease)
+	}
 	return rig
 }
 
@@ -1219,5 +1260,101 @@ func TestServiceRouteRefused(t *testing.T) {
 				t.Error("the upstream was never dialed")
 			}
 		})
+	}
+}
+
+// TestDeviceService: a service a device provides (service-publication.md
+// §6) is reached at its port on the device's tunnel address, connected
+// from the relay's provider source, with nothing on the device but the
+// service. A closed port, and a device without a session, refuse; the
+// device's session ending resets its connections.
+func TestDeviceService(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	provCtx, leave := context.WithCancel(ctx)
+	defer leave()
+	rig := startServiceRig(t, ctx, rigOptions{provider: provCtx})
+
+	// The desktop's sshd: an echo at its tunnel address.
+	ln, err := gonet.ListenTCP(rig.desktop, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(rig.desktopLease.As4()), Port: 2222},
+		gvipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	peers := make(chan netip.Addr, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			peers <- netip.MustParseAddrPort(c.RemoteAddr().String()).Addr()
+			go func() {
+				io.Copy(c, c)
+				c.(*gonet.TCPConn).CloseWrite()
+			}()
+		}
+	}()
+	addService := func(name string, port uint16, target string) netip.AddrPort {
+		rig.apply(t, func(st *accounts.State) (string, error) {
+			if _, err := accounts.AddService(st, "ops/"+name, &accounts.ServiceRequest{Port: port, Provider: "ops/desktop", Target: target}, time.Now()); err != nil {
+				return "", err
+			}
+			return accounts.GrantService(st, "ops/"+name, "ops/laptop", nil, time.Now())
+		})
+		return netip.AddrPortFrom(rig.st.Services[len(rig.st.Services)-1].Addr, port)
+	}
+	reset := func(dst netip.AddrPort) error {
+		conn, _, err := rig.dial(t, ctx, dst)
+		if err != nil {
+			return err // refused before the dial returned
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(20 * time.Second))
+		conn.Write([]byte("x"))
+		_, err = conn.Read(make([]byte, 1))
+		return err
+	}
+
+	ssh := addService("ssh", 22, "port:2222")
+	conn := rig.open(t, ctx, ssh)
+	defer conn.Close()
+	if src := <-peers; src != rig.gw.ProviderSource() || src != netip.MustParseAddr("10.77.0.254") {
+		t.Errorf("the device saw a connection from %v, want the provider source %v", src, rig.gw.ProviderSource())
+	}
+	if !strings.Contains(rig.logs.String(), "provider="+rig.desktopLease.String()+":2222") {
+		t.Errorf("the connection's log names no provider:\n%s", rig.logs)
+	}
+
+	// Nothing listens at the device's port: the device refuses, and so
+	// does the relay.
+	closed := addService("web", 80, "port:81")
+	if err := reset(closed); err == nil || errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("a closed device port: %v, want a reset", err)
+	}
+
+	// The device leaves: its connections are reset at once, and the
+	// service is offline.
+	leave()
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("after the device left: %v, want a reset", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := rig.gw.ProviderAddr(rig.st.Devices[1].ID); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the device's session never ended")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := reset(ssh); err == nil || errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("an offline device's service: %v, want a reset", err)
+	}
+	if !strings.Contains(rig.logs.String(), "its device has no session") {
+		t.Errorf("no offline refusal logged:\n%s", rig.logs)
 	}
 }

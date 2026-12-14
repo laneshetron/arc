@@ -95,6 +95,9 @@ jobs:
       - name: private resolver end to end in network namespaces
         if: success() || failure()
         run: sudo ./test/netns/dns.sh bin
+      - name: device-hosted services end to end in network namespaces
+        if: success() || failure()
+        run: sudo ./test/netns/provider.sh bin
 
   # arc through mini-tspu, a private model of Russia's TSPU
   # (spec/freeze-and-udp-ban.md). Checking it out needs a read-only token

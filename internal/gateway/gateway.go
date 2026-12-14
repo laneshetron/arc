@@ -105,6 +105,7 @@ type lease struct {
 	device  accounts.ID
 	name    string // the device's
 	session *session.RelaySession
+	bound   time.Time // when session was bound
 	revoked bool
 }
 
@@ -478,8 +479,8 @@ func (g *Gateway) leaseLocked(c credential) (netip.Addr, error) {
 	for g.cfg.Network.Contains(g.next) {
 		addr := g.next
 		g.next = addr.Next()
-		if addr == g.cfg.Network.Addr() || !g.cfg.Network.Contains(addr.Next()) {
-			continue // the relay itself, or the broadcast address
+		if addr == g.cfg.Network.Addr() || !g.cfg.Network.Contains(addr.Next()) || addr == g.ProviderSource() {
+			continue // the relay itself, the broadcast address, or ProviderSource
 		}
 		g.leased[addr] = l
 		return addr, nil
@@ -498,7 +499,7 @@ func (g *Gateway) Bind(s *session.RelaySession) bool {
 	if !ok || l.revoked {
 		return false
 	}
-	l.session = s
+	l.session, l.bound = s, g.now()
 	g.leased[a] = l
 	return true
 }
@@ -981,6 +982,57 @@ func (g *Gateway) serviceLeaseLocked(addr netip.Addr, s *session.RelaySession) (
 		return lease{}, &accounts.ServiceDenied{Reason: g.servicesErr.Error()}
 	}
 	return l, nil
+}
+
+// ProviderSource is the tunnel address the relay connects to devices'
+// services from (service-publication.md §6): the tunnel network's last
+// host, never leased. Packets to it are the relay's own, taken from the
+// sessions before forwarding; the relay host does not hold it. A
+// network smaller than /29 has none, nor one whose last host is the
+// relay's own address, and their devices provide nothing.
+func (g *Gateway) ProviderSource() netip.Addr {
+	n := g.cfg.Network.Masked()
+	if n.Bits() > 29 {
+		return netip.Addr{}
+	}
+	a := n.Addr().As4()
+	host := uint32(1)<<(32-n.Bits()) - 2 // the last host's offset
+	v := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3]) + host
+	src := netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+	if src == g.cfg.Network.Addr() {
+		return netip.Addr{}
+	}
+	return src
+}
+
+// TunMTU is the tunnel MTU the relay offers its sessions.
+func (g *Gateway) TunMTU() int { return int(g.cfg.TunMTU) }
+
+// ProviderAddr is the tunnel address at which the relay reaches device
+// for a service it provides (service-publication.md §6): the lease of its
+// most recently bound live session, or false if it has none.
+func (g *Gateway) ProviderAddr(device accounts.ID) (netip.Addr, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var best netip.Addr
+	var at time.Time
+	for a, l := range g.leased {
+		if l.device == device && !device.IsZero() && l.session != nil && !l.revoked && (!best.IsValid() || l.bound.After(at)) {
+			best, at = a, l.bound
+		}
+	}
+	return best, best.IsValid()
+}
+
+// LeaseSession returns the live, bound session leasing addr, or nil: where
+// the relay sends its own packets to a device (ProviderSource).
+func (g *Gateway) LeaseSession(addr netip.Addr) *session.RelaySession {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if l, ok := g.leased[addr]; ok && !l.revoked {
+		return l.session
+	}
+	return nil
 }
 
 // mint is MintInvite for the session s leasing addr.

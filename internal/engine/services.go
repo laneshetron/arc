@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,6 +54,18 @@ func dialService(ctx context.Context, target string) (net.Conn, error) {
 		return d.DialContext(ctx, kind, addr)
 	}
 	return nil, fmt.Errorf("unsupported service target %q", target)
+}
+
+// devicePort is the port at its device's tunnel address that a device's
+// service connects to: its port:PORT target (§6). A label target, from
+// before phase 4, names none.
+func devicePort(x *accounts.Service) (uint16, error) {
+	v, ok := strings.CutPrefix(x.Target, "port:")
+	p, err := strconv.ParseUint(v, 10, 16)
+	if !ok || err != nil || p == 0 {
+		return 0, fmt.Errorf("target %q is not a device port: give the service one (services provider -device-port)", x.Target)
+	}
+	return uint16(p), nil
 }
 
 // Service stream limits. Service streams share a session's stream cap

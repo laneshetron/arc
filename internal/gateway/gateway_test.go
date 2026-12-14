@@ -17,7 +17,7 @@ func newGateway(t *testing.T, network string) *Gateway {
 }
 
 func TestLeasesSkipReservedAddresses(t *testing.T) {
-	g := newGateway(t, "10.9.0.1/29") // hosts .1–.6; .1 is the relay
+	g := newGateway(t, "10.9.0.1/29") // hosts .1–.6; .1 is the relay, .6 its provider source
 	var got []string
 	for {
 		r, err := g.Authorize([]byte("tok"), nil, nil)
@@ -32,7 +32,10 @@ func TestLeasesSkipReservedAddresses(t *testing.T) {
 		}
 		got = append(got, netip.AddrFrom4(r.IPv4).String())
 	}
-	want := []string{"10.9.0.2", "10.9.0.3", "10.9.0.4", "10.9.0.5", "10.9.0.6"}
+	if src := g.ProviderSource(); src != netip.MustParseAddr("10.9.0.6") {
+		t.Errorf("provider source %v", src)
+	}
+	want := []string{"10.9.0.2", "10.9.0.3", "10.9.0.4", "10.9.0.5"}
 	if len(got) != len(want) {
 		t.Fatalf("leased %v, want %v", got, want)
 	}
@@ -40,6 +43,17 @@ func TestLeasesSkipReservedAddresses(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("leased %v, want %v", got, want)
 		}
+	}
+	// A /30 has one host to lease, and no provider source.
+	small := newGateway(t, "10.9.0.1/30")
+	if src := small.ProviderSource(); src.IsValid() {
+		t.Errorf("/30 provider source %v", src)
+	}
+	if r, err := small.Authorize([]byte("tok"), nil, nil); err != nil || netip.AddrFrom4(r.IPv4) != netip.MustParseAddr("10.9.0.2") {
+		t.Errorf("/30 lease %v, %v", r, err)
+	}
+	if src := newGateway(t, "10.77.0.1/16").ProviderSource(); src != netip.MustParseAddr("10.77.255.254") {
+		t.Errorf("/16 provider source %v", src)
 	}
 }
 
