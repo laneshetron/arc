@@ -97,6 +97,11 @@ type dialResult struct {
 	service *serviceBinding
 }
 
+// testHookRelayIP, if set, sees each IP packet a session delivers,
+// before the gateway's policy: tests use it to tell what the client
+// sent from what the relay forwarded.
+var testHookRelayIP func(pkt []byte)
+
 // RunRelay runs the relay until ctx is canceled or an I/O error occurs. The
 // caller owns Conn and TUN and must close them after RunRelay returns.
 func RunRelay(ctx context.Context, cfg RelayConfig) error {
@@ -210,6 +215,25 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			dropService(now, k, c, true)
 		}
 	}
+	// reannounce reconnects the active sessions announced another service
+	// subnet than a session authenticating now would be (none included):
+	// a session's subnet is fixed for its lifetime, so it learns the new
+	// one, or that there is none, by authenticating afresh.
+	reannounce := func(now time.Time) {
+		announced := cfg.Gateway.AnnouncedServiceSubnet()
+		if cfg.Session.NoStreams {
+			announced = netip.Prefix{} // never announced: services are unreachable
+		}
+		for _, s := range r.Live() {
+			if s.State() != session.StateActive || s.ServiceSubnet() == announced {
+				continue
+			}
+			lease := netip.AddrFrom4(s.Config().IPv4)
+			log.Info("session reconnected: the service subnet changed", "address", lease, "account", cfg.Gateway.AccountName(lease),
+				"device", cfg.Gateway.DeviceName(lease), "announced", s.ServiceSubnet(), "now", announced)
+			s.Close(now)
+		}
+	}
 	defer func() {
 		for _, b := range bridges {
 			b.finish(true)
@@ -288,7 +312,7 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 					startDiagnostics(ctx, cfg, e, bridges, bridgeEvents, log)
 					continue
 				}
-				if cfg.Gateway.IsService(e.Dst.Addr()) {
+				if cfg.Gateway.IsServiceFor(e.Session, e.Dst.Addr()) {
 					openService(ctx, cfg, e, services, limits, dialSvc, dials, log)
 					continue
 				}
@@ -321,6 +345,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			}
 		}
 		for s, p, ok := r.PollIP(); ok; s, p, ok = r.PollIP() {
+			if testHookRelayIP != nil {
+				testHookRelayIP(p)
+			}
 			if !cfg.Gateway.AllowForward(s, p) {
 				bufpool.Put(p) // for another account, the relay host without RelayAccess, or denied
 				continue
@@ -437,7 +464,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				r.Revoke(now, rv.Session, rv.Code, rv.Err)
 			}
 		case <-cfg.Gateway.ServicesChanged():
-			revokeServices(time.Now())
+			now := time.Now()
+			revokeServices(now)
+			reannounce(now)
 		case <-recheck.C:
 			if len(services.m) > 0 {
 				revokeServices(time.Now())

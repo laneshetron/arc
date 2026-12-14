@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/laneshetron/arc/internal/crypto"
@@ -28,14 +29,9 @@ type Config struct {
 	Static   crypto.StaticKey
 	Carriers CarrierOptions
 
-	Redundancy session.RedundancyPolicy
-	FEC        wire.FECMode
-	SplitTCP   engine.SplitMode
-	// ServiceSubnet, if valid, is the relay's service subnet
-	// (service-publication.md §5.1): connections to it are always split,
-	// and OnNetwork routes it through the tunnel. Configure it from the
-	// relay's operator, like the relay's key.
-	ServiceSubnet  netip.Prefix
+	Redundancy     session.RedundancyPolicy
+	FEC            wire.FECMode
+	SplitTCP       engine.SplitMode
 	StatusInterval time.Duration // log each path's state this often; 0: off
 	// Diagnostics, if set, is uploaded to the relay's operator whenever a
 	// session is up and the relay accepts diagnostics.
@@ -56,8 +52,11 @@ type Network struct {
 	// DNS is the relay's resolver for tunnel traffic, or the unspecified
 	// address if it offers none.
 	DNS netip.Addr
-	// ServiceSubnet is Config.ServiceSubnet, to route through the tunnel:
-	// the zero prefix if none is configured.
+	// ServiceSubnet is the relay's service subnet, as it announced it for
+	// the session (service-publication.md §5.1), to route through the
+	// tunnel: the zero prefix if it announced none, or one the client
+	// refused. A reconnect may announce another, or none, so a route to
+	// a previous subnet must go.
 	ServiceSubnet netip.Prefix
 }
 
@@ -77,11 +76,9 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	if err := CheckServiceSubnet(cfg.ServiceSubnet, cfg.Relay.Addr()); err != nil {
-		return err
-	}
+	guard := &serviceGuard{}
 	co := cfg.Carriers
-	co.Relay, co.FrontToken, co.ServiceSubnet = cfg.Relay, string(cfg.Token), cfg.ServiceSubnet
+	co.Relay, co.FrontToken, co.guard = cfg.Relay, string(cfg.Token), guard
 	carriers, closeCarriers, err := OpenCarriers(ctx, log, co)
 	if err != nil {
 		return stopped(ctx, err)
@@ -89,22 +86,18 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	defer closeCarriers()
 
 	log.Info("starting", "relay", cfg.Relay, "version", Version(), "os", runtime.GOOS, "arch", runtime.GOARCH,
-		"carriers", carrierNames(carriers), "split_tcp", cfg.SplitTCP, "service_subnet", cfg.ServiceSubnet, "share_diagnostics", cfg.Diagnostics != nil)
+		"carriers", carrierNames(carriers), "split_tcp", cfg.SplitTCP, "share_diagnostics", cfg.Diagnostics != nil)
 	ecfg := engine.ClientConfig{
 		Session: session.ClientConfig{
 			Static: cfg.Static, RelayPublic: cfg.RelayKey[:], Credential: cfg.Token, Redundancy: cfg.Redundancy, FEC: cfg.FEC,
 		},
 		Relay: cfg.Relay, Carriers: carriers, TUN: dev, Logger: log,
 		StatusInterval: cfg.StatusInterval, SplitTCP: cfg.SplitTCP, Diagnostics: cfg.Diagnostics,
-		ServiceSubnet: cfg.ServiceSubnet,
+		OnServiceSubnet: guard.accept,
 	}
 	ecfg.OnEstablished = func(r wire.AuthResult) error {
 		n := networkOf(r)
-		n.ServiceSubnet = cfg.ServiceSubnet
-		// Checked on every session: a reconnect may lease another network.
-		if n.ServiceSubnet.IsValid() && n.ServiceSubnet.Overlaps(n.Addr.Masked()) {
-			return fmt.Errorf("the service subnet %v overlaps the tunnel network %v", n.ServiceSubnet, n.Addr.Masked())
-		}
+		n.ServiceSubnet = guard.routed()
 		if cfg.OnNetwork == nil {
 			return nil
 		}
@@ -121,19 +114,48 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	return stopped(ctx, engine.RunClient(ctx, ecfg))
 }
 
-// CheckServiceSubnet checks a configured service subnet: an IPv4
-// prefix without host bits, not containing the relay's address (which
-// would loop the tunnel through itself). The zero prefix passes.
-func CheckServiceSubnet(p netip.Prefix, relay netip.Addr) error {
-	switch {
-	case !p.IsValid():
-		return nil
-	case !p.Addr().Is4() || p != p.Masked():
-		return fmt.Errorf("service subnet %v: want an IPv4 prefix without host bits", p)
-	case p.Contains(relay.Unmap()):
-		return fmt.Errorf("service subnet %v contains the relay address", p)
+// serviceGuard keeps the service subnet a relay announces apart from
+// the carriers' own endpoints: a subnet holding one is refused, since
+// routing it into the tunnel would route the carrier through itself,
+// and stream carriers never dial into the subnet routed now.
+type serviceGuard struct {
+	mu        sync.Mutex
+	endpoints []netip.Addr // resolved stream endpoints
+	subnet    netip.Prefix // routed into the tunnel now
+}
+
+// add records resolved stream endpoints.
+func (g *serviceGuard) add(eps []netip.AddrPort) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, ep := range eps {
+		g.endpoints = append(g.endpoints, ep.Addr().Unmap())
 	}
+}
+
+// accept takes the subnet a session was announced (engine
+// OnServiceSubnet), or the zero prefix for none, refusing one that holds
+// a carrier endpoint.
+func (g *serviceGuard) accept(p netip.Prefix) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, a := range g.endpoints {
+		if p.IsValid() && p.Contains(a) {
+			return fmt.Errorf("%v contains the relay's stream endpoint %v", p, a)
+		}
+	}
+	g.subnet = p
 	return nil
+}
+
+// routed is the subnet routed into the tunnel now, or the zero prefix.
+func (g *serviceGuard) routed() netip.Prefix {
+	if g == nil {
+		return netip.Prefix{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.subnet
 }
 
 // stopped is err, or nil if err is the cancellation of ctx itself. A

@@ -109,11 +109,6 @@ func run(args []string, console io.Writer) error {
 	dnsMode := fs.String("dns-mode", tun.DNSManager, "full-tunnel DNS setup: "+tun.DNSManager+" or manual (requires -dns and an externally configured resolver)")
 	var routes prefixList
 	fs.Var(&routes, "route", "route this prefix through the tunnel (repeatable)")
-	var serviceSubnet netip.Prefix
-	fs.Func("service-subnet", "the relay's service subnet, from its operator: routed through the tunnel, its TCP connections always carried as streams, and nothing else to it sent", func(v string) (err error) {
-		serviceSubnet, err = netip.ParsePrefix(v)
-		return err
-	})
 	var binds []string
 	fs.Func("bind", "bind a carrier socket to this interface (repeatable; on macOS, a full tunnel binds to the default route's interface if none is given)", func(iface string) error {
 		if iface == "" {
@@ -292,9 +287,13 @@ func run(args []string, console io.Writer) error {
 				return fmt.Errorf("route %v: %w", p, err)
 			}
 		}
-		if n.ServiceSubnet.IsValid() {
-			if err := dev.AddRoute(n.ServiceSubnet); err != nil {
-				return fmt.Errorf("service subnet route %v: %w", n.ServiceSubnet, err)
+		// The relay's service subnet replaces the previous session's, if
+		// any. One overlapping a route of the host's (a LAN, another VPN)
+		// is left unrouted rather than taking that route over.
+		if err := dev.SetServiceRoute(n.ServiceSubnet); err != nil {
+			log.Warn("not routing the relay's service subnet; its services are unreachable from here", "service_subnet", n.ServiceSubnet, "err", err)
+			if err := dev.SetServiceRoute(netip.Prefix{}); err != nil {
+				return err
 			}
 		}
 		if *fullTunnel && cleanup == nil {
@@ -326,7 +325,7 @@ func run(args []string, console io.Writer) error {
 			TLS: *tlsAddr, TLSCA: *tlsCA, TLSName: *tlsName, TLSCover: *tlsCover, TLSFingerprint: *tlsFingerprint,
 			TLSFragment: *tlsFragment, Front: *frontAddr, RotateBytes: *rotateBytes,
 		},
-		Redundancy: redundancy, FEC: fecMode, SplitTCP: splitMode, ServiceSubnet: serviceSubnet, StatusInterval: *status,
+		Redundancy: redundancy, FEC: fecMode, SplitTCP: splitMode, StatusInterval: *status,
 		Logger: log, OnNetwork: onNetwork,
 	}
 	if *shareDiagnostics {

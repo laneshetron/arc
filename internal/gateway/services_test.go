@@ -228,3 +228,80 @@ func TestServiceSubnetIsStreamsOnly(t *testing.T) {
 		t.Error("the service subnet outlived its state")
 	}
 }
+
+// TestAnnouncedServiceSubnet: a new session is announced the applied
+// subnet while its services may be used, a refresh nothing; a subnet the
+// relay's networks disable is not announced.
+func TestAnnouncedServiceSubnet(t *testing.T) {
+	st, token, key, _ := serviceState(t, "10.78.0.0/24")
+	g, err := New(Config{Network: netip.MustParsePrefix("10.77.0.1/16"), TunMTU: 1280})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.AnnouncedServiceSubnet().IsValid() {
+		t.Error("announced a subnet before any state")
+	}
+	g.Apply(st)
+	a, err := g.AuthorizeSession(token, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := netip.MustParsePrefix("10.78.0.0/24")
+	if a.ServiceSubnet != want || g.AnnouncedServiceSubnet() != want {
+		t.Errorf("announced %v / %v, want %v", a.ServiceSubnet, g.AnnouncedServiceSubnet(), want)
+	}
+	if r, err := g.AuthorizeSession(token, key, &a.Result); err != nil || r.ServiceSubnet.IsValid() {
+		t.Errorf("refresh: %v, announced %v", err, r.ServiceSubnet)
+	}
+
+	conflict, token2, key2, _ := serviceState(t, "10.77.0.0/24") // inside the tunnel network
+	g, _ = New(Config{Network: netip.MustParsePrefix("10.77.0.1/16"), TunMTU: 1280})
+	g.Apply(conflict)
+	if a, err := g.AuthorizeSession(token2, key2, nil); err != nil || a.ServiceSubnet.IsValid() {
+		t.Errorf("disabled subnet: %v, announced %v", err, a.ServiceSubnet)
+	}
+}
+
+// TestStaleAnnouncedSubnet: until the relay reconnects a session
+// announced a subnet it has since replaced, the old subnet stays service
+// space for that session: no raw IP to it, no ordinary stream, so a
+// stale destination never falls through to ordinary egress.
+func TestStaleAnnouncedSubnet(t *testing.T) {
+	st, token, key, _ := serviceState(t, "10.78.0.0/24")
+	g, err := New(Config{Network: netip.MustParsePrefix("10.77.0.1/16"), TunMTU: 1280})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Apply(st)
+	r, err := g.Authorize(token, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := netip.AddrFrom4(r.IPv4)
+	announced := netip.MustParsePrefix("10.78.0.0/24")
+	moved := st.Clone()
+	moved.ServiceNet, moved.Services, moved.Grants = accounts.ServiceSubnet{}, nil, nil
+	if _, err := accounts.SetServiceSubnet(moved, "10.79.0.0/24"); err != nil {
+		t.Fatal(err)
+	}
+	g.Apply(moved)
+	old := netip.MustParseAddr("10.78.0.2")
+	if g.IsService(old) {
+		t.Fatal("the old subnet is still the relay's")
+	}
+	if !g.isServiceFor(announced, old) {
+		t.Error("the announced subnet is not service space for its session")
+	}
+	if g.allowForwardFor(from, announced, packet(from, old)) {
+		t.Error("raw IP to the announced subnet forwarded")
+	}
+	if g.allowDialFor(from, announced, netip.AddrPortFrom(old, 443)) {
+		t.Error("an ordinary stream into the announced subnet allowed")
+	}
+	if !g.allowForwardFor(from, netip.Prefix{}, packet(from, old)) {
+		t.Error("a session announced no subnet cannot reach the address") // ordinary policy then
+	}
+	if g.AnnouncedServiceSubnet() != netip.MustParsePrefix("10.79.0.0/24") {
+		t.Errorf("announcing %v", g.AnnouncedServiceSubnet())
+	}
+}

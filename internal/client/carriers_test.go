@@ -124,28 +124,37 @@ func TestOpenCarriersStopsWhenCanceled(t *testing.T) {
 	}
 }
 
-// TestCarriersAvoidServiceSubnet: a stream endpoint resolving into the
-// service subnet, which is routed into the tunnel, is not dialed; one
-// resolving only there stops the client.
-func TestCarriersAvoidServiceSubnet(t *testing.T) {
+// TestServiceGuard: the stream endpoints OpenCarriers resolves are
+// learned, and a service subnet holding one is refused (routing it into
+// the tunnel would route the carrier through itself); stream carriers
+// avoid the subnet accepted now.
+func TestServiceGuard(t *testing.T) {
 	relay := netip.MustParseAddrPort("203.0.113.7:4433")
-	subnet := netip.MustParsePrefix("10.78.0.0/16")
 	old := resolveEndpoints
 	t.Cleanup(func() { resolveEndpoints = old })
 	resolveEndpoints = func(context.Context, string) ([]netip.AddrPort, error) {
-		return []netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443")}, nil
-	}
-	if _, _, err := OpenCarriers(context.Background(), slog.New(slog.DiscardHandler), CarrierOptions{
-		Relay: relay, Front: "relay.example:443", ServiceSubnet: subnet}); err == nil {
-		t.Fatal("a front resolving only into the service subnet was opened")
-	}
-	resolveEndpoints = func(context.Context, string) ([]netip.AddrPort, error) {
 		return []netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443"), netip.MustParseAddrPort("198.51.100.9:443")}, nil
 	}
+	g := &serviceGuard{}
 	_, closeAll, err := OpenCarriers(context.Background(), slog.New(slog.DiscardHandler), CarrierOptions{
-		Relay: relay, Front: "relay.example:443", ServiceSubnet: subnet})
+		Relay: relay, Front: "relay.example:443", guard: g})
 	if err != nil {
-		t.Fatalf("a front with an endpoint outside the subnet: %v", err)
+		t.Fatal(err)
 	}
 	closeAll()
+	if err := g.accept(netip.MustParsePrefix("10.78.0.0/16")); err == nil {
+		t.Error("a subnet holding a stream endpoint was accepted")
+	}
+	if g.routed().IsValid() {
+		t.Errorf("routed %v after a refusal", g.routed())
+	}
+	if err := g.accept(netip.MustParsePrefix("10.79.0.0/16")); err != nil || g.routed() != netip.MustParsePrefix("10.79.0.0/16") {
+		t.Errorf("accept: %v, routed %v", err, g.routed())
+	}
+	if err := g.accept(netip.Prefix{}); err != nil || g.routed().IsValid() {
+		t.Errorf("no subnet: %v, routed %v", err, g.routed())
+	}
+	if (*serviceGuard)(nil).routed().IsValid() {
+		t.Error("a nil guard routes a subnet")
+	}
 }

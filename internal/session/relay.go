@@ -34,6 +34,11 @@ type Authorizer func(credential, clientStatic []byte, prior *wire.AuthResult) (A
 type Authorization struct {
 	Result   wire.AuthResult
 	Enrolled *wire.Enrolled
+	// ServiceSubnet, if valid, is the relay's service subnet, announced
+	// with SERVICE_SUBNET when the session can open streams
+	// (service-publication.md §5.1). It is fixed for the session's
+	// lifetime: a refresh does not change it.
+	ServiceSubnet netip.Prefix
 }
 
 // ErrAuthPending: the Authorizer cannot decide yet. See Authorizer.
@@ -212,6 +217,7 @@ type RelaySession struct {
 	credential    []byte
 	result        wire.AuthResult
 	enrolled      *wire.Enrolled // what ENROLLED said, for a duplicate AUTH
+	serviceNet    netip.Prefix   // what SERVICE_SUBNET said, if sent
 	created       time.Time
 	established   time.Time // when the client authenticated; zero until then
 	initResends   int       // retransmitted HANDSHAKE_INITs: the client had not heard the response
@@ -267,6 +273,10 @@ func (r *Relay) Stats() RelayStats { return r.stats }
 
 // Sessions returns the number of live sessions, including pending ones.
 func (r *Relay) Sessions() int { return len(r.live) }
+
+// Live returns the relay's live sessions, pending and active, in a new
+// slice.
+func (r *Relay) Live() []*RelaySession { return slices.Clone(r.live) }
 
 // LiveSessions returns the sessions that are not closed, for status
 // reporting. The slice is a copy; the sessions are not.
@@ -714,10 +724,7 @@ func authFailure(err error, status uint8) error {
 func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	r := s.relay
 	if s.state == StateActive && bytes.Equal(credential, s.credential) {
-		s.conn.queue(s.result) // duplicate AUTH: repeat the answer
-		if s.enrolled != nil {
-			s.conn.queue(*s.enrolled)
-		}
+		s.queueResult() // duplicate AUTH: repeat the answer
 		return true
 	}
 	// Several pending handshakes may race for the last active slot.
@@ -757,7 +764,7 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	}
 	s.credential = bytes.Clone(credential)
 	if s.state == StateActive {
-		s.conn.queue(s.result) // refresh: the lease is unchanged
+		s.queueResult() // refresh: the lease and service subnet are unchanged
 		return true
 	}
 	s.enrolled = auth.Enrolled
@@ -773,6 +780,10 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	if r.cfg.Diagnostics {
 		result.Features |= wire.FeatureDiagnostics
 	}
+	if !r.cfg.NoStreams && auth.ServiceSubnet.IsValid() {
+		result.Features |= wire.FeatureServices
+		s.serviceNet = auth.ServiceSubnet
+	}
 	if !r.cfg.NoStreams || r.cfg.Diagnostics {
 		s.conn.streams.init(false)
 		s.conn.streams.connect, s.conn.streams.diagnostics = !r.cfg.NoStreams, r.cfg.Diagnostics
@@ -781,10 +792,7 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	s.state = StateActive
 	s.established = now
 	r.leavePending(s)
-	s.conn.queue(result)
-	if s.enrolled != nil {
-		s.conn.queue(*s.enrolled) // reliable: retransmitted until acknowledged
-	}
+	s.queueResult() // reliable: each frame retransmitted until acknowledged
 	s.conn.setProbeSizes(result.TunMTU, result.Features&(wire.FeatureRedundancy|wire.FeatureFEC) != 0)
 	if result.KeepaliveMS > 0 {
 		s.conn.keepalive = time.Duration(result.KeepaliveMS) * time.Millisecond
@@ -937,6 +945,24 @@ func (s *RelaySession) onRevokeRequest(f wire.RevokeRequest) {
 		s.conn.queue(a)
 	}
 }
+
+// queueResult queues the session's answer to AUTH: AUTH_RESULT, then
+// ENROLLED and SERVICE_SUBNET if the session has them. The frames may
+// arrive apart, and in any order; the client waits for SERVICE_SUBNET
+// when AUTH_RESULT advertises FeatureServices.
+func (s *RelaySession) queueResult() {
+	s.conn.queue(s.result)
+	if s.enrolled != nil {
+		s.conn.queue(*s.enrolled)
+	}
+	if s.serviceNet.IsValid() {
+		s.conn.queue(wire.ServiceSubnet{Prefix: s.serviceNet})
+	}
+}
+
+// ServiceSubnet returns the service subnet the session was announced,
+// fixed for its lifetime, or the zero prefix if none was.
+func (s *RelaySession) ServiceSubnet() netip.Prefix { return s.serviceNet }
 
 // Enrolled returns the device the session's enrollment credential
 // enrolled (or re-enrolled, for a repeat), or nil for a token's session.
