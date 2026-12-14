@@ -67,7 +67,9 @@ const zoneService = "State:/Network/Service/arc-zone"
 // ConfigureZone routes names under zone alone to the resolver at addr
 // (split DNS): a supplemental resolver in configd's dynamic store,
 // matching only that domain, beside whatever resolves other names,
-// ConfigureDNS's included. The returned function removes it.
+// ConfigureDNS's included. The returned function removes it. A failed
+// change removes the earlier resolver too; if that fails, the error
+// wraps ErrDNSUnremoved and the function to retry it is returned.
 func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, error) {
 	if err := ValidateDNS(addr); err != nil {
 		return nil, err
@@ -83,7 +85,14 @@ func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, erro
 		return err
 	}
 	if err := command(zoneScript(zone, addr), "scutil"); err != nil {
-		return nil, errors.Join(fmt.Errorf("tun: configure the %s zone: %w", zone, err), cleanup())
+		// Whatever the key held is removed, not kept: an earlier
+		// resolver is an earlier service subnet's.
+		err = fmt.Errorf("tun: configure the %s zone: %w", zone, err)
+		if rerr := cleanup(); rerr != nil {
+			d.zone.cleanup = cleanup
+			return cleanup, errors.Join(err, fmt.Errorf("%w: %w", ErrDNSUnremoved, rerr))
+		}
+		return nil, err
 	}
 	d.zone.current, d.zone.zone, d.zone.cleanup = addr, zone, cleanup
 	return cleanup, nil
