@@ -1,6 +1,17 @@
 # ARC — Service publication, discovery and ingress
 
-**Status:** draft design, revision 5; no implementation. Supersedes
+**Status:** retired, except §5.3's device names. ARC is a private
+network between devices, not a service mesh: the registry, grants,
+service subnet (`SERVICE_SUBNET`, features bits 6 and 7) and the relay's
+service streams were implemented and then removed. A service on a
+device is reached at that device's tunnel address and port, found by
+its device name (§5.3 and ARC/1 §11.6). The retired wire bits and frame
+type stay reserved and are never reused; relays ignore service records
+left in an accounts store. Discovery of what devices offer, by DNS-SD
+(RFC 6763), is a separate design. The rest of this document is kept as
+the record of the retired design.
+
+Earlier status: draft design, revision 5. Supersedes
 [PR #89](https://github.com/laneshetron/arc/pull/89).
 Companion to [ARC/1 handoff](ARC-v1-Protocol-and-Implementation-Handoff.md)
 and [wire registry](wire-registry.md). Only provider-side reverse

@@ -30,7 +30,7 @@ deny:
   - 172.31.0.5/16
   - 10.0.0.0/8
 fec: false
-split-tcp: services-only
+split-tcp: off
 status-interval: 30s
 accounts:
   store: file:/var/lib/arc/accounts
@@ -38,8 +38,6 @@ accounts:
 tls:
   listen: 0.0.0.0:443
   handshake-timeout: 3s
-services:
-  max-conns: 2048
 `)
 	c, got, err := readConfig(p, true)
 	if err != nil {
@@ -52,11 +50,10 @@ services:
 	want.Listen = "0.0.0.0:5000"
 	want.Deny = []netip.Prefix{netip.MustParsePrefix("172.31.0.0/16"), netip.MustParsePrefix("10.0.0.0/8")} // masked
 	want.FEC = false
-	want.SplitTCP = "services-only"
+	want.SplitTCP = "off"
 	want.StatusInterval = 30 * time.Second
 	want.Accounts.Store, want.Accounts.Lease = "file:/var/lib/arc/accounts", 5*time.Minute
 	want.TLS.Listen, want.TLS.HandshakeTimeout = "0.0.0.0:443", 3*time.Second
-	want.Services.MaxConns = 2048
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("config\n got %+v\nwant %+v", c, want)
 	}
@@ -98,11 +95,9 @@ func TestConfigErrors(t *testing.T) {
 		{"split-tcp", "split-tcp: some\n", `split-tcp "some"`},
 		{"limits", "limits:\n  sessions: 0\n", "limits must be positive"},
 		{"tls limits", "tls:\n  max-conns: -1\n", "tls limits"},
-		{"services limits", "services:\n  max-conns: 0\n", "services limits"},
 		{"private-dns contradicted", "private-dns: true\nservices:\n  dns: false\n", "disagree"},
 		{"mtu", "mtu: 576\n", "mtu 576"},
 		{"tls and front", "tls:\n  listen: a\nfront:\n  listen: b\n", "exclusive"},
-		{"services-only without store", "split-tcp: services-only\n", "needs accounts.store"},
 		{"front with store", "front:\n  listen: a\naccounts:\n  store: file:x\n", "front.listen needs tokens-file"},
 		{"invite key without store", "accounts:\n  invite-key-file: k\n", "invite-key-file needs accounts.store"},
 		{"bad listen", "listen: 4433\n", "listen:"},
@@ -234,7 +229,6 @@ func TestOperatorTargetCommands(t *testing.T) {
 		{"takeover, other store", accountsCmd, []string{"-config", prod, "-store", staging, "takeover"}},
 		{"remove, other control", accountsCmd, []string{"-config", prod, "-control", filepath.Join(dir, "staging"), "remove", "ops"}},
 		{"takeover, other control", accountsCmd, []string{"-config", prod, "-control", filepath.Join(dir, "staging"), "takeover"}},
-		{"services remove, other store", servicesCmd, []string{"-config", prod, "-store", staging, "remove", "ops/mailbox"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if err := c.cmd(c.args); err == nil || !strings.Contains(err.Error(), "pass -") {
@@ -280,5 +274,34 @@ func TestPrivateDNSSetting(t *testing.T) {
 		if got := c.privateDNS(); got != tc.want {
 			t.Errorf("%q: private resolver %v, want %v", tc.yaml, got, tc.want)
 		}
+	}
+}
+
+// TestRetiredServiceSettings: a file written for the service data plane
+// still starts the relay. Its limits are ignored, each named for a
+// warning, and split-tcp: services-only refuses streams, as off does.
+func TestRetiredServiceSettings(t *testing.T) {
+	p := writeConfig(t, `split-tcp: services-only
+accounts:
+  store: file:/var/lib/arc/accounts
+services:
+  dns: true
+  max-streams-per-session: 64
+  max-conns-per-service: 512
+  max-conns: 2048
+`)
+	c, _, err := readConfig(p, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"services.max-streams-per-session", "services.max-conns-per-service", "services.max-conns", "split-tcp: services-only"}
+	if got := c.retiredKeys(); !reflect.DeepEqual(got, want) {
+		t.Errorf("retired keys %q, want %q", got, want)
+	}
+	if !c.noStreams() || !c.privateDNS() {
+		t.Errorf("noStreams %v, privateDNS %v", c.noStreams(), c.privateDNS())
+	}
+	if d := defaultRelayConfig(); len(d.retiredKeys()) != 0 || d.noStreams() {
+		t.Errorf("defaults: retired %q, noStreams %v", d.retiredKeys(), d.noStreams())
 	}
 }

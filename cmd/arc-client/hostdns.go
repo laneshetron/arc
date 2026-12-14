@@ -9,14 +9,13 @@ import (
 )
 
 // hostDNS is one DNS setting the client holds in the host's resolver
-// manager: the tunnel's default resolver, or the service zone's
+// manager: the tunnel's default resolver, or the private zone's
 // (service-publication.md §5.3). It keeps a private resolver, one that
-// answers at a service subnet's first host, consistent with that
-// subnet's route, as the client keeps the route itself: the resolver
-// stays installed only while its subnet is routed. One that is not this
-// session's is withdrawn before the route changes, and a removal that
-// cannot be confirmed fails the network's setup, keeping the means to
-// retry it.
+// answers in the tunnel network, consistent with that network's route,
+// as the client keeps the route itself: the resolver stays installed
+// only while its network is routed. One that is not this session's is
+// withdrawn before the route changes, and a removal that cannot be
+// confirmed fails the network's setup, keeping the means to retry it.
 type hostDNS struct {
 	configure func(addr netip.Addr) (func() error, error)
 	// restores says a failed configure may leave the earlier setting
@@ -24,7 +23,7 @@ type hostDNS struct {
 	restores bool
 
 	at      netip.Addr   // the resolver installed; zero if unknown
-	subnet  netip.Prefix // the service subnet it depends on; zero if none
+	subnet  netip.Prefix // the route it depends on (the tunnel network); zero if none
 	unknown bool         // what is installed is unknown (a failed removal)
 	remove  func() error // removes what is installed; nil if nothing is
 }

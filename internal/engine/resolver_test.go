@@ -17,7 +17,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	gvipv4 "gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 
-	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/session"
 	"github.com/laneshetron/arc/internal/wire"
 )
@@ -129,7 +128,7 @@ func parseReply(t *testing.T, msg []byte) reply {
 
 // udpAsk asks the rig's resolver q over UDP from the application,
 // returning the reply or nil if none comes within wait.
-func (r *serviceRig) udpAsk(t *testing.T, q []byte, wait time.Duration) []byte {
+func (r *relayRig) udpAsk(t *testing.T, q []byte, wait time.Duration) []byte {
 	t.Helper()
 	res := r.resolver()
 	conn, err := gonet.DialUDP(r.app, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(res.As4()), Port: 53}, gvipv4.ProtocolNumber)
@@ -151,7 +150,7 @@ func (r *serviceRig) udpAsk(t *testing.T, q []byte, wait time.Duration) []byte {
 
 // tcpAsk asks the rig's resolver each query in turn over one TCP
 // connection.
-func (r *serviceRig) tcpAsk(t *testing.T, ctx context.Context, qs ...[]byte) [][]byte {
+func (r *relayRig) tcpAsk(t *testing.T, ctx context.Context, qs ...[]byte) [][]byte {
 	t.Helper()
 	conn, _, err := r.dial(t, ctx, netip.AddrPortFrom(r.resolver(), 53))
 	if err != nil {
@@ -178,51 +177,38 @@ func (r *serviceRig) tcpAsk(t *testing.T, ctx context.Context, qs ...[]byte) [][
 }
 
 // resolver is the rig client's private resolver: its tunnel network's
-// (FeatureTunnelDNS), or, for a client from before it, its service
-// subnet's first host.
-func (r *serviceRig) resolver() netip.Addr {
-	if r.legacyDNS {
-		return r.st.ServiceNet.Prefix.Addr().Next()
-	}
+// (FeatureTunnelDNS).
+func (r *relayRig) resolver() netip.Addr {
 	return wire.TunnelResolver(r.lease.As4(), 24)
 }
 
-// TestPrivateResolver: the relay answers a session's DNS at its service
-// subnet's first host (service-publication.md §5.3), over UDP and TCP:
-// a service's name with its address only for a device granted it, the
-// same negative answer for an unknown name and an ungranted one, and
-// other names from the upstream resolver.
+// TestPrivateResolver: the relay answers a session's DNS at its tunnel
+// network's last host (service-publication.md §5.3), over UDP and TCP,
+// with no splitting of ordinary TCP: a device's name of the account with
+// its address, the same empty answer for every other name in the zone,
+// and other names from the upstream resolver.
 func TestPrivateResolver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	upstream := upstreamDNS(t)
-	rig := startServiceRig(t, ctx, rigOptions{names: []string{"web"}, relay: RelayConfig{PrivateDNS: true, DNSUpstream: upstream}})
-	// A service the laptop has no grant for.
-	rig.apply(t, func(st *accounts.State) (string, error) {
-		return accounts.AddService(st, "ops/mail", &accounts.ServiceRequest{Port: 25, Provider: "relay", Target: "tcp:127.0.0.1:1"}, time.Now())
-	})
-	web := rig.services[0].Addr()
+	rig := startRig(t, ctx, rigOptions{relay: RelayConfig{PrivateDNS: true, DNSUpstream: upstream}})
+	if rig.resolver() != netip.MustParseAddr("10.77.0.254") {
+		t.Fatalf("resolver %v, want the /24's last host", rig.resolver())
+	}
 
-	got := parseReply(t, rig.udpAsk(t, query(t, 7, "WEB.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second))
-	if got.id != 7 || got.rcode != dnsmessage.RCodeSuccess || len(got.answers) != 1 || got.answers[0] != web {
-		t.Fatalf("granted service: %+v, want %v", got, web)
+	self := parseReply(t, rig.udpAsk(t, query(t, 7, "Laptop.OPS.arc.internal.", dnsmessage.TypeA), 5*time.Second))
+	if self.id != 7 || self.rcode != dnsmessage.RCodeSuccess || len(self.answers) != 1 || self.answers[0] != rig.lease {
+		t.Fatalf("device name: %+v, want %v", self, rig.lease)
 	}
-	// Unknown and ungranted alike: the name exists, with no records.
-	unknown := parseReply(t, rig.udpAsk(t, query(t, 8, "nope.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second))
-	ungranted := parseReply(t, rig.udpAsk(t, query(t, 8, "mail.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second))
-	if unknown.rcode != dnsmessage.RCodeSuccess || len(unknown.answers) != 0 || unknown.authorities != 1 {
-		t.Errorf("unknown: %+v", unknown)
+	// Any other name in the zone: the name exists, with no records.
+	for _, name := range []string{"nope.ops.arc.internal.", "laptop.other.arc.internal.", "ops.arc.internal."} {
+		if got := parseReply(t, rig.udpAsk(t, query(t, 8, name, dnsmessage.TypeA), 5*time.Second)); got.rcode != dnsmessage.RCodeSuccess ||
+			len(got.answers) != 0 || got.authorities != 1 {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
-	if ungranted.rcode != unknown.rcode || len(ungranted.answers) != 0 || ungranted.authorities != unknown.authorities {
-		t.Errorf("ungranted %+v differs from unknown %+v", ungranted, unknown)
-	}
-	// A device of the account: the laptop's own name is its address.
-	if self := parseReply(t, rig.udpAsk(t, query(t, 11, "Laptop.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second)); self.rcode != dnsmessage.RCodeSuccess ||
-		len(self.answers) != 1 || self.answers[0] != rig.lease {
-		t.Errorf("device name: %+v, want %v", self, rig.lease)
-	}
-	// Another type of a granted name: no records, not an error.
-	if aaaa := parseReply(t, rig.udpAsk(t, query(t, 9, "web.ops.arc.internal.", dnsmessage.TypeAAAA), 5*time.Second)); aaaa.rcode != dnsmessage.RCodeSuccess || len(aaaa.answers) != 0 {
+	// Another type of a device's name: no records, not an error.
+	if aaaa := parseReply(t, rig.udpAsk(t, query(t, 9, "laptop.ops.arc.internal.", dnsmessage.TypeAAAA), 5*time.Second)); aaaa.rcode != dnsmessage.RCodeSuccess || len(aaaa.answers) != 0 {
 		t.Errorf("AAAA: %+v", aaaa)
 	}
 	// Other names go upstream, and come back under the client's ID.
@@ -235,29 +221,23 @@ func TestPrivateResolver(t *testing.T) {
 		t.Errorf("answered garbage: %x", out)
 	}
 
-	// TCP: the zone and the upstream, on one connection.
-	out := rig.tcpAsk(t, ctx, query(t, 1, "web.ops.arc.internal.", dnsmessage.TypeA), query(t, 2, "example.com.", dnsmessage.TypeA))
-	if a := parseReply(t, out[0]); a.id != 1 || len(a.answers) != 1 || a.answers[0] != web {
+	// TCP, split though ordinary splitting is off: the zone and the
+	// upstream, on one connection.
+	out := rig.tcpAsk(t, ctx, query(t, 1, "laptop.ops.arc.internal.", dnsmessage.TypeA), query(t, 2, "example.com.", dnsmessage.TypeA))
+	if a := parseReply(t, out[0]); a.id != 1 || len(a.answers) != 1 || a.answers[0] != rig.lease {
 		t.Errorf("TCP zone: %+v", a)
 	}
 	if a := parseReply(t, out[1]); a.id != 2 || len(a.answers) != 1 || a.answers[0] != netip.MustParseAddr("192.0.2.1") {
 		t.Errorf("TCP forwarded: %+v", a)
 	}
-
-	// Ungranting it hides the name at once: nothing is cached.
-	rig.apply(t, func(st *accounts.State) (string, error) { return accounts.UngrantService(st, "ops/web", "ops/laptop") })
-	if gone := parseReply(t, rig.udpAsk(t, query(t, 10, "web.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second)); len(gone.answers) != 0 ||
-		gone.rcode != unknown.rcode || gone.authorities != unknown.authorities {
-		t.Errorf("after the ungrant: %+v", gone)
-	}
 }
 
 // TestPrivateResolverOff: without PrivateDNS the relay advertises no
-// FeaturePrivateDNS, and the resolver's address answers nothing.
+// FeatureTunnelDNS, and the resolver's address answers nothing.
 func TestPrivateResolverOff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rig := startServiceRig(t, ctx, rigOptions{names: []string{"web"}})
+	rig := startRig(t, ctx, rigOptions{})
 	if out := rig.udpAsk(t, query(t, 7, "web.ops.arc.internal.", dnsmessage.TypeA), 500*time.Millisecond); out != nil {
 		t.Errorf("answered without private DNS: %x", out)
 	}
@@ -268,7 +248,7 @@ func TestPrivateResolverOff(t *testing.T) {
 func TestResolverOutsideZoneRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rig := startServiceRig(t, ctx, rigOptions{names: []string{"web"}, relay: RelayConfig{PrivateDNS: true}})
+	rig := startRig(t, ctx, rigOptions{relay: RelayConfig{PrivateDNS: true}})
 	got := parseReply(t, rig.udpAsk(t, query(t, 3, "example.com.", dnsmessage.TypeA), 5*time.Second))
 	if got.rcode != dnsmessage.RCodeRefused || len(got.answers) != 0 {
 		t.Errorf("%+v, want REFUSED", got)
@@ -280,7 +260,7 @@ func TestResolverOutsideZoneRefused(t *testing.T) {
 // packet to the address is taken, and a reply is a valid IPv4 UDP
 // packet back to the asker.
 func TestResolverPackets(t *testing.T) {
-	res, client := netip.MustParseAddr("10.78.0.1"), netip.MustParseAddrPort("10.77.0.2:5353")
+	res, client := netip.MustParseAddr("10.77.0.254"), netip.MustParseAddrPort("10.77.0.2:5353")
 	q := query(t, 1, "web.ops.arc.internal.", dnsmessage.TypeA)
 	pkt := udpPacket(client, netip.AddrPortFrom(res, 53), q)
 	if !isResolverQuery(pkt, res) {
@@ -315,7 +295,7 @@ func TestResolverPackets(t *testing.T) {
 }
 
 // fakeResolverGW admits sessions to their resolver until denied, and
-// knows no services.
+// knows no devices.
 type fakeResolverGW struct {
 	deny  atomic.Bool
 	asked atomic.Int32
@@ -324,10 +304,6 @@ type fakeResolverGW struct {
 func (g *fakeResolverGW) AllowResolver(*session.RelaySession) bool {
 	g.asked.Add(1)
 	return !g.deny.Load()
-}
-
-func (g *fakeResolverGW) ResolveService(*session.RelaySession, string) (*accounts.Service, error) {
-	return nil, &accounts.ServiceDenied{Reason: "none"}
 }
 
 func (g *fakeResolverGW) ResolveDevice(*session.RelaySession, string) []netip.Addr { return nil }
@@ -462,7 +438,7 @@ func TestResolverDeliverDeadline(t *testing.T) {
 func TestResolverAdmission(t *testing.T) {
 	res, gw := newTestResolver(t, upstreamDNS(t))
 	s := &session.RelaySession{}
-	resolverAddr := netip.MustParseAddr("10.78.0.1")
+	resolverAddr := netip.MustParseAddr("10.77.0.254")
 	src := netip.MustParseAddrPort("10.77.0.2:5353")
 	now := time.Now()
 	pkt := udpPacket(src, netip.AddrPortFrom(resolverAddr, 53), query(t, 1, "example.com.", dnsmessage.TypeA))
@@ -725,7 +701,7 @@ func TestResolverTCPValidation(t *testing.T) {
 func TestResolverStreamCap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rig := startServiceRig(t, ctx, rigOptions{names: []string{"web"}, relay: RelayConfig{PrivateDNS: true}})
+	rig := startRig(t, ctx, rigOptions{relay: RelayConfig{PrivateDNS: true}})
 	dst := netip.AddrPortFrom(rig.resolver(), 53)
 	q := query(t, 1, "web.ops.arc.internal.", dnsmessage.TypeA)
 	framed := append(binary.BigEndian.AppendUint16(nil, uint16(len(q))), q...)
@@ -752,7 +728,7 @@ func TestResolverStreamCap(t *testing.T) {
 
 // tcpConn opens a resolver connection and has it answer one query,
 // leaving it open.
-func (r *serviceRig) tcpConn(t *testing.T, ctx context.Context, dst netip.AddrPort, framed []byte) net.Conn {
+func (r *relayRig) tcpConn(t *testing.T, ctx context.Context, dst netip.AddrPort, framed []byte) net.Conn {
 	t.Helper()
 	conn, _, err := r.dial(t, ctx, dst)
 	if err != nil {
@@ -775,47 +751,4 @@ func (r *serviceRig) tcpConn(t *testing.T, ctx context.Context, dst netip.AddrPo
 func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // testResolver is the resolver address forwarded queries were asked at.
-var testResolver = netip.MustParseAddr("10.78.0.1")
-
-// TestTunnelResolver: the private resolver answers at the tunnel
-// network's resolver address with no service subnet at all, over UDP
-// and TCP: device names of the account, other names upstream.
-func TestTunnelResolver(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	rig := startServiceRig(t, ctx, rigOptions{noSubnet: true, relay: RelayConfig{PrivateDNS: true, DNSUpstream: upstreamDNS(t)}})
-	if rig.resolver() != netip.MustParseAddr("10.77.0.254") {
-		t.Fatalf("resolver %v, want the /24's last host", rig.resolver())
-	}
-	self := parseReply(t, rig.udpAsk(t, query(t, 3, "laptop.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second))
-	if self.rcode != dnsmessage.RCodeSuccess || len(self.answers) != 1 || self.answers[0] != rig.lease {
-		t.Errorf("device name over UDP: %+v, want %v", self, rig.lease)
-	}
-	replies := rig.tcpAsk(t, ctx, query(t, 4, "laptop.ops.arc.internal.", dnsmessage.TypeA), query(t, 5, "example.com.", dnsmessage.TypeA))
-	if got := parseReply(t, replies[0]); got.rcode != dnsmessage.RCodeSuccess || len(got.answers) != 1 || got.answers[0] != rig.lease {
-		t.Errorf("device name over TCP: %+v, want %v", got, rig.lease)
-	}
-	if got := parseReply(t, replies[1]); got.id != 5 || got.rcode != dnsmessage.RCodeSuccess || len(got.answers) == 0 {
-		t.Errorf("a name upstream over TCP: %+v", got)
-	}
-}
-
-// TestLegacyResolver: a client from before FeatureTunnelDNS still gets
-// its answers at the service subnet's first host.
-func TestLegacyResolver(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	rig := startServiceRig(t, ctx, rigOptions{names: []string{"web"}, legacyDNS: true,
-		relay: RelayConfig{PrivateDNS: true, DNSUpstream: upstreamDNS(t)}})
-	if rig.resolver() != netip.MustParseAddr("10.78.0.1") {
-		t.Fatalf("resolver %v", rig.resolver())
-	}
-	got := parseReply(t, rig.udpAsk(t, query(t, 7, "web.ops.arc.internal.", dnsmessage.TypeA), 5*time.Second))
-	if got.rcode != dnsmessage.RCodeSuccess || len(got.answers) != 1 || got.answers[0] != rig.services[0].Addr() {
-		t.Errorf("service name at the legacy resolver: %+v", got)
-	}
-	replies := rig.tcpAsk(t, ctx, query(t, 8, "laptop.ops.arc.internal.", dnsmessage.TypeA))
-	if got := parseReply(t, replies[0]); got.rcode != dnsmessage.RCodeSuccess || len(got.answers) != 1 || got.answers[0] != rig.lease {
-		t.Errorf("device name over TCP at the legacy resolver: %+v", got)
-	}
-}
+var testResolver = netip.MustParseAddr("10.77.0.254")

@@ -311,16 +311,12 @@ func (w *Writer) renewLocked(ctx context.Context) error {
 }
 
 // putLocked writes next as the next generation, holding the lease, and
-// on success makes it current. changed says whether to call OnState;
-// pruning, which retires expired services and grants, also does, so a
-// renewal that only expires records still reaches the gateway.
+// on success makes it current. changed says whether to call OnState.
 func (w *Writer) putLocked(ctx context.Context, next *State, changed bool) error {
 	sent, sentAt := w.now(), w.monoNow()
 	next.Generation = w.st.Generation + 1
 	next.Lease = Lease{Holder: w.Holder, Token: w.token, Expires: sent.Add(w.lease()).UTC().Truncate(time.Second)}
-	if next.Prune(sent) {
-		changed = true
-	}
+	next.Prune(sent)
 	if err := next.Validate(); err != nil {
 		return err
 	}

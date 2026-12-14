@@ -789,3 +789,55 @@ func TestInviteTemplate(t *testing.T) {
 		}
 	}
 }
+
+// retiredRegistry is a version-3 file, as a relay with the retired
+// service registry wrote it: a service subnet, two services, a grant and
+// a retired name.
+const retiredRegistry = `# arc-accounts 3 generation=7 lease=- service_net=10.78.0.0/16 service_next=10.78.0.5
+account 629ca611d598701c ops max_devices=5 invites=yes manage=yes
+account 10dff6629f1f8fe3 alexei max_devices=5 invites=yes manage=yes
+device 9b5366756eb9ed5a 629ca611d598701c laptop token=644fb49e5aeb57ab059553d88dd658227280f3510197be98e5cc43448bdbdbed front=e306a09ef0dc517f15d806dd8f3a34ee key=0600000000000000000000000000000000000000000000000000000000000000 lineage= created=2026-11-15T12:00:00Z
+device e4583ab4afa1eab1 10dff6629f1f8fe3 desktop token=098568daa6ea0f0e0e444f6dfef0e5937327bbdac5d33bc73b58332bd6f65704 front=dd820c4ff7f0e9bbf844800fa0835aa9 key=0700000000000000000000000000000000000000000000000000000000000000 lineage= created=2026-11-15T12:00:00Z
+service dcc8e8d467e25e7ea038617c7c2bd2cf 629ca611d598701c mailbox addr=10.78.0.2 port=443 provider=relay target=unix:/run/mailbox.sock gen=1 created=2026-11-15T12:00:00Z expires=2026-11-15T13:00:00Z
+service b90ded000de6fdebb71f6d0d780d6f04 10dff6629f1f8fe3 ssh addr=10.78.0.3 port=22 provider=e4583ab4afa1eab1 target=label:ssh gen=2 created=2026-11-15T12:00:00Z
+grant d76b0e902a4ff851 b90ded000de6fdebb71f6d0d780d6f04 device=9b5366756eb9ed5a created=2026-11-15T12:00:00Z expires=2026-11-16T12:00:00Z
+retired gone.ops at=2026-11-15T12:00:00Z
+`
+
+// TestRetiredRegistryLoads: a version-3 file loads with its registry
+// ignored, and is written back as version 2, which every relay reads.
+// Registry records stay unknown to version 2, and a later version is
+// refused rather than read as a tokens file.
+func TestRetiredRegistryLoads(t *testing.T) {
+	st, err := Parse([]byte(retiredRegistry), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Generation != 7 || len(st.Accounts) != 2 || len(st.Devices) != 2 {
+		t.Fatalf("parsed %+v", st)
+	}
+	data := string(st.Marshal())
+	if first, _, _ := strings.Cut(data, "\n"); first != header+" generation=7 lease=-" {
+		t.Errorf("header %q", first)
+	}
+	for _, kind := range []string{"service ", "grant ", "retired "} {
+		if strings.Contains(data, "\n"+kind) {
+			t.Errorf("wrote a %q record:\n%s", kind, data)
+		}
+	}
+	if again, err := Parse([]byte(data), t0); err != nil || len(again.Devices) != 2 {
+		t.Errorf("version 2 back: %v", err)
+	}
+
+	v2 := strings.Replace(retiredRegistry, "# arc-accounts 3", header, 1)
+	if _, err := Parse([]byte(v2), t0); err == nil {
+		t.Error("version 2 took the registry's header fields")
+	}
+	v2 = strings.Replace(v2, " service_net=10.78.0.0/16 service_next=10.78.0.5", "", 1)
+	if _, err := Parse([]byte(v2), t0); err == nil {
+		t.Error("version 2 took registry records")
+	}
+	if _, err := Parse([]byte("# arc-accounts 4 generation=1 lease=-\n"), t0); err == nil {
+		t.Error("parsed a version-4 file")
+	}
+}

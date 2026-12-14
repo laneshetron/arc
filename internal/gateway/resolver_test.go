@@ -76,7 +76,6 @@ func TestResolveDevice(t *testing.T) {
 	g.leased[at(8)] = lease{account: ops, device: dev(8), name: "TWIN", session: &session.RelaySession{}}
 	g.leased[at(9)] = lease{account: ops, device: dev(9), name: "web", session: &session.RelaySession{}}
 	g.leased[at(10)] = lease{account: ops, device: dev(10), name: "under_score", session: &session.RelaySession{}}
-	g.st = &accounts.State{RetiredServices: []*accounts.Retired{{Name: "web.ops"}}}
 
 	for name, want := range map[string][]netip.Addr{
 		"desktop.ops":     {at(2), at(3)},
@@ -85,7 +84,7 @@ func TestResolveDevice(t *testing.T) {
 		"idle.ops":        nil,
 		"gone.ops":        nil,
 		"twin.ops":        nil,
-		"web.ops":         nil, // a service's name
+		"web.ops":         {at(9)}, // once a service's name, now a device's
 		"under_score.ops": nil,
 		"desktop.other":   nil,
 	} {

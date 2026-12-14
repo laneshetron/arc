@@ -82,11 +82,6 @@ type ClientEvent interface{ clientEvent() }
 // Established reports that the session is active.
 type Established struct {
 	Config wire.AuthResult
-	// ServiceSubnet is the relay's service subnet, as SERVICE_SUBNET
-	// announced it for the session's lifetime, or the zero prefix if the
-	// relay announced none (service-publication.md §5.1). It is valid
-	// only with Config's FeatureServices and FeatureStreams.
-	ServiceSubnet netip.Prefix
 }
 
 // Enrolled reports the relay's ENROLLED: the client's enrollment
@@ -170,13 +165,8 @@ type Client struct {
 	conn     *conn
 	config   wire.AuthResult
 	enrolled bool // ENROLLED reported
-	// While authenticating, a successful AUTH_RESULT advertising
-	// FeatureServices waits in result for SERVICE_SUBNET, which may
-	// arrive before or after it, in serviceNet.
-	result     *wire.AuthResult
-	serviceNet netip.Prefix
-	slots      []pathSlot
-	current    *path // primary path
+	slots    []pathSlot
+	current  *path // primary path
 	// Loss-driven moves of the primary (loss.go): when the next check is
 	// due and the earliest the primary may move again.
 	lossCheckAt, lossMoveAt time.Time
@@ -326,7 +316,6 @@ func (c *Client) startHandshake(now time.Time) error {
 	}
 	c.state, c.hs, c.cookie, c.conn, c.slots, c.current = StateHandshaking, hs, nil, nil, nil, nil
 	c.flows = flowTable{}
-	c.result, c.serviceNet = nil, netip.Prefix{} // a new session is announced afresh
 	c.attemptStart = now
 	c.attempts++
 	c.sendInit(now)
@@ -499,8 +488,6 @@ func (c *Client) handleData(now time.Time, b []byte) {
 		switch f := f.(type) {
 		case wire.AuthResult:
 			c.onAuthResult(now, f)
-		case wire.ServiceSubnet:
-			c.onServiceSubnet(now, f)
 		case wire.Enrolled:
 			if !c.enrolled {
 				c.enrolled = true
@@ -688,19 +675,6 @@ func (c *Client) onChallenge(now time.Time, p *path, f wire.PathChallenge) {
 	}
 }
 
-// onServiceSubnet takes the relay's SERVICE_SUBNET while authenticating:
-// the session's for its lifetime, so a repeat, or one once active,
-// changes nothing. It completes an AUTH_RESULT waiting for it.
-func (c *Client) onServiceSubnet(now time.Time, f wire.ServiceSubnet) {
-	if c.state != StateAuthenticating || c.serviceNet.IsValid() {
-		return
-	}
-	c.serviceNet = f.Prefix
-	if c.result != nil {
-		c.onAuthResult(now, *c.result)
-	}
-}
-
 func (c *Client) onAuthResult(now time.Time, r wire.AuthResult) {
 	if c.state != StateAuthenticating {
 		return // duplicate or a credential refresh acknowledgement
@@ -721,16 +695,9 @@ func (c *Client) onAuthResult(now time.Time, r wire.AuthResult) {
 		c.events = append(c.events, Closed{Err: err})
 		return
 	}
-	services := r.Features&wire.FeatureServices != 0 && r.Features&wire.FeatureStreams != 0
-	if services && !c.serviceNet.IsValid() {
-		c.result = &r // wait for SERVICE_SUBNET
-		return
-	}
-	if !services {
-		c.serviceNet = netip.Prefix{} // announced without the features: ignored
-		r.Features &^= wire.FeaturePrivateDNS
-	}
-	c.result = nil
+	// A relay from before their retirement may still offer the service
+	// subnet and its resolver (wire.RetiredFeatures): neither is used.
+	r.Features &^= wire.RetiredFeatures
 	c.config = r
 	c.state = StateActive
 	p0 := c.conn.path(0)
@@ -747,7 +714,7 @@ func (c *Client) onAuthResult(now time.Time, r wire.AuthResult) {
 	}
 	c.conn.keepalive = c.keepalive()
 	c.conn.probe(now, p0)
-	c.events = append(c.events, Established{Config: r, ServiceSubnet: c.serviceNet})
+	c.events = append(c.events, Established{Config: r})
 }
 
 // updateRedundancy applies the redundancy policy to the current primary

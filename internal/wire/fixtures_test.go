@@ -306,10 +306,6 @@ func checkFrameFields(t *testing.T, fr Frame, fields map[string]any) {
 		if hex.EncodeToString(v.RequestID[:]) != fields["request_id_hex"] || v.Status != ErrorCode(num("status")) {
 			t.Errorf("REVOKE_RESULT = %+v", v)
 		}
-	case ServiceSubnet:
-		if v.Prefix.String() != fields["prefix"] {
-			t.Errorf("SERVICE_SUBNET = %+v", v)
-		}
 	case Enrolled:
 		if hex.EncodeToString(v.DeviceID[:]) != fields["device_id_hex"] || v.Name != fields["name"] {
 			t.Errorf("ENROLLED = %+v", v)

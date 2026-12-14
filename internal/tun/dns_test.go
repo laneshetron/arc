@@ -112,7 +112,7 @@ func TestDNSZone(t *testing.T) {
 		t.Fatalf("every name after the zone: %v %v", calls, err)
 	}
 	// A failed change to a zone removes the link's settings, rather than
-	// restore a resolver that may be an old service subnet's.
+	// restore a resolver that may be an old tunnel network's.
 	calls = nil
 	failure := errors.New("failed")
 	failing := func(args ...string) error {

@@ -13,7 +13,6 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/laneshetron/arc/internal/accounts"
-	"github.com/laneshetron/arc/internal/engine"
 )
 
 // defaultConfig is the configuration file arc-relay reads when -config is
@@ -49,7 +48,7 @@ type Config struct {
 	Offload    bool   `yaml:"offload"`    // UDP GSO/GRO
 	Redundancy bool   `yaml:"redundancy"` // honor clients' requests to duplicate downlink traffic
 	FEC        bool   `yaml:"fec"`        // forward error correction for clients' traffic
-	SplitTCP   string `yaml:"split-tcp"`  // all, services-only or off
+	SplitTCP   string `yaml:"split-tcp"`  // all or off (services-only, retired, runs as off)
 
 	Accounts AccountsConfig `yaml:"accounts"`
 	TLS      TLSConfig      `yaml:"tls"`
@@ -94,14 +93,16 @@ type LimitsConfig struct {
 	HandshakesPerSource int `yaml:"handshakes-per-source"`
 }
 
-// ServicesConfig bounds service connections.
+// ServicesConfig is the retired service data plane's section, still read
+// so that a file written for it starts the relay.
 type ServicesConfig struct {
 	// DNS is private-dns's former name, still read; it may not
 	// contradict private-dns.
-	DNS                  *bool `yaml:"dns"`
-	MaxStreamsPerSession int   `yaml:"max-streams-per-session"`
-	MaxConnsPerService   int   `yaml:"max-conns-per-service"`
-	MaxConns             int   `yaml:"max-conns"`
+	DNS *bool `yaml:"dns"`
+	// The service connection limits, read and ignored (retiredKeys).
+	MaxStreamsPerSession int `yaml:"max-streams-per-session"`
+	MaxConnsPerService   int `yaml:"max-conns-per-service"`
+	MaxConns             int `yaml:"max-conns"`
 }
 
 // defaultRelayConfig is the configuration with no file.
@@ -114,8 +115,6 @@ func defaultRelayConfig() Config {
 		TLS: TLSConfig{Cert: "relay.crt", Key: "relay.tls.key", HandshakeTimeout: 10 * time.Second,
 			MaxConns: 4096, MaxHandshakes: 128, MaxConnsPerSource: 64},
 		Limits: LimitsConfig{Sessions: 1024, PendingHandshakes: 4096, HandshakesPerSecond: 256, HandshakesPerSource: 8},
-		Services: ServicesConfig{MaxStreamsPerSession: engine.DefaultMaxServiceStreams,
-			MaxConnsPerService: engine.DefaultMaxServiceConns, MaxConns: engine.DefaultMaxServiceTotal},
 	}
 }
 
@@ -158,21 +157,17 @@ func (c *Config) validate() error {
 	l, s, t := c.Limits, c.Services, c.TLS
 	switch {
 	case c.SplitTCP != "all" && c.SplitTCP != "services-only" && c.SplitTCP != "off":
-		return fmt.Errorf("split-tcp %q: want all, services-only or off", c.SplitTCP)
+		return fmt.Errorf("split-tcp %q: want all or off", c.SplitTCP)
 	case l.Sessions <= 0 || l.PendingHandshakes <= 0 || l.HandshakesPerSecond <= 0 || l.HandshakesPerSource <= 0:
 		return errors.New("limits must be positive")
 	case t.MaxConns <= 0 || t.MaxHandshakes <= 0 || t.MaxConnsPerSource <= 0 || t.HandshakeTimeout <= 0:
 		return errors.New("tls limits and handshake-timeout must be positive")
-	case s.MaxStreamsPerSession < 1 || s.MaxConnsPerService < 1 || s.MaxConns < 1:
-		return errors.New("services limits must be at least 1")
 	case c.PrivateDNS != nil && s.DNS != nil && *c.PrivateDNS != *s.DNS:
 		return errors.New("private-dns and services.dns (its former name) disagree: set private-dns alone")
 	case c.MTU < 1280 || c.MTU > 65535:
 		return fmt.Errorf("mtu %d: want 1280 to 65535", c.MTU)
 	case t.Listen != "" && c.Front.Listen != "":
 		return errors.New("tls.listen and front.listen are exclusive: the engine carries one stream carrier")
-	case c.SplitTCP == "services-only" && c.Accounts.Store == "":
-		return errors.New("split-tcp: services-only needs accounts.store, which holds the services")
 	case c.Front.Listen != "" && c.Accounts.Store != "":
 		return errors.New("front.listen needs tokens-file: the front admits by plaintext tokens, which accounts.store does not keep")
 	case c.Accounts.InviteKeyFile != "" && c.Accounts.Store == "":
@@ -200,6 +195,34 @@ func (c *Config) validate() error {
 	}
 	return nil
 }
+
+// retiredKeys lists the settings of the retired service data plane the
+// configuration sets, which the relay reads and ignores (services.dns
+// aside: private-dns's former name, which it still honors). Each is
+// worth a warning: services.max-* limit nothing now, and split-tcp:
+// services-only, which accepted service streams alone, runs as off.
+func (c *Config) retiredKeys() []string {
+	var keys []string
+	s := c.Services
+	for _, k := range []struct {
+		name string
+		set  bool
+	}{
+		{"services.max-streams-per-session", s.MaxStreamsPerSession != 0},
+		{"services.max-conns-per-service", s.MaxConnsPerService != 0},
+		{"services.max-conns", s.MaxConns != 0},
+		{"split-tcp: services-only", c.SplitTCP == "services-only"},
+	} {
+		if k.set {
+			keys = append(keys, k.name)
+		}
+	}
+	return keys
+}
+
+// noStreams reports whether the relay refuses clients' streams:
+// split-tcp off, or services-only, now that there are no services.
+func (c *Config) noStreams() bool { return c.SplitTCP != "all" }
 
 // privateDNS reports whether the private resolver runs: private-dns, or
 // its former name services.dns, else on.
