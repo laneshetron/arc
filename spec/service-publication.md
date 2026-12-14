@@ -409,7 +409,7 @@ configured DNS TCP endpoint, but resets non-service destination
 opens with UNAUTHORIZED. All preserves ordinary egress policy
 in addition to service dispatch. Existing configurations retain
 their meanings; services-only is explicit opt-in, not an implicit
-change to -no-split-tcp. Diagnostics negotiation remains independent.
+change to `split-tcp: off`. Diagnostics negotiation remains independent.
 Configure consumers of services-only relays with ordinary splitting
 off; old clients that split arbitrary destinations may receive resets.
 Services-only needs no capability bit of its own.
@@ -551,18 +551,18 @@ Raw IP and stream modes:
   forwarding, whatever the protocol, the fragment or the service state,
   and RelayAccess does not exempt it. Ordinary dials into the subnet are
   refused.
-- `arc-relay -split-tcp-services-only` advertises STREAMS but resets
-  non-service opens with UNAUTHORIZED. It leaves raw IP and diagnostics
-  unchanged, needs `-accounts-store`, and is exclusive with
-  `-no-split-tcp`.
+- `split-tcp: services-only` in the relay's configuration advertises
+  STREAMS but resets non-service opens with UNAUTHORIZED. It leaves raw
+  IP and diagnostics unchanged and needs `accounts.store`; the setting's
+  values (`all`, `services-only`, `off`) are exclusive by construction.
 
 Limits: service streams share the session's 256-stream cap with
 ordinary and diagnostics streams.
-- `-max-service-streams` (default 128) bounds one session's service
+- `services.max-streams-per-session` (default 128) bounds one session's service
   streams.
-- `-max-service-conns` (default 1024) bounds one service's connections
+- `services.max-conns-per-service` (default 1024) bounds one service's connections
   across the relay.
-- `-max-service-total` (default 4096) bounds all service connections of
+- `services.max-conns` (default 4096) bounds all service connections of
   the relay.
 - All three count connections from admission until settled: dialing,
   including canceled dials not yet back, and bridged.

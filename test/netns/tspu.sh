@@ -108,10 +108,19 @@ RELAY_PUB=$("$BIN/arc-relay" pubkey <"$WORK/relay.key")
 echo tok >"$WORK/tokens"
 echo tok >"$WORK/token"
 "$BIN/arc-relay" gencert -hosts $HOSTING -cert "$WORK/relay.crt" -key "$WORK/relay.tls.key" 2>/dev/null
-$S "$BIN/arc-relay" run -listen $HOSTING:4433 -key-file "$WORK/relay.key" \
-  -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-  -front-listen $HOSTING:443 -tls-cert "$WORK/relay.crt" -tls-key "$WORK/relay.tls.key" \
-  -network 10.77.0.1/16 >"$WORK/relay.log" 2>&1 &
+cat >"$WORK/relay.yaml" <<EOF
+listen: $HOSTING:4433
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tokens-file: $WORK/tokens
+network: 10.77.0.1/16
+front:
+  listen: $HOSTING:443
+tls:
+  cert: $WORK/relay.crt
+  key: $WORK/relay.tls.key
+EOF
+$S "$BIN/arc-relay" run -config "$WORK/relay.yaml" >"$WORK/relay.log" 2>&1 &
 PIDS+=("$!")
 wait_until 10 $S ip addr show arc0 || { fail "relay up"; exit 1; }
 

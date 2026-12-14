@@ -42,11 +42,26 @@ STORE="file:$WORK/accounts"
 CTL="$WORK/control"
 ACCOUNTS=("$BIN/arc-relay" accounts -control "$CTL" -store "$STORE")
 
+# relay_config FILE LISTEN TUN NETWORK CONTROL [TOKENS_FILE]: writes a
+# relay configuration against the store, as holder relay-1.
+relay_config() {
+  cat >"$1" <<EOF
+listen: $2
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tun: $3
+network: $4
+accounts:
+  store: $STORE
+  control: $5
+  holder: relay-1
+EOF
+  [[ -z ${6:-} ]] || echo "tokens-file: $6" >>"$1"
+}
+relay_config "$WORK/relay.yaml" 192.168.10.2:4433 arc0 10.77.0.1/16 "$CTL" "$WORK/tokens"
+
 start_relay() {
-  $R "$BIN/arc-relay" run -listen 192.168.10.2:4433 -key-file "$WORK/relay.key" \
-    -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-    -accounts-store "$STORE" -accounts-control "$CTL" -accounts-holder relay-1 \
-    -network 10.77.0.1/16 >>"$WORK/relay.log" 2>&1 &
+  $R "$BIN/arc-relay" run -config "$WORK/relay.yaml" >>"$WORK/relay.log" 2>&1 &
   RELAY_PID=$!
   PIDS+=("$RELAY_PID")
 }
@@ -114,9 +129,8 @@ wait_for 10 "crashed relay retakes its lease" bash -c "[ \$(grep -c 'accounts le
 
 # Another relay with the same holder name but its own control directory
 # is a different instance: it waits for the lease instead of taking it.
-$R "$BIN/arc-relay" run -listen 192.168.10.2:4435 -key-file "$WORK/relay.key" -reset-secret-file "$WORK/reset.secret" \
-  -accounts-store "$STORE" -accounts-control "$WORK/control-twin" -accounts-holder relay-1 \
-  -tun arc2 -network 10.79.0.1/16 >"$WORK/twin.log" 2>&1 &
+relay_config "$WORK/twin.yaml" 192.168.10.2:4435 arc2 10.79.0.1/16 "$WORK/control-twin"
+$R "$BIN/arc-relay" run -config "$WORK/twin.yaml" >"$WORK/twin.log" 2>&1 &
 TWIN_PID=$!
 PIDS+=("$TWIN_PID")
 wait_for 10 "same-named relay waits" grep -q "waiting for the accounts lease" "$WORK/twin.log" &&
@@ -137,8 +151,8 @@ wait_for 90 "old holder loses the lease" grep -q "accounts lease lost" "$WORK/re
 kill "$TWIN_PID"; wait "$TWIN_PID" 2>/dev/null || true
 
 # A second relay process on the host is refused by the writer lock.
-if $R "$BIN/arc-relay" run -listen 192.168.10.2:4434 -key-file "$WORK/relay.key" -reset-secret-file "$WORK/reset.secret" \
-  -accounts-store "$STORE" -accounts-control "$CTL" -tun arc1 -network 10.78.0.1/16 >"$WORK/second.log" 2>&1; then
+relay_config "$WORK/second.yaml" 192.168.10.2:4434 arc1 10.78.0.1/16 "$CTL"
+if $R "$BIN/arc-relay" run -config "$WORK/second.yaml" >"$WORK/second.log" 2>&1; then
   fail "a second relay ran against the same control directory"
 else
   grep -q "another writer on this host" "$WORK/second.log" && pass "a second writer on the host is refused" ||

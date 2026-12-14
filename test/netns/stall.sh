@@ -54,20 +54,21 @@ $I iperf3 -s -D --logfile "$WORK/iperf-server.log"
 echo stall-token >"$WORK/tokens"
 cp "$WORK/tokens" "$WORK/token"
 RELAY_PUB=$("$BIN/arc-relay" pubkey <"$WORK/relay.key")
-RELAY= RELAY_ARGS=unset
-start_relay() { # start_relay [ARC_RELAY_FLAGS...]: (re)starts the relay unless already running with these flags
-  [[ $RELAY_ARGS == "$*" ]] && return
+cat >"$WORK/relay.yaml" <<EOF
+listen: 192.168.10.2:4433
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tokens-file: $WORK/tokens
+network: 10.77.0.1/16
+status-interval: 1s
+EOF
+RELAY=
+start_relay() { # start_relay: starts the relay unless already running
+  [[ -n $RELAY ]] && return
   stop_client
-  if [[ -n $RELAY ]]; then
-    kill "$RELAY"; wait "$RELAY" 2>/dev/null || true
-    wait_until 5 sh -c "! ip netns exec arc-r ip link show arc0"
-  fi
-  $R "$BIN/arc-relay" run -listen 192.168.10.2:4433 -key-file "$WORK/relay.key" \
-    -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-    -network 10.77.0.1/16 -status 1s "$@" >"$WORK/relay.log" 2>&1 &
+  $R "$BIN/arc-relay" run -config "$WORK/relay.yaml" >"$WORK/relay.log" 2>&1 &
   RELAY=$!
   PIDS+=("$RELAY")
-  RELAY_ARGS="$*"
   wait_until 10 $R ip addr show arc0
 }
 

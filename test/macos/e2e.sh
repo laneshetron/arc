@@ -57,11 +57,17 @@ echo "e2e-token" > "$WORK/tokens"
 echo "e2e-token" > "$WORK/token"
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
+cat >"$WORK/relay.yaml" <<'YAML'
+listen: 0.0.0.0:4433
+key-file: /work/relay.key
+reset-secret-file: /work/reset.secret
+tokens-file: /work/tokens
+network: 10.77.0.1/16
+YAML
 docker run -d --name "$NAME" --privileged -p 4433:4433/udp -v "$WORK:/work" \
   --entrypoint sh arc-e2e -c '
     ip addr add 192.0.2.1/32 dev lo
-    exec /arc/bin/arc-relay run -listen 0.0.0.0:4433 -key-file /work/relay.key \
-      -reset-secret-file /work/reset.secret -tokens-file /work/tokens -network 10.77.0.1/16' >/dev/null
+    exec /arc/bin/arc-relay run -config /work/relay.yaml' >/dev/null
 
 UNDERLAY=$(route -n get default | awk '/interface:/ {print $2}')
 HOST_IP=$(ipconfig getifaddr "$UNDERLAY")

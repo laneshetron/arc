@@ -1,37 +1,42 @@
 // Command arc-relay terminates ARC sessions and forwards their traffic
 // through a TUN interface.
 //
-//	arc-relay genkey > relay.key
-//	arc-relay pubkey < relay.key
-//	arc-relay run -key-file relay.key -tokens-file tokens -network 10.77.0.1/16
+//	arc-relay genkey > /etc/arc/relay.key
+//	arc-relay pubkey < /etc/arc/relay.key
+//	arc-relay run [-config /etc/arc/relay.yaml]
+//	arc-relay check-config [-config /etc/arc/relay.yaml]
+//
+// The relay's settings are in a YAML configuration (Config, and the
+// README's "Relay configuration"):
+//
+//	key-file: /etc/arc/relay.key
+//	tokens-file: /etc/arc/tokens
+//	network: 10.77.0.1/16
+//	deny: [172.31.0.0/16]
 //
 // The tokens file lists the accounts allowed in, one credential per line,
 // as NAME TOKEN [relay]. Clients of one account reach each other's tunnel
 // addresses; clients of different accounts never do. "relay" lets an
 // account's clients reach the relay host: its tunnel address, and the
 // addresses of its interfaces, by IP forwarding or split TCP. A bare TOKEN
-// line is an account of its own, without relay access. -deny keeps every
-// account from networks private to the operator:
-//
-//	arc-relay run ... -deny 172.31.0.0/16
+// line is an account of its own, without relay access. deny keeps every
+// account from networks private to the operator.
 //
 // To change accounts while the relay runs, keep them in a store instead
-// (seeded from the tokens file when empty), and use arc-relay accounts:
+// (accounts.store; seeded from the tokens file when empty), and use
+// arc-relay accounts:
 //
-//	arc-relay run ... -accounts-store file:/var/lib/arc/accounts
 //	arc-relay accounts add-token lane laptop
 //
-// For networks that block UDP, also accept TLS/TCP carriers (clients use
-// -tls and, for a self-signed certificate, -tls-ca relay.crt):
+// For networks that block UDP, also accept TLS/TCP carriers (tls.listen;
+// clients use -tls and, for a self-signed certificate, -tls-ca relay.crt),
+// with a certificate from, for instance:
 //
 //	arc-relay gencert -hosts relay.example.com,203.0.113.5
-//	arc-relay run ... -tls-listen 0.0.0.0:443
 //
-// Or front the carriers with an ordinary HTTPS site (clients use -front):
-// every visitor gets cover content, and an authenticated client's request
-// upgrades into the stream carrier.
-//
-//	arc-relay run ... -front-listen 0.0.0.0:443 -front-site cover/
+// Or front the carriers with an ordinary HTTPS site (front.listen; clients
+// use -front): every visitor gets cover content, and an authenticated
+// client's request upgrades into the stream carrier.
 //
 // The relay does not configure forwarding or NAT for the tunnel network;
 // enable net.ipv4.ip_forward and add a masquerade rule for the network on
@@ -83,6 +88,8 @@ func main() {
 		err = gencert(os.Args[2:])
 	case "run":
 		err = run(os.Args[2:])
+	case "check-config":
+		err = checkConfig(os.Args[2:])
 	case "accounts":
 		err = accountsCmd(os.Args[2:])
 	case "services":
@@ -97,8 +104,33 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [flags] | accounts [flags] COMMAND | services [flags] COMMAND")
+	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [-config FILE] | check-config [-config FILE] | accounts [flags] COMMAND | services [flags] COMMAND")
 	os.Exit(2)
+}
+
+// checkConfig reads and validates the relay's configuration as run would,
+// and nothing more: it opens no files the configuration names, and
+// touches no socket, store or interface. For deployment checks, such as
+// a systemd ExecStartPre.
+func checkConfig(args []string) error {
+	fs := flag.NewFlagSet("check-config", flag.ExitOnError)
+	configPath := configFlag(fs)
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("check-config: unexpected argument %q", fs.Arg(0))
+	}
+	explicit := false
+	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "config" })
+	_, read, err := readConfig(*configPath, explicit)
+	if err != nil {
+		return err
+	}
+	if read == "" {
+		fmt.Println("no configuration file; every setting has its default")
+		return nil
+	}
+	fmt.Println(read + ": ok")
+	return nil
 }
 
 func genkey() error {
@@ -127,7 +159,7 @@ func pubkey() error {
 	return nil
 }
 
-// gencert writes a self-signed certificate and key for -tls-listen.
+// gencert writes a self-signed certificate and key for tls.listen.
 // Clients trust it with -tls-ca pointing at the certificate.
 func gencert(args []string) error {
 	fs := flag.NewFlagSet("gencert", flag.ExitOnError)
@@ -151,56 +183,26 @@ func gencert(args []string) error {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	listen := fs.String("listen", "0.0.0.0:4433", "UDP address to listen on")
-	keyFile := fs.String("key-file", "relay.key", "relay static private key (from genkey)")
-	resetFile := fs.String("reset-secret-file", "reset.secret", "stateless reset secret; created if missing, keep it across restarts")
-	inviteKeyFile := fs.String("invite-key-file", "", "with -accounts-store: lets enrolled devices mint invites to their accounts, derived from this secret (created if missing). Keep it with the relay's key, across restarts and on every relay that serves the store: a relay with another key cannot answer a device's repeated request (default: off)")
-	storeURL := fs.String("accounts-store", "", "keep accounts in this store instead of reading -tokens-file once: s3://BUCKET/KEY (credentials and AWS_REGION from the environment or instance role) or file:PATH. The relay then changes accounts while it runs (arc-relay accounts), and authenticates only while it holds the store's writer lease; an empty store is seeded from -tokens-file, if it exists")
-	controlDir := fs.String("accounts-control", defaultControlDir, "with -accounts-store: directory for the control socket and the writer lock")
-	holder := fs.String("accounts-holder", defaultHolder(), "with -accounts-store: this relay's name in the writer lease, for operators")
-	accountsLease := fs.Duration("accounts-lease", accounts.DefaultLease, "with -accounts-store: writer lease length, the longest a store outage goes unnoticed by clients, and the longest a revocation takes to reach a relay that lost the store")
-	tokensFile := fs.String("tokens-file", "tokens", "client accounts, one credential per line: NAME TOKEN [relay], or a bare TOKEN for an account of its own; accounts cannot reach each other's clients, and only \"relay\" accounts reach the relay's tunnel address")
-	var deny []netip.Prefix
-	fs.Func("deny", "IPv4 prefix no client may reach, by IP forwarding or split TCP, e.g. the relay's VPC (repeatable); the relay host's own addresses stay reachable for \"relay\" accounts", func(v string) error {
-		p, err := netip.ParsePrefix(v)
-		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("want an IPv4 prefix, e.g. 172.31.0.0/16")
-		}
-		deny = append(deny, p.Masked())
-		return nil
-	})
-	tunName := fs.String("tun", "arc0", "TUN interface name")
-	diagDir := fs.String("diagnostics-dir", "", "accept clients' diagnostics uploads (arc-client -share-diagnostics) and keep each in this directory, under its account's name (default: off)")
-	network := fs.String("network", "10.77.0.1/16", "relay tunnel address and client network")
-	mtu := fs.Int("mtu", 1280, "tunnel MTU")
-	dns := fs.String("dns", "", "IPv4 resolver to offer clients")
-	noOffload := fs.Bool("no-offload", false, "send and receive without UDP GSO/GRO, for comparison")
-	status := fs.Duration("status", 0, "log each session's paths at this interval (0: off)")
-	tlsListen := fs.String("tls-listen", "", "TCP address for TLS/TCP carriers, e.g. 0.0.0.0:443 (default: off)")
-	tlsCamouflage := fs.Bool("tls-camouflage", false, "accept TLS carrier connections that present a browser's ALPN (h2, http/1.1) instead of arc/1, as clients posing as browsers do; the certificate should cover those cover names")
-	frontListen := fs.String("front-listen", "", "TCP address for the fail-closed HTTPS front, e.g. 0.0.0.0:443 (default: off; exclusive with -tls-listen): an ordinary HTTPS site to everyone, the stream carrier to requests authenticated by a token from -tokens-file")
-	frontSite := fs.String("front-site", "", "directory of cover content for -front-listen (default: a minimal built-in page)")
-	tlsCert := fs.String("tls-cert", "relay.crt", "TLS certificate (PEM) for -tls-listen")
-	tlsKey := fs.String("tls-key", "relay.tls.key", "TLS private key (PEM) for -tls-listen")
-	noFEC := fs.Bool("no-fec", false, "decline forward error correction for clients' traffic")
-	noStreams := fs.Bool("no-split-tcp", false, "decline to connect clients' TCP streams (split TCP)")
-	maxServiceStreams := fs.Int("max-service-streams", engine.DefaultMaxServiceStreams, "maximum service connections per session, of its 256 streams")
-	maxServiceConns := fs.Int("max-service-conns", engine.DefaultMaxServiceConns, "maximum connections to one service across the relay")
-	maxServiceTotal := fs.Int("max-service-total", engine.DefaultMaxServiceTotal, "maximum service connections across the relay, all services and sessions")
-	servicesOnly := fs.Bool("split-tcp-services-only", false, "accept clients' TCP streams to registered services only (see services), resetting all others; raw IP forwarding is unchanged (needs -accounts-store; exclusive with -no-split-tcp)")
-	noRedundancy := fs.Bool("no-redundancy", false, "decline clients' requests to duplicate downlink traffic on two paths")
-	maxSessions := fs.Int("max-sessions", 1024, "maximum authenticated sessions (pending handshakes have a separate budget)")
-	maxPending := fs.Int("max-pending", 4096, "maximum pending Noise handshakes")
-	handshakeRate := fs.Int("handshakes-per-second", 256, "global Noise handshake work rate and burst")
-	sourceRate := fs.Int("handshakes-per-source", 8, "per-source-IP Noise handshake work rate and burst")
-	maxTLS := fs.Int("max-tls-conns", 4096, "maximum pending and established TLS carrier connections combined (with -front-listen: all front connections, visitors included)")
-	maxTLSHandshakes := fs.Int("max-tls-handshakes", 128, "maximum pending TLS handshakes (with -front-listen: front connections that are not carriers, visitors included)")
-	maxTLSPerSource := fs.Int("max-tls-conns-per-source", 64, "maximum TLS carrier connections per TCP peer IP (with -front-listen: front connections, visitors included)")
-	tlsHandshakeTimeout := fs.Duration("tls-handshake-timeout", 10*time.Second, "time allowed for a TLS carrier handshake (with -front-listen: also each request's headers); lossy networks need several seconds")
+	configPath := configFlag(fs)
 	prof := profiling.Register(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), `usage: arc-relay run [-config FILE]
+
+The relay's settings are in its YAML configuration (README, "Relay
+configuration"), /etc/arc/relay.yaml unless -config names another.
+
+flags:`)
+		fs.PrintDefaults()
+	}
 	fs.Parse(args)
-	if *maxSessions <= 0 || *maxPending <= 0 || *handshakeRate <= 0 || *sourceRate <= 0 || *maxTLS <= 0 || *maxTLSHandshakes <= 0 || *maxTLSPerSource <= 0 || *tlsHandshakeTimeout <= 0 {
-		return errors.New("session, handshake and TLS limits must be positive")
+	if fs.NArg() > 0 {
+		return fmt.Errorf("run: unexpected argument %q; settings are in the configuration file", fs.Arg(0))
+	}
+	explicit := false
+	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "config" })
+	cfg, configFile, err := readConfig(*configPath, explicit)
+	if err != nil {
+		return err
 	}
 	stopProfiles, err := prof.Start()
 	if err != nil {
@@ -209,79 +211,74 @@ func run(args []string) error {
 	defer stopProfiles()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	listenAddr, err := netip.ParseAddrPort(*listen)
+	listenAddr, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil {
 		return err
 	}
-	netPrefix, err := netip.ParsePrefix(*network)
+	netPrefix, err := netip.ParsePrefix(cfg.Network)
+	if err != nil {
+		return fmt.Errorf("network: %w", err)
+	}
+	static, err := keyfile.LoadStatic(cfg.KeyFile)
 	if err != nil {
 		return err
 	}
-	static, err := keyfile.LoadStatic(*keyFile)
-	if err != nil {
-		return err
-	}
-	resetSecret, err := keyfile.LoadOrCreateSecret(*resetFile)
+	resetSecret, err := keyfile.LoadOrCreateSecret(cfg.ResetSecretFile)
 	if err != nil {
 		return err
 	}
 	var staticAccounts []gateway.Account
 	var writer *accounts.Writer
-	if *storeURL == "" {
-		lines, err := keyfile.ReadLines(*tokensFile)
+	if cfg.Accounts.Store == "" {
+		lines, err := keyfile.ReadLines(cfg.TokensFile)
 		if err != nil {
 			return err
 		}
 		if len(lines) == 0 {
-			return fmt.Errorf("%s: no tokens", *tokensFile)
+			return fmt.Errorf("%s: no tokens", cfg.TokensFile)
 		}
 		if staticAccounts, err = gateway.ParseAccounts(lines); err != nil {
-			return fmt.Errorf("%s: %w", *tokensFile, err)
+			return fmt.Errorf("%s: %w", cfg.TokensFile, err)
 		}
 	} else {
-		if *frontListen != "" {
-			return errors.New("-front-listen needs -tokens-file: the front admits by plaintext tokens, which -accounts-store does not keep")
-		}
-		store, err := openStore(*storeURL)
+		store, err := openStore(cfg.Accounts.Store)
 		if err != nil {
 			return err
 		}
-		writer = &accounts.Writer{Store: store, Holder: *holder, Lease: *accountsLease, Log: log,
+		writer = &accounts.Writer{Store: store, Holder: cfg.Accounts.Holder, Lease: cfg.Accounts.Lease, Log: log,
 			Seed: func() (*accounts.State, error) {
-				data, err := os.ReadFile(*tokensFile)
+				data, err := os.ReadFile(cfg.TokensFile)
 				if errors.Is(err, os.ErrNotExist) {
 					return &accounts.State{}, nil
 				}
 				if err != nil {
 					return nil, err
 				}
-				log.Info("accounts store is empty; seeding it from the tokens file", "file", *tokensFile)
+				log.Info("accounts store is empty; seeding it from the tokens file", "file", cfg.TokensFile)
 				return accounts.Parse(data, time.Now())
 			}}
 	}
 	gwCfg := gateway.Config{
-		Network: netPrefix, TunMTU: uint16(*mtu),
+		Network: netPrefix, TunMTU: uint16(cfg.MTU),
 		Keepalive: session.DefaultKeepalive, Idle: session.DefaultIdleTimeout,
-		Accounts: staticAccounts, Deny: deny,
+		Accounts: staticAccounts, Deny: cfg.Deny,
 	}
 	if writer != nil {
 		gwCfg.Gate, gwCfg.Commit, gwCfg.Log = writer.Serving, writer.Commit, log
-		if *inviteKeyFile != "" {
-			k, err := keyfile.LoadOrCreateSecret(*inviteKeyFile)
+		if cfg.Accounts.InviteKeyFile != "" {
+			k, err := keyfile.LoadOrCreateSecret(cfg.Accounts.InviteKeyFile)
 			if err != nil {
-				return fmt.Errorf("-invite-key-file: %w", err)
+				return fmt.Errorf("accounts.invite-key-file: %w", err)
 			}
 			gwCfg.InviteKey = k[:]
 		}
-	} else if *inviteKeyFile != "" {
-		return errors.New("-invite-key-file needs -accounts-store")
 	}
 	if gwCfg.HostAddrs, err = hostAddrs(); err != nil {
 		return err
 	}
-	if *dns != "" {
-		if gwCfg.DNS, err = netip.ParseAddr(*dns); err != nil {
-			return err
+	if cfg.DNS != "" {
+		if gwCfg.DNS, err = netip.ParseAddr(cfg.DNS); err != nil {
+			return fmt.Errorf("dns: %w", err)
 		}
 	}
 	gw, err := gateway.New(gwCfg)
@@ -295,10 +292,10 @@ func run(args []string) error {
 		// host's addresses and denied networks (service-publication.md
 		// §3.3).
 		avoid := gw.ServiceAvoid()
-		ctl := accounts.Control{Dir: *controlDir, RelayKey: static.Public, Avoid: avoid}
+		ctl := accounts.Control{Dir: cfg.Accounts.Control, RelayKey: static.Public, Avoid: avoid}
 		unlock, err := ctl.Lock()
 		if err != nil {
-			return fmt.Errorf("-accounts-control %s: %w", *controlDir, err)
+			return fmt.Errorf("accounts.control %s: %w", cfg.Accounts.Control, err)
 		}
 		defer unlock()
 		var servicesErr string
@@ -334,15 +331,15 @@ func run(args []string) error {
 		}()
 	}
 
-	dev, err := tun.Create(*tunName, *mtu)
+	dev, err := tun.Create(cfg.TUN, cfg.MTU)
 	if err != nil {
 		return fmt.Errorf("create TUN: %w", err)
 	}
 	defer dev.Close()
-	if err := dev.Configure(netPrefix, *mtu); err != nil {
+	if err := dev.Configure(netPrefix, cfg.MTU); err != nil {
 		return fmt.Errorf("configure %s: %w", dev.Name(), err)
 	}
-	conn, err := udp.Listen(listenAddr, udp.Options{NoOffload: *noOffload})
+	conn, err := udp.Listen(listenAddr, udp.Options{NoOffload: !cfg.Offload})
 	if err != nil {
 		return err
 	}
@@ -351,38 +348,36 @@ func run(args []string) error {
 	var streams engine.DatagramConn
 	tlsAddr := ""
 	attempts := engine.NewAttemptLog(log)
-	if *tlsListen != "" && *frontListen != "" {
-		return errors.New("-tls-listen and -front-listen are mutually exclusive: the engine carries one stream carrier")
-	}
-	if *tlsListen != "" {
-		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+	t := cfg.TLS
+	if t.Listen != "" {
+		cert, err := tls.LoadX509KeyPair(t.Cert, t.Key)
 		if err != nil {
-			return fmt.Errorf("-tls-listen: %w", err)
+			return fmt.Errorf("tls.listen: %w", err)
 		}
-		ln, err := stream.Listen(*tlsListen, stream.ListenerOptions{
-			TLS: &tls.Config{Certificates: []tls.Certificate{cert}}, Camouflage: *tlsCamouflage,
-			MaxConns: *maxTLS, MaxPending: *maxTLSHandshakes, MaxConnsPerSource: *maxTLSPerSource,
-			HandshakeTimeout: *tlsHandshakeTimeout, Report: attempts.TLS,
+		ln, err := stream.Listen(t.Listen, stream.ListenerOptions{
+			TLS: &tls.Config{Certificates: []tls.Certificate{cert}}, Camouflage: t.Camouflage,
+			MaxConns: t.MaxConns, MaxPending: t.MaxHandshakes, MaxConnsPerSource: t.MaxConnsPerSource,
+			HandshakeTimeout: t.HandshakeTimeout, Report: attempts.TLS,
 		})
 		if err != nil {
 			return err
 		}
 		defer ln.Close()
 		streams, tlsAddr = ln, ln.Addr().String()
-	} else if *frontListen != "" {
-		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+	} else if cfg.Front.Listen != "" {
+		cert, err := tls.LoadX509KeyPair(t.Cert, t.Key)
 		if err != nil {
-			return fmt.Errorf("-front-listen: %w", err)
+			return fmt.Errorf("front.listen: %w", err)
 		}
 		var site http.Handler
-		if *frontSite != "" {
-			site = http.FileServer(http.Dir(*frontSite))
+		if cfg.Front.Site != "" {
+			site = http.FileServer(http.Dir(cfg.Front.Site))
 		}
-		front, err := stream.ListenFront(*frontListen, stream.FrontOptions{
+		front, err := stream.ListenFront(cfg.Front.Listen, stream.FrontOptions{
 			TLS:    &tls.Config{Certificates: []tls.Certificate{cert}},
 			Tokens: gw.Tokens(), Site: site,
-			MaxConns: *maxTLS, MaxPending: *maxTLSHandshakes, MaxConnsPerSource: *maxTLSPerSource,
-			HandshakeTimeout: *tlsHandshakeTimeout, Report: attempts.TLS,
+			MaxConns: t.MaxConns, MaxPending: t.MaxHandshakes, MaxConnsPerSource: t.MaxConnsPerSource,
+			HandshakeTimeout: t.HandshakeTimeout, Report: attempts.TLS,
 		})
 		if err != nil {
 			return err
@@ -391,33 +386,26 @@ func run(args []string) error {
 		streams, tlsAddr = front, front.Addr().String()
 	}
 
-	if *maxServiceStreams < 1 || *maxServiceConns < 1 || *maxServiceTotal < 1 {
-		return errors.New("-max-service-streams, -max-service-conns and -max-service-total must be at least 1")
-	}
-	if *servicesOnly && *noStreams {
-		return errors.New("-split-tcp-services-only needs streams: drop -no-split-tcp")
-	}
-	if *servicesOnly && writer == nil {
-		return errors.New("-split-tcp-services-only needs -accounts-store, which holds the services")
-	}
-	log.Info("relay listening", "addr", conn.LocalAddr(), "tls", tlsAddr, "tun", dev.Name(), "network", netPrefix, "accounts_store", *storeURL,
-		"host_addrs", gwCfg.HostAddrs, "deny", deny, "diagnostics_dir", *diagDir,
+	log.Info("relay listening", "config", configFile, "addr", conn.LocalAddr(), "tls", tlsAddr, "tun", dev.Name(), "network", netPrefix, "accounts_store", cfg.Accounts.Store,
+		"host_addrs", gwCfg.HostAddrs, "deny", cfg.Deny, "diagnostics_dir", cfg.DiagnosticsDir,
 		"public_key", keyfile.Encode(static.Public))
 	rcfg := engine.RelayConfig{
 		Session: session.RelayConfig{
 			Static: static, ResetSecret: resetSecret, IdleTimeout: gwCfg.Idle + 10*time.Second,
-			NoRedundancy: *noRedundancy, NoFEC: *noFEC, NoStreams: *noStreams,
-			MaxSessions: *maxSessions, MaxPending: *maxPending, HandshakesPerSecond: *handshakeRate, HandshakesPerSource: *sourceRate,
+			NoRedundancy: !cfg.Redundancy, NoFEC: !cfg.FEC, NoStreams: cfg.SplitTCP == "off",
+			MaxSessions: cfg.Limits.Sessions, MaxPending: cfg.Limits.PendingHandshakes,
+			HandshakesPerSecond: cfg.Limits.HandshakesPerSecond, HandshakesPerSource: cfg.Limits.HandshakesPerSource,
 		},
-		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: *status,
-		Attempts: attempts, ServicesOnly: *servicesOnly,
-		MaxServiceStreams: *maxServiceStreams, MaxServiceConns: *maxServiceConns, MaxServiceTotal: *maxServiceTotal,
+		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: cfg.StatusInterval,
+		Attempts: attempts, ServicesOnly: cfg.SplitTCP == "services-only",
+		MaxServiceStreams: cfg.Services.MaxStreamsPerSession, MaxServiceConns: cfg.Services.MaxConnsPerService,
+		MaxServiceTotal: cfg.Services.MaxConns,
 	}
-	if *diagDir != "" {
-		if err := os.MkdirAll(*diagDir, 0o700); err != nil {
-			return fmt.Errorf("-diagnostics-dir: %w", err)
+	if cfg.DiagnosticsDir != "" {
+		if err := os.MkdirAll(cfg.DiagnosticsDir, 0o700); err != nil {
+			return fmt.Errorf("diagnostics-dir: %w", err)
 		}
-		rcfg.Diagnostics = &diag.Store{Dir: *diagDir}
+		rcfg.Diagnostics = &diag.Store{Dir: cfg.DiagnosticsDir}
 	}
 	err = engine.RunRelay(ctx, rcfg)
 	if ctx.Err() != nil {
