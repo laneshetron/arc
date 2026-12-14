@@ -4,6 +4,7 @@
 //	arc-relay genkey > /etc/arc/relay.key
 //	arc-relay pubkey < /etc/arc/relay.key
 //	arc-relay run [-config /etc/arc/relay.yaml]
+//	arc-relay check-config [-config /etc/arc/relay.yaml]
 //
 // The relay's settings are in a YAML configuration (Config, and the
 // README's "Relay configuration"):
@@ -87,6 +88,8 @@ func main() {
 		err = gencert(os.Args[2:])
 	case "run":
 		err = run(os.Args[2:])
+	case "check-config":
+		err = checkConfig(os.Args[2:])
 	case "accounts":
 		err = accountsCmd(os.Args[2:])
 	case "services":
@@ -101,8 +104,33 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [-config FILE] | accounts [flags] COMMAND | services [flags] COMMAND")
+	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [-config FILE] | check-config [-config FILE] | accounts [flags] COMMAND | services [flags] COMMAND")
 	os.Exit(2)
+}
+
+// checkConfig reads and validates the relay's configuration as run would,
+// and nothing more: it opens no files the configuration names, and
+// touches no socket, store or interface. For deployment checks, such as
+// a systemd ExecStartPre.
+func checkConfig(args []string) error {
+	fs := flag.NewFlagSet("check-config", flag.ExitOnError)
+	configPath := configFlag(fs)
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("check-config: unexpected argument %q", fs.Arg(0))
+	}
+	explicit := false
+	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "config" })
+	_, read, err := readConfig(*configPath, explicit)
+	if err != nil {
+		return err
+	}
+	if read == "" {
+		fmt.Println("no configuration file; every setting has its default")
+		return nil
+	}
+	fmt.Println(read + ": ok")
+	return nil
 }
 
 func genkey() error {

@@ -164,9 +164,13 @@ not provide expiring credentials.
 if it exists, or the file named by `-config` (which must exist; `-config ''`
 reads none). With no file, every setting has its default. `run`'s only
 other flags are `-cpuprofile` and `-memprofile`, for profiling a single run.
-An unknown key or a value of the wrong type is an error naming its line,
-and settings that cannot work together (such as `tls.listen` with
-`front.listen`) are refused before the relay starts. Relative paths are
+The file is one YAML document: a second (after `---`) is an error, not
+ignored. An unknown key or a value of the wrong type is an error naming
+its line, and settings that cannot work together (such as `tls.listen`
+with `front.listen`) are refused before the relay starts.
+`arc-relay check-config [-config FILE]` runs the same checks and nothing
+else (no secrets created, sockets opened, leases taken or interfaces
+configured), for deployment scripts or a systemd `ExecStartPre`. Relative paths are
 relative to the relay's working directory, so prefer absolute ones.
 
 Every setting, with its default:
@@ -192,7 +196,7 @@ accounts:
   store: ""                       # s3://BUCKET/KEY or file:PATH (off: tokens-file)
   control: /run/arc-relay         # control socket and writer lock directory
   holder: HOSTNAME                # this relay's name in the writer lease
-  lease: 15m                      # writer lease length
+  lease: 15m                      # writer lease length; at least 3m (renewed every minute)
   invite-key-file: ""             # lets devices mint invites; created if missing (off)
 tls:
   listen: ""                      # TCP address for TLS/TCP carriers, e.g. 0.0.0.0:443 (off)
@@ -233,7 +237,65 @@ accounts:
 
 `arc-relay accounts` and `arc-relay services` read the same file for
 `accounts.control` and `accounts.store` (their `-control` and `-store`),
-so they find the relay without repeating them.
+so they find the relay without repeating them. The two name one
+deployment, so the file supplies them only together: a `-store` or
+`-control` that differs from the file's needs the other flag too, and a
+command never reaches one relay's control socket with another's store.
+
+#### Migrating from `run` flags
+
+**Breaking change:** `arc-relay run` no longer takes setting flags; a
+former flag such as `-listen` is an error. Move each into the file,
+dropping the leading `-` and nesting the grouped ones:
+
+```sh
+# before
+arc-relay run -listen 0.0.0.0:4433 -key-file /etc/arc/relay.key \
+  -tls-listen 0.0.0.0:443 -tls-cert /etc/arc/relay.crt -tls-camouflage \
+  -accounts-store s3://bucket/arc -accounts-control /run/arc-relay \
+  -max-sessions 2048 -max-service-total 8192 \
+  -deny 172.31.0.0/16 -deny 10.0.0.0/8 -no-fec -split-tcp-services-only
+# after
+arc-relay run -config /etc/arc/relay.yaml
+```
+
+```yaml
+listen: 0.0.0.0:4433
+key-file: /etc/arc/relay.key
+deny: [172.31.0.0/16, 10.0.0.0/8]   # was repeated -deny
+fec: false                          # was -no-fec
+split-tcp: services-only            # was -split-tcp-services-only
+tls:
+  listen: 0.0.0.0:443               # was -tls-listen, and so on for -tls-*
+  cert: /etc/arc/relay.crt
+  camouflage: true
+accounts:
+  store: s3://bucket/arc            # was -accounts-store, and so on for -accounts-*
+  control: /run/arc-relay
+limits:
+  sessions: 2048                    # was -max-sessions
+services:
+  max-conns: 8192                   # was -max-service-total
+```
+
+The renamed settings:
+
+| Flag | Key |
+|---|---|
+| `-no-offload`, `-no-redundancy`, `-no-fec` | `offload: false`, `redundancy: false`, `fec: false` |
+| `-no-split-tcp`, `-split-tcp-services-only` | `split-tcp: off`, `split-tcp: services-only` |
+| `-invite-key-file` | `accounts.invite-key-file` |
+| `-tls-*`, `-front-*`, `-accounts-*` | the rest of the name under `tls`, `front`, `accounts` |
+| `-status` | `status-interval` |
+| `-max-sessions`, `-max-pending` | `limits.sessions`, `limits.pending-handshakes` |
+| `-handshakes-per-second`, `-handshakes-per-source` | `limits.handshakes-per-second`, `limits.handshakes-per-source` |
+| `-max-service-streams`, `-max-service-conns`, `-max-service-total` | `services.max-streams-per-session`, `services.max-conns-per-service`, `services.max-conns` |
+| `-max-tls-conns`, `-max-tls-handshakes`, `-max-tls-conns-per-source` | `tls.max-conns`, `tls.max-handshakes`, `tls.max-conns-per-source` |
+
+The other flags (`-listen`, `-network`, `-dns`, `-deny`, `-tokens-file`,
+`-diagnostics-dir`, `-mtu`, `-tun` and the rest) become top-level keys
+of the same name. Check the result with `arc-relay check-config` before
+restarting the relay.
 
 ### Accounts
 
@@ -282,7 +344,8 @@ arc-relay accounts remove alexei
 
 The commands talk to the running relay through its control socket
 (`accounts.control`, default `/run/arc-relay`, root only). With the relay
-stopped, they change the store themselves (`accounts.store`, or `-store`). Either way, a command succeeds only once the store has
+stopped, they change the store themselves (`accounts.store`, or `-store`
+with `-control`; see Relay configuration). Either way, a command succeeds only once the store has
 the change. If the store does not confirm a write and cannot be read back,
 the command says the outcome is unknown (and `add-token` still prints the
 token, in case the device was added): run `list` to see.

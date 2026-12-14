@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ split-tcp: services-only
 status-interval: 30s
 accounts:
   store: file:/var/lib/arc/accounts
-  lease: 90s
+  lease: 5m
 tls:
   listen: 0.0.0.0:443
   handshake-timeout: 3s
@@ -53,7 +54,7 @@ services:
 	want.FEC = false
 	want.SplitTCP = "services-only"
 	want.StatusInterval = 30 * time.Second
-	want.Accounts.Store, want.Accounts.Lease = "file:/var/lib/arc/accounts", 90*time.Second
+	want.Accounts.Store, want.Accounts.Lease = "file:/var/lib/arc/accounts", 5*time.Minute
 	want.TLS.Listen, want.TLS.HandshakeTimeout = "0.0.0.0:443", 3*time.Second
 	want.Services.MaxConns = 2048
 	if !reflect.DeepEqual(c, want) {
@@ -103,6 +104,15 @@ func TestConfigErrors(t *testing.T) {
 		{"services-only without store", "split-tcp: services-only\n", "needs accounts.store"},
 		{"front with store", "front:\n  listen: a\naccounts:\n  store: file:x\n", "front.listen needs tokens-file"},
 		{"invite key without store", "accounts:\n  invite-key-file: k\n", "invite-key-file needs accounts.store"},
+		{"bad listen", "listen: 4433\n", "listen:"},
+		{"bad network", "network: 10.77.0.1\n", "network:"},
+		{"bad dns", "dns: resolver\n", "dns:"},
+		{"lease zero", "accounts:\n  lease: 0s\n", "accounts.lease 0s"},
+		{"lease short", "accounts:\n  lease: 2m59s\n", "accounts.lease 2m59s: want at least 3m0s"},
+		// A second document would go unread, deny list and all.
+		{"second document", "listen: 0.0.0.0:4433\naccounts:\n  store: file:/a\n---\ndeny:\n  - 172.31.0.0/16\nsplit-tcp: services-only\n", "want one YAML document"},
+		{"invalid second document", "listen: 0.0.0.0:4433\n---\nlisen: [\n", "want one YAML document"},
+		{"empty second document", "listen: 0.0.0.0:4433\n---\n", "want one YAML document"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, _, err := readConfig(writeConfig(t, c.body), true)
@@ -110,6 +120,16 @@ func TestConfigErrors(t *testing.T) {
 				t.Errorf("%q: %v, want an error containing %q", c.body, err, c.want)
 			}
 		})
+	}
+}
+
+// TestConfigOneDocument: a lone document may open with --- (and an empty
+// file is no document), and the lease may be its minimum.
+func TestConfigOneDocument(t *testing.T) {
+	for _, body := range []string{"", "---\nlisten: 0.0.0.0:4433\n", "accounts:\n  lease: 3m\n"} {
+		if _, _, err := readConfig(writeConfig(t, body), true); err != nil {
+			t.Errorf("%q: %v", body, err)
+		}
 	}
 }
 
@@ -126,34 +146,109 @@ func TestRunTakesNoSettings(t *testing.T) {
 	}
 }
 
-// Operator commands take the store and control directory from the
-// relay's configuration, unless given on the command line.
+// Operator commands take the control directory and store from the
+// relay's configuration only as a pair: one given on the command line that
+// differs from the file needs the other given too, so neither half of the
+// configured deployment is mixed with another.
 func TestOperatorConfig(t *testing.T) {
-	p := writeConfig(t, "accounts:\n  control: /run/arc-a\n  store: file:/var/lib/arc/accounts\n")
-	newFS := func() (*flag.FlagSet, *string, *string) {
-		fs := flag.NewFlagSet("accounts", flag.ContinueOnError)
-		store := fs.String("store", "", "")
-		control := fs.String("control", defaultControlDir, "")
-		fs.String("config", defaultConfig, "")
-		return fs, store, control
+	const ctl, store = "/run/arc-a", "file:/var/lib/arc/accounts"
+	withStore := writeConfig(t, "accounts:\n  control: "+ctl+"\n  store: "+store+"\n")
+	noStore := writeConfig(t, "accounts:\n  control: "+ctl+"\n")
+	missing := filepath.Join(t.TempDir(), "none.yaml")
+	for _, c := range []struct {
+		name, config string
+		args         []string
+		control      string
+		store        string
+		err          string
+	}{
+		{"from the file", withStore, nil, ctl, store, ""},
+		{"both given", withStore, []string{"-control", "/run/b", "-store", "file:/b"}, "/run/b", "file:/b", ""},
+		{"same control", withStore, []string{"-control", ctl}, ctl, store, ""},
+		{"same store", withStore, []string{"-store", store}, ctl, store, ""},
+		{"other control", withStore, []string{"-control", "/run/b"}, "", "", "pass -store too"},
+		{"other store", withStore, []string{"-store", "file:/b"}, "", "", "pass -control too"},
+		{"other control, no store configured", noStore, []string{"-control", "/run/b"}, "/run/b", "", ""},
+		{"a store, none configured", noStore, []string{"-store", "file:/b"}, "", "", "pass -control too"},
+		{"no file", missing, []string{"-store", "file:/b"}, defaultControlDir, "file:/b", ""},
+		{"no file, defaults", missing, nil, defaultControlDir, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("accounts", flag.ContinueOnError)
+			s := fs.String("store", "", "")
+			ctlDir := fs.String("control", defaultControlDir, "")
+			fs.String("config", defaultConfig, "")
+			if err := fs.Parse(c.args); err != nil {
+				t.Fatal(err)
+			}
+			err := operatorConfig(fs, c.config, ctlDir, s)
+			if c.err != "" {
+				if err == nil || !strings.Contains(err.Error(), c.err) {
+					t.Fatalf("err %v, want %q", err, c.err)
+				}
+				return
+			}
+			if err != nil || *ctlDir != c.control || *s != c.store {
+				t.Errorf("control %q store %q err %v; want %q %q", *ctlDir, *s, err, c.control, c.store)
+			}
+		})
 	}
-	fs, store, control := newFS()
-	fs.Parse([]string{"-config", p})
-	if err := operatorConfig(fs, p, control, store); err != nil {
+}
+
+// TestOperatorTargetCommands runs the operator commands, destructive ones
+// and takeover among them, with half of another deployment's target. With
+// a configured relay's control socket answering, and with no relay (the
+// other store, which would be written directly), each is refused before
+// it reaches either.
+func TestOperatorTargetCommands(t *testing.T) {
+	dir := t.TempDir()
+	ctl := filepath.Join(dir, "production")
+	if err := os.Mkdir(ctl, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if *control != "/run/arc-a" || *store != "file:/var/lib/arc/accounts" {
-		t.Errorf("control %q store %q", *control, *store)
+	ln, err := net.Listen("unix", filepath.Join(ctl, "control.sock"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	fs, store, control = newFS()
-	fs.Parse([]string{"-config", p, "-control", "/run/other"})
-	if err := operatorConfig(fs, p, control, store); err != nil || *control != "/run/other" || *store != "file:/var/lib/arc/accounts" {
-		t.Errorf("-control given: %q %q %v", *control, *store, err)
-	}
-	// No configuration: the defaults stand.
-	fs, store, control = newFS()
-	missing := filepath.Join(t.TempDir(), "none.yaml")
-	if err := operatorConfig(fs, missing, control, store); err != nil || *control != defaultControlDir || *store != "" {
-		t.Errorf("no configuration: %q %q %v", *control, *store, err)
+	defer ln.Close()
+	reached := make(chan struct{}, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			reached <- struct{}{}
+			c.Close()
+		}
+	}()
+	prod := writeConfig(t, "accounts:\n  control: "+ctl+"\n  store: file:"+filepath.Join(dir, "production.store")+"\n")
+	staging := "file:" + filepath.Join(dir, "staging.store")
+	for _, c := range []struct {
+		name string
+		cmd  func([]string) error
+		args []string
+	}{
+		{"revoke, other store", accountsCmd, []string{"-config", prod, "-store", staging, "revoke", "ops/laptop"}},
+		{"takeover, other store", accountsCmd, []string{"-config", prod, "-store", staging, "takeover"}},
+		{"remove, other control", accountsCmd, []string{"-config", prod, "-control", filepath.Join(dir, "staging"), "remove", "ops"}},
+		{"takeover, other control", accountsCmd, []string{"-config", prod, "-control", filepath.Join(dir, "staging"), "takeover"}},
+		{"services remove, other store", servicesCmd, []string{"-config", prod, "-store", staging, "remove", "ops/mailbox"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := c.cmd(c.args); err == nil || !strings.Contains(err.Error(), "pass -") {
+				t.Fatalf("%v, want a refusal naming the missing flag", err)
+			}
+			select {
+			case <-reached:
+				t.Fatal("reached the configured relay's control socket")
+			default:
+			}
+			for _, p := range []string{"staging.store", "staging", "production.store"} {
+				if _, err := os.Stat(filepath.Join(dir, p)); err == nil {
+					t.Fatalf("created %s", p)
+				}
+			}
+		})
 	}
 }

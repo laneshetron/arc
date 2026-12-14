@@ -133,6 +133,12 @@ func readConfig(path string, explicit bool) (Config, string, error) {
 	if err := dec.Decode(&c); err != nil && !errors.Is(err, io.EOF) {
 		return c, "", fmt.Errorf("%s: %w", path, err)
 	}
+	// The configuration is one document: a second would otherwise go
+	// unread, and with it whatever it sets (a deny list, say).
+	var more yaml.Node
+	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
+		return c, "", fmt.Errorf("%s: want one YAML document, found another after the first ---", path)
+	}
 	if err := c.validate(); err != nil {
 		return c, "", fmt.Errorf("%s: %w", path, err)
 	}
@@ -162,6 +168,20 @@ func (c *Config) validate() error {
 		return errors.New("front.listen needs tokens-file: the front admits by plaintext tokens, which accounts.store does not keep")
 	case c.Accounts.InviteKeyFile != "" && c.Accounts.Store == "":
 		return errors.New("accounts.invite-key-file needs accounts.store")
+	case c.Accounts.Lease < minLease:
+		return fmt.Errorf("accounts.lease %v: want at least %v, %d renewals (every %v), so a missed renewal does not lose it",
+			c.Accounts.Lease, minLease, minLease/accounts.DefaultRenew, accounts.DefaultRenew)
+	}
+	if _, err := netip.ParseAddrPort(c.Listen); err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	if _, err := netip.ParsePrefix(c.Network); err != nil {
+		return fmt.Errorf("network: %w", err)
+	}
+	if c.DNS != "" {
+		if _, err := netip.ParseAddr(c.DNS); err != nil {
+			return fmt.Errorf("dns: %w", err)
+		}
 	}
 	for i, p := range c.Deny {
 		if !p.Addr().Is4() {
@@ -172,20 +192,43 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// minLease is the shortest writer lease: the writer renews it every
+// accounts.DefaultRenew, so three renewals fit, and two may fail.
+const minLease = 3 * accounts.DefaultRenew
+
 // operatorConfig fills an operator command's -control and -store from the
-// relay's configuration (its -config), unless given on the command line.
+// relay's configuration (its -config). The two name one deployment, its
+// control socket and its store, so the file fills them only as a pair:
+// with neither given, both come from it; with one given, the other comes
+// from it only if the given one matches the file, and otherwise must be
+// given too, so a command never reaches one deployment's socket with
+// another's store, or falls back from one's socket to another's store.
+// With no file read, the flags' defaults stand.
 func operatorConfig(fs *flag.FlagSet, path string, control, store *string) error {
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
-	c, _, err := readConfig(path, given["config"])
-	if err != nil {
+	c, read, err := readConfig(path, given["config"])
+	if err != nil || read == "" {
 		return err
 	}
-	if !given["control"] {
-		*control = c.Accounts.Control
-	}
-	if !given["store"] {
-		*store = c.Accounts.Store
+	a := c.Accounts
+	switch {
+	case given["control"] && given["store"]:
+	case given["control"] && *control != a.Control && a.Store != "":
+		return fmt.Errorf("-control %s is not %s's accounts.control (%s): pass -store too, for that relay's store", *control, read, a.Control)
+	case given["store"] && *store != a.Store:
+		return fmt.Errorf("-store %s is not %s's accounts.store (%s): pass -control too, for the relay serving that store", *store, read, nonEmpty(a.Store))
+	case given["control"]:
+		*store = a.Store
+	default:
+		*control, *store = a.Control, a.Store
 	}
 	return nil
+}
+
+func nonEmpty(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
 }
