@@ -2,6 +2,7 @@ package tun
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -28,7 +29,10 @@ default            link#20            UCSIg               utun7
 `
 
 func TestParseNetstatRoutes(t *testing.T) {
-	routes := parseNetstatRoutes([]byte(netstatSample))
+	routes, err := parseNetstatRoutes([]byte(netstatSample))
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := map[string]string{}
 	for _, r := range routes {
 		got[r.Dst.String()] = r.Iface
@@ -54,7 +58,10 @@ func TestParseNetstatRoutes(t *testing.T) {
 // when it is disjoint from every such route; routes through the tunnel
 // itself (its full-tunnel halves) and default routes do not count.
 func TestOverlappingRoute(t *testing.T) {
-	routes := parseNetstatRoutes([]byte(netstatSample))
+	routes, err := parseNetstatRoutes([]byte(netstatSample))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for subnet, want := range map[string]string{
 		"10.78.0.0/16":   "10.0.0.0/8",     // covered by another VPN's route
 		"172.20.0.0/16":  "172.20.4.0/22",  // holds a LAN route
@@ -67,5 +74,33 @@ func TestOverlappingRoute(t *testing.T) {
 		if ok != (want != "") || (ok && r.Dst.String() != want) {
 			t.Errorf("%s: overlaps %v (%v), want %q", subnet, r.Dst, ok, want)
 		}
+	}
+}
+
+// TestParseNetstatRoutesFailsClosed: output it cannot fully read is an
+// error, since a row it skipped could be the route a service subnet
+// would shadow.
+func TestParseNetstatRoutesFailsClosed(t *testing.T) {
+	header := "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\n"
+	for name, out := range map[string]string{
+		"empty":                "",
+		"no header":            "Routing tables\n\nInternet:\n",
+		"rows without header":  "10                 10.8.0.1           UGSc                utun3\n",
+		"unknown preamble":     "Something else\n" + header,
+		"header without Netif": "Destination Gateway Flags Refs Use\n10 10.8.0.1 UGSc 1 0\n",
+		"truncated row":        header + "10                 10.8.0.1\n",
+		"bad destination":      header + "10.x/8             10.8.0.1           UGSc                utun3\n",
+		"bad length":           header + "10.78/40           10.8.0.1           UGSc                utun3\n",
+		"too many octets":      header + "10.78.0.0.1        10.8.0.1           UGSc                utun3\n",
+		"another family":       header + "default            192.168.1.1        UGScg                 en0\n\nInternet6:\n",
+		"second header":        header + header,
+		"overlong line":        header + strings.Repeat("1", 70000) + "\n",
+	} {
+		if routes, err := parseNetstatRoutes([]byte(out)); err == nil {
+			t.Errorf("%s: read %v, want an error", name, routes)
+		}
+	}
+	if _, err := parseNetstatRoutes([]byte(header)); err != nil {
+		t.Errorf("a table with no routes: %v", err)
 	}
 }

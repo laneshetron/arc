@@ -394,6 +394,8 @@ type rigOptions struct {
 	refuseRoute func(netip.Prefix) bool
 	// subnets, if set, receives every OnServiceSubnet call's prefix.
 	subnets chan netip.Prefix
+	// dials, if set, counts the relay's upstream dials.
+	dials *atomic.Int32
 	// held, if set, holds service dials (see heldDialer).
 	held *heldDialer
 	// relayCtx, if set, runs the relay (else the rig's context), so a
@@ -534,6 +536,12 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	rc.Logger = slog.New(slog.NewTextHandler(rig.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	if o.held != nil {
 		rc.DialService = o.held.dial
+	}
+	if o.dials != nil {
+		rc.DialService = func(ctx context.Context, target string) (net.Conn, error) {
+			o.dials.Add(1)
+			return dialService(ctx, target)
+		}
 	}
 	relayCtx := ctx
 	if o.relayCtx != nil {
@@ -1086,28 +1094,30 @@ func TestCheckServiceSubnet(t *testing.T) {
 
 // TestServiceRouteRefused: when the host will not route the announced
 // subnet, the client withdraws it everywhere (OnServiceSubnet is told
-// the zero prefix) and splits nothing for it: with ordinary splitting
-// off, its TCP leaves as raw IP, as it would in a full tunnel whose
-// routes cover it, and the relay still drops that. With ordinary
-// splitting on, a connection there is an ordinary stream, which the
-// relay still admits only as a service (here refuses: none is there). A reconnect announcing a subnet
-// the host does route brings services back.
+// the zero prefix) and sends nothing to it, split or raw, whatever its
+// ordinary splitting: a granted service there is not reached, as if the
+// packets came through a full tunnel whose routes cover the subnet.
+// Ordinary traffic is unaffected, and a later session whose subnet the
+// host routes reaches the service.
 func TestServiceRouteRefused(t *testing.T) {
 	for _, mode := range []SplitMode{SplitOff, SplitAlways} {
 		t.Run(mode.String(), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			first := netip.MustParsePrefix("10.78.0.0/24")
+			subnet := netip.MustParsePrefix("10.78.0.0/24")
 			raw := make(chan []byte, 16)
 			testHookRelayIP = func(p []byte) {
-				if len(p) >= 20 && first.Contains(netip.AddrFrom4([4]byte(p[16:20]))) {
+				if len(p) >= 20 && subnet.Contains(netip.AddrFrom4([4]byte(p[16:20]))) {
 					raw <- bytes.Clone(p)
 				}
 			}
 			t.Cleanup(func() { testHookRelayIP = nil })
 			subnets := make(chan netip.Prefix, 16)
-			rig := startServiceRig(t, ctx, rigOptions{split: mode, subnets: subnets, // nothing allocated
-				refuseRoute: func(p netip.Prefix) bool { return p == first }})
+			var refusing atomic.Bool
+			refusing.Store(true)
+			dials := &atomic.Int32{}
+			rig := startServiceRig(t, ctx, rigOptions{names: []string{"a"}, split: mode, subnets: subnets, dials: dials,
+				refuseRoute: func(netip.Prefix) bool { return refusing.Load() }})
 			next := func() netip.Prefix {
 				t.Helper()
 				select {
@@ -1118,63 +1128,52 @@ func TestServiceRouteRefused(t *testing.T) {
 					return netip.Prefix{}
 				}
 			}
-			if got := []netip.Prefix{next(), next()}; got[0] != first || got[1].IsValid() {
-				t.Fatalf("OnServiceSubnet got %v, want %v then none", got, first)
+			if got := []netip.Prefix{next(), next()}; got[0] != subnet || got[1].IsValid() {
+				t.Fatalf("OnServiceSubnet got %v, want %v then none", got, subnet)
 			}
-			svc := netip.MustParseAddrPort("10.78.0.5:7")
-			if mode == SplitOff {
-				syn := ipv4(rig.lease, svc.Addr(), 60, 1)
-				syn[9], syn[20+13] = 6, 0x02
-				marker := ipv4(rig.lease, netip.MustParseAddr("198.51.100.7"), 60, 2)
-				rig.clientTUN.in <- [][]byte{syn, marker}
-				for {
-					if p := recv(t, rig.relayTUN.out); bytes.Equal(p, marker) {
-						break
-					} else if bytes.Equal(p, syn) {
-						t.Fatal("the relay forwarded raw IP to the service subnet")
-					}
+			svc := rig.services[0]
+			dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
+			conn, _, err := rig.dial(t, dctx, svc)
+			dcancel()
+			if err == nil {
+				err = echoes(conn)
+				conn.Close()
+				if err == nil {
+					t.Fatal("reached a service in a refused subnet")
 				}
-				select {
-				case <-raw:
-				default:
-					t.Fatal("the SYN was split for a refused subnet")
-				}
-			} else {
-				// An ordinary stream, still admitted only as a service.
-				rig.refused(t, ctx, "unallocated service address", svc, "")
-				select {
-				case p := <-raw:
-					t.Fatalf("raw IP with ordinary splitting on: %x", p[:24])
-				default:
-				}
+			}
+			// An ordinary packet still goes, after anything the dial sent.
+			marker := ipv4(rig.lease, netip.MustParseAddr("198.51.100.7"), 60, 5)
+			rig.clientTUN.in <- [][]byte{marker}
+			for !bytes.Equal(recv(t, rig.relayTUN.out), marker) {
+			}
+			select {
+			case p := <-raw:
+				t.Fatalf("raw IP to a refused subnet left the client: %x", p[:24])
+			default:
+			}
+			if n := dials.Load(); n != 0 {
+				t.Fatalf("the relay dialed the upstream %d times", n)
 			}
 
-			// The relay moves to a subnet the host routes; the reconnected
-			// session has services again, with ordinary splitting off too.
-			rig.apply(t, func(st *accounts.State) (string, error) {
-				_, err := accounts.SetServiceSubnet(st, "10.79.0.0/24")
-				if err != nil {
-					return "", err
-				}
-				if _, err := accounts.AddService(st, "ops/moved", &accounts.ServiceRequest{Port: 7, Provider: "relay",
-					Target: "tcp:" + rig.echo.String()}, time.Now()); err != nil {
-					return "", err
-				}
-				return accounts.GrantService(st, "ops/moved", "ops/laptop", nil, time.Now())
-			})
-			for next() != netip.MustParsePrefix("10.79.0.0/24") {
+			// The next session's subnet is routed: the service is reached.
+			refusing.Store(false)
+			rig.gw.Suspend(errors.New("test: reconnect"))
+			for next() != subnet {
 			}
-			dst := netip.AddrPortFrom(rig.st.Services[len(rig.st.Services)-1].Addr, 7)
-			eventually(t, "the service in the routed subnet reached", func() error {
+			eventually(t, "the service reached once routed", func() error {
 				dctx, cancel := context.WithTimeout(ctx, time.Second)
 				defer cancel()
-				conn, _, err := rig.dial(t, dctx, dst)
+				conn, _, err := rig.dial(t, dctx, svc)
 				if err != nil {
 					return err
 				}
 				defer conn.Close()
 				return echoes(conn)
 			})
+			if dials.Load() == 0 {
+				t.Error("the upstream was never dialed")
+			}
 		})
 	}
 }

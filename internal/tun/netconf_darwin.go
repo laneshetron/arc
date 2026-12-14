@@ -110,7 +110,11 @@ func (d *Device) SetServiceRoute(p netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	if r, ok := overlappingRoute(parseNetstatRoutes(out), p, d.name); ok {
+	routes, err := parseNetstatRoutes(out)
+	if err != nil {
+		return fmt.Errorf("not routing the service subnet %v: the routing table is unreadable: %w", p, err)
+	}
+	if r, ok := overlappingRoute(routes, p, d.name); ok {
 		return fmt.Errorf("the service subnet %v overlaps the route to %v via %s", p, r.Dst, r.Iface)
 	}
 	if err := command("", "route", "-n", "add", "-inet", "-net", p.Masked().String(), "-interface", d.name); err != nil {
