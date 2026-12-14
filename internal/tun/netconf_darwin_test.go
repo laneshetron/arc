@@ -307,6 +307,31 @@ func TestServiceRouteRemovalFails(t *testing.T) {
 	}
 }
 
+// TestConfigureDNSDarwinUnremoved: a first install that fails, and whose
+// removal fails too, hands back the removal, which works on a retry.
+func TestConfigureDNSDarwinUnremoved(t *testing.T) {
+	broken := true
+	fakeCommands(t, func(cmd string) error {
+		if strings.Contains(cmd, "set ") || (strings.Contains(cmd, "remove ") && broken) {
+			return errors.New("scutil failed")
+		}
+		return nil
+	})
+	d := &Device{name: "utun7", addr: netip.MustParsePrefix("10.77.0.2/16")}
+	retry, err := d.ConfigureDNS(netip.MustParseAddr("10.78.0.1"))
+	if !errors.Is(err, ErrDNSUnremoved) || retry == nil {
+		t.Fatalf("want ErrDNSUnremoved and a retry: %v %v", err, retry != nil)
+	}
+	broken = false
+	if err := retry(); err != nil || d.dns.cleanup != nil || d.dns.current.IsValid() {
+		t.Fatalf("retry: %v", err)
+	}
+	// A failure whose removal works returns no removal: nothing is left.
+	if retry, err := d.ConfigureDNS(netip.MustParseAddr("10.78.0.1")); err == nil || errors.Is(err, ErrDNSUnremoved) || retry != nil {
+		t.Fatalf("removed failure: %v %v", err, retry != nil)
+	}
+}
+
 // TestZoneScript: the zone's resolver is a supplemental one, matching
 // only the zone, under its own key, apart from ConfigureDNS's service.
 func TestZoneScript(t *testing.T) {
