@@ -16,6 +16,7 @@ func servicesCmd(args []string) error {
 	fs := flag.NewFlagSet("services", flag.ExitOnError)
 	storeURL := fs.String("store", "", "accounts store, as the relay's -accounts-store (used when no relay is running)")
 	controlDir := fs.String("control", defaultControlDir, "the relay's control directory (-accounts-control)")
+	configPath := fs.String("config", defaultConfig, "the relay's configuration file, for its accounts-control and accounts-store when -control and -store are not given")
 	port := fs.Uint("port", 0, "add: the service's TCP port at its virtual address")
 	provider := fs.String("provider", "", "add, provider: relay, or the key-bound ACCOUNT/DEVICE that provides the service")
 	upstream := fs.String("upstream", "", "add, provider: with -provider relay, the exact upstream: tcp:IP:PORT or unix:/PATH")
@@ -53,6 +54,9 @@ flags:`)
 	if len(rest) == 0 {
 		fs.Usage()
 		os.Exit(2)
+	}
+	if err := sharedConfig(fs, *configPath, map[string]string{"control": "accounts-control", "store": "accounts-store"}); err != nil {
+		return err
 	}
 	if *port > 65535 {
 		return fmt.Errorf("-port %d: at most 65535", *port)

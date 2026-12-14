@@ -157,6 +157,39 @@ These bounds do not replace operator firewall policy. Static bearer tokens
 still require operator rotation/restart for revocation; this pre-alpha does
 not provide expiring credentials.
 
+### Relay configuration
+
+`arc-relay run` reads `/etc/arc/relay.yaml` if it exists, or the file
+named by `-config` (which must exist; `-config ''` reads none). Its keys
+are `run`'s flag names, and nested maps join with `-`, so settings group
+by prefix. A flag given on the command line overrides the file. An unknown
+key, a list for a single-valued setting, or a key set twice is an error
+naming its line. Relative paths are relative to the relay's working
+directory, as on the command line, so prefer absolute ones.
+
+```yaml
+# /etc/arc/relay.yaml
+listen: 0.0.0.0:4433
+network: 10.77.0.1/16
+key-file: /etc/arc/relay.key
+reset-secret-file: /var/lib/arc/reset.secret
+deny:                       # repeatable flags take a list
+  - 172.31.0.0/16
+tls:
+  listen: 0.0.0.0:443       # -tls-listen
+  cert: /etc/arc/relay.crt
+  key: /etc/arc/relay.tls.key
+accounts:
+  store: s3://example-bucket/arc/accounts
+  control: /run/arc-relay
+max-sessions: 1024
+max-service-total: 4096
+```
+
+`arc-relay accounts` and `arc-relay services` read the same file for
+`accounts-control` and `accounts-store` (their `-control` and `-store`),
+so they find the relay without repeating them.
+
 ### Accounts
 
 Each line of the relay's `-tokens-file` is a credential of an account:

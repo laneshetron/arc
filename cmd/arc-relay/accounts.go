@@ -56,6 +56,7 @@ func accountsCmd(args []string) error {
 	fs := flag.NewFlagSet("accounts", flag.ExitOnError)
 	storeURL := fs.String("store", "", "accounts store, as the relay's -accounts-store (used when no relay is running)")
 	controlDir := fs.String("control", defaultControlDir, "the relay's control directory (-accounts-control)")
+	configPath := fs.String("config", defaultConfig, "the relay's configuration file, for its accounts-control and accounts-store when -control and -store are not given")
 	relay := fs.Bool("relay", false, "add: the account's clients may reach the relay host")
 	inviteAddr := fs.String("address", "", "invite: the relay's public address, which the invite's holder connects to")
 	inviteUDP := fs.Uint("udp-port", 4433, "invite: the relay's UDP port (0: no UDP carrier)")
@@ -100,6 +101,9 @@ flags:`)
 	if len(rest) == 0 {
 		fs.Usage()
 		os.Exit(2)
+	}
+	if err := sharedConfig(fs, *configPath, map[string]string{"control": "accounts-control", "store": "accounts-store"}); err != nil {
+		return err
 	}
 	ctl := accounts.Control{Dir: *controlDir}
 	req := accounts.Request{Op: rest[0], Args: rest[1:], Relay: *relay, MaxDevices: *maxDevices, Descendants: *descendants}

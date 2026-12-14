@@ -198,7 +198,11 @@ func run(args []string) error {
 	maxTLSPerSource := fs.Int("max-tls-conns-per-source", 64, "maximum TLS carrier connections per TCP peer IP (with -front-listen: front connections, visitors included)")
 	tlsHandshakeTimeout := fs.Duration("tls-handshake-timeout", 10*time.Second, "time allowed for a TLS carrier handshake (with -front-listen: also each request's headers); lossy networks need several seconds")
 	prof := profiling.Register(fs)
-	fs.Parse(args)
+	configPath := configFlag(fs)
+	configFile, err := loadConfig(fs, configPath, args)
+	if err != nil {
+		return err
+	}
 	if *maxSessions <= 0 || *maxPending <= 0 || *handshakeRate <= 0 || *sourceRate <= 0 || *maxTLS <= 0 || *maxTLSHandshakes <= 0 || *maxTLSPerSource <= 0 || *tlsHandshakeTimeout <= 0 {
 		return errors.New("session, handshake and TLS limits must be positive")
 	}
@@ -400,7 +404,7 @@ func run(args []string) error {
 	if *servicesOnly && writer == nil {
 		return errors.New("-split-tcp-services-only needs -accounts-store, which holds the services")
 	}
-	log.Info("relay listening", "addr", conn.LocalAddr(), "tls", tlsAddr, "tun", dev.Name(), "network", netPrefix, "accounts_store", *storeURL,
+	log.Info("relay listening", "config", configFile, "addr", conn.LocalAddr(), "tls", tlsAddr, "tun", dev.Name(), "network", netPrefix, "accounts_store", *storeURL,
 		"host_addrs", gwCfg.HostAddrs, "deny", deny, "diagnostics_dir", *diagDir,
 		"public_key", keyfile.Encode(static.Public))
 	rcfg := engine.RelayConfig{
