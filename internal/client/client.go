@@ -106,12 +106,20 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 		n := networkOf(r)
 		n.ServiceSubnet = guard.routed()
 		if cfg.OnNetwork == nil {
+			guard.settle(n.ServiceSubnet)
 			return nil
 		}
-		if err := cfg.OnNetwork(n); err != nil {
+		err := cfg.OnNetwork(n)
+		switch {
+		case err == nil:
+			guard.settle(n.ServiceSubnet)
+		case errors.Is(err, ErrServiceSubnetRefused):
+			guard.settle(netip.Prefix{}) // the host routes no subnet now
+		default:
+			// What the host routes is unknown: the exclusions stay.
 			return fmt.Errorf("applying the tunnel network: %w", err)
 		}
-		return nil
+		return err
 	}
 	// RunClient sends its first handshake before it looks at ctx, so a
 	// stop during setup must be caught here.
@@ -124,13 +132,17 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 // serviceGuard keeps the service subnet a relay announces apart from
 // the carriers' own endpoints: a subnet holding one is refused, since
 // routing it into the tunnel would route the carrier through itself,
-// and stream carriers never dial into the subnet accepted now. One lock
-// orders the two: an endpoint claimed before a subnet is accepted makes
-// the subnet refused, and one claimed after is refused itself.
+// and stream carriers never dial into a subnet routed into the tunnel:
+// the one accepted for the session, or the one the host still routes
+// from an earlier session until OnNetwork has replaced or removed its
+// route. One lock orders claims and acceptance: an endpoint claimed
+// before a subnet is accepted makes the subnet refused, and one claimed
+// after is refused itself.
 type serviceGuard struct {
 	mu        sync.Mutex
 	endpoints map[netip.Addr]struct{} // stream endpoints resolved or dialed
-	subnet    netip.Prefix            // accepted, and routed unless refused later
+	subnet    netip.Prefix            // accepted for the session
+	installed netip.Prefix            // routed by the host, as OnNetwork last confirmed
 }
 
 // add records stream endpoints resolved at startup.
@@ -155,8 +167,10 @@ func (g *serviceGuard) claim(a netip.Addr) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	a = a.Unmap()
-	if g.subnet.IsValid() && g.subnet.Contains(a) {
-		return fmt.Errorf("%v is in the service subnet %v, routed into the tunnel", a, g.subnet)
+	for _, p := range []netip.Prefix{g.subnet, g.installed} {
+		if p.IsValid() && p.Contains(a) {
+			return fmt.Errorf("%v is in the service subnet %v, routed into the tunnel", a, p)
+		}
 	}
 	g.addLocked(a)
 	return nil
@@ -177,6 +191,15 @@ func (g *serviceGuard) accept(p netip.Prefix) error {
 	}
 	g.subnet = p
 	return nil
+}
+
+// settle records the subnet the host routes now, once OnNetwork has
+// confirmed it (the zero prefix when it removed the route or refused
+// the new one): an earlier subnet's exclusion lasts until then.
+func (g *serviceGuard) settle(installed netip.Prefix) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.installed = installed
 }
 
 // claimer is the guard's claim, or nil for no guard.

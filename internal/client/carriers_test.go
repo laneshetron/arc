@@ -204,3 +204,64 @@ func TestServiceGuardRace(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceGuardTransition: while the host still routes the previous
+// session's subnet (OnNetwork has not yet replaced or removed its
+// route), endpoints in both it and the newly accepted subnet are
+// refused; the old exclusion lasts until the host confirms, and on a
+// refusal the new one goes once the subnet is withdrawn.
+func TestServiceGuardTransition(t *testing.T) {
+	old, next := netip.MustParsePrefix("10.78.0.0/16"), netip.MustParsePrefix("10.79.0.0/16")
+	inOld, inNext := netip.MustParseAddr("10.78.0.9"), netip.MustParseAddr("10.79.0.9")
+	refused := func(g *serviceGuard, a netip.Addr) bool {
+		t.Helper()
+		return g.claim(a) != nil
+	}
+	g := &serviceGuard{}
+	if err := g.accept(old); err != nil {
+		t.Fatal(err)
+	}
+	g.settle(old) // the first session's route is installed
+
+	// A reconnect announces another subnet; its route is not yet set.
+	if err := g.accept(next); err != nil {
+		t.Fatal(err)
+	}
+	if !refused(g, inOld) || !refused(g, inNext) {
+		t.Fatal("an endpoint in the old or the new subnet was claimed while both are routed")
+	}
+	g.settle(next) // the host replaced the old route
+	if refused(g, inOld) || !refused(g, inNext) {
+		t.Fatal("after the replacement: the old subnet still excluded, or the new one not")
+	}
+
+	// A session announcing none: the old route stays until removed.
+	g = &serviceGuard{}
+	g.accept(old)
+	g.settle(old)
+	if err := g.accept(netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	if !refused(g, inOld) {
+		t.Fatal("claimed into a subnet whose route is not yet removed")
+	}
+	g.settle(netip.Prefix{})
+	if refused(g, inOld) {
+		t.Fatal("still excluded after the route was removed")
+	}
+
+	// The host refuses the new subnet: it removed both routes, and the
+	// new exclusion lasts until the engine withdraws the subnet.
+	g = &serviceGuard{}
+	g.accept(old)
+	g.settle(old)
+	g.accept(next)
+	g.settle(netip.Prefix{})
+	if refused(g, inOld) || !refused(g, inNext) {
+		t.Fatal("after a refusal: the old subnet still excluded, or the new one released early")
+	}
+	g.accept(netip.Prefix{})
+	if refused(g, inNext) {
+		t.Fatal("still excluded after the subnet was withdrawn")
+	}
+}

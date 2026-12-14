@@ -325,8 +325,14 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 		snapshots = t.C
 	}
 
-	// serviceNet is the active session's service subnet, if it has one.
-	var serviceNet netip.Prefix
+	// serviceNet is the active session's service subnet, if it has one
+	// and every part of the client accepted it. refusedNet is the subnet
+	// the relay announced for the session when the host or the carriers
+	// refused it: services are off, and nothing to it leaves the client,
+	// neither split nor raw. (A subnet failing checkServiceSubnet is no
+	// valid announcement, and is neither: its traffic is ordinary, and
+	// the relay's own denial applies.)
+	var serviceNet, refusedNet netip.Prefix
 	// Split TCP: the userspace stack, created with the first session
 	// that needs it.
 	var split *splittcp.Stack
@@ -376,7 +382,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				if cfg.Diagnostics != nil && c.DiagnosticsSupported() {
 					uploadAt = time.Now().Add(cfg.DiagnosticsDelay)
 				}
-				serviceNet = e.ServiceSubnet
+				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
 				if serviceNet.IsValid() {
 					if err := checkServiceSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
 						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
@@ -390,7 +396,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				// nothing for it.
 				refuse := func(reason error) error {
 					log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", reason)
-					serviceNet = netip.Prefix{}
+					serviceNet, refusedNet = netip.Prefix{}, serviceNet
 					if cfg.OnServiceSubnet != nil {
 						return cfg.OnServiceSubnet(serviceNet)
 					}
@@ -417,6 +423,14 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				}
 				if serviceNet.IsValid() {
 					log.Info("service subnet", "service_subnet", serviceNet)
+				}
+				// A flow left from an earlier session (an ordinary one, to
+				// an address now in this session's service space) is not
+				// carried into it.
+				for f := range flows {
+					if serviceNet.Contains(f.Dst.Addr()) || refusedNet.Contains(f.Dst.Addr()) {
+						delete(flows, f)
+					}
 				}
 				if cfg.Request != nil && !requestDone {
 					if err := sendRequest(time.Now()); err != nil {
@@ -483,7 +497,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						delete(flows, f)
 					}
 				}
-				serviceNet = netip.Prefix{}
+				serviceNet, refusedNet = netip.Prefix{}, netip.Prefix{}
 				uploadAt, upload, requestAt = time.Time{}, nil, time.Time{}
 				if errors.Is(e.Err, session.ErrAuthFailed) {
 					return e.Err
@@ -553,7 +567,9 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 		case pkts := <-tunCh:
 			now := time.Now()
 			for _, p := range pkts {
-				if isService(p, serviceNet) {
+				if isService(p, refusedNet) {
+					// Services are off: dropped, neither split nor raw.
+				} else if isService(p, serviceNet) {
 					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
 						split.Inject(p)
 					}
@@ -578,6 +594,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			}
 		case conn := <-accepts:
 			now := time.Now()
+			if refusedNet.Contains(conn.Dst.Addr()) {
+				conn.Abort() // accepted for an earlier session; services are off now
+				break
+			}
 			id, err := c.OpenStream(now, conn.Dst)
 			if err != nil {
 				conn.Abort()

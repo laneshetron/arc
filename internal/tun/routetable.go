@@ -3,6 +3,8 @@ package tun
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -15,36 +17,61 @@ type hostRoute struct {
 }
 
 // parseNetstatRoutes reads the IPv4 routes from the output of BSD
-// `netstat -rn -f inet`, skipping default routes and lines it cannot
-// read. netstat abbreviates destinations: "10" is 10.0.0.0/8,
-// "192.168.1" 192.168.1.0/24, "10.78/16" 10.78.0.0/16, and a full
-// address without a length is a host route.
-func parseNetstatRoutes(out []byte) []hostRoute {
+// `netstat -rn -f inet`, skipping default routes. netstat abbreviates
+// destinations: "10" is 10.0.0.0/8, "192.168.1" 192.168.1.0/24,
+// "10.78/16" 10.78.0.0/16, and a full address without a length is a
+// host route. The table decides whether a route may be installed, so it
+// is read strictly: anything it does not recognize (a line before the
+// header other than the titles, a row without an interface or with a
+// destination it cannot parse, another address family's section, no
+// header at all) is an error, not a line to skip.
+func parseNetstatRoutes(out []byte) ([]hostRoute, error) {
 	var routes []hostRoute
 	netif := -1
 	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
-		if len(f) == 0 {
+	for line := 1; sc.Scan(); line++ {
+		text := strings.TrimSpace(sc.Text())
+		f := strings.Fields(text)
+		switch {
+		case len(f) == 0:
 			continue
-		}
-		if f[0] == "Destination" {
-			netif = -1
+		case netif < 0 && (text == "Routing tables" || text == "Internet:"):
+			continue
+		case f[0] == "Destination":
+			if netif >= 0 {
+				return nil, fmt.Errorf("netstat line %d: a second header", line)
+			}
 			for i, h := range f {
 				if h == "Netif" {
 					netif = i
 				}
 			}
+			if netif < 1 {
+				return nil, fmt.Errorf("netstat line %d: no Netif column in %q", line, text)
+			}
+			continue
+		case netif < 0:
+			return nil, fmt.Errorf("netstat line %d: %q before the header", line, text)
+		case len(f) <= netif:
+			return nil, fmt.Errorf("netstat line %d: no interface in %q", line, text)
+		case f[0] == "default":
 			continue
 		}
-		if netif < 0 || len(f) <= netif || f[0] == "default" {
-			continue
+		p, ok := parseNetstatDst(f[0])
+		if !ok {
+			return nil, fmt.Errorf("netstat line %d: unreadable destination %q", line, f[0])
 		}
-		if p, ok := parseNetstatDst(f[0]); ok && p.Bits() > 0 {
+		if p.Bits() > 0 {
 			routes = append(routes, hostRoute{Dst: p, Iface: f[netif]})
 		}
 	}
-	return routes
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("reading netstat: %w", err)
+	}
+	if netif < 0 {
+		return nil, errors.New("netstat printed no routing table header")
+	}
+	return routes, nil
 }
 
 func parseNetstatDst(s string) (netip.Prefix, bool) {

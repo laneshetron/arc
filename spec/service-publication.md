@@ -470,15 +470,23 @@ Validation:
   another interface that covers it, lies inside it or equals it refuses
   it (Linux reads the kernel's table, macOS `netstat -rn`). Routes
   through the tunnel itself, such as the full-tunnel halves, do not
-  count.
+  count. A table the client cannot read fully (an unknown line, a row
+  without an interface or with an unreadable destination, no header)
+  refuses the route too.
 - The subnet is in force only when all three agree: the carriers'
   exclusions, the host route and the client's forced splitting. A
   refusal by any of them withdraws it from the others for the session,
-  logs a warning and leaves the session up without services. Its
-  packets are then ordinary traffic (raw IP with splitting off, an
-  ordinary stream with it on), and the relay still denies raw IP there
-  and admits streams there only as services. libarc's host refuses with
-  `ARC_SERVICE_SUBNET_REFUSED`.
+  logs a warning and leaves the session up without services. Packets
+  to the refused subnet that still reach the client (as in a full
+  tunnel) are dropped, neither split nor sent raw, whatever the
+  ordinary splitting, and a split connection accepted for an earlier
+  session is aborted. Other destinations are unaffected. libarc's host
+  refuses with `ARC_SERVICE_SUBNET_REFUSED`. (A subnet failing the
+  client's own checks above is no valid announcement: its traffic is
+  ordinary, and the relay's denial still applies.)
+- Carrier exclusions cover both the session's subnet and the one the
+  host still routes from an earlier session, until the host confirms
+  the new route or the removal.
 - A host route the client installed stays recorded until its removal
   succeeds, and is removed again on the next session's setup; a failure
   to remove it ends the run rather than leave it unrecorded.
