@@ -59,6 +59,13 @@ type RelayConfig struct {
 	// expiry; zero uses ServiceRecheck.
 	ServiceRecheck time.Duration
 
+	// PrivateDNS runs the private resolver (service-publication.md §5.3)
+	// for sessions announced a service subnet, at its first host: names
+	// under wire.PrivateZone for the session's device, others forwarded
+	// to DNSUpstream, or refused without one.
+	PrivateDNS  bool
+	DNSUpstream netip.AddrPort
+
 	// Diagnostics, if set, keeps clients' diagnostics uploads (spec
 	// §11.4), and the relay advertises that it accepts them.
 	Diagnostics *diag.Store
@@ -127,6 +134,16 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 	cfg.Session.Invites = cfg.Gateway.MintInvite
 	cfg.Session.Devices, cfg.Session.Revoke = cfg.Gateway.ListDevices, cfg.Gateway.RevokeDevice
 	cfg.Session.Diagnostics = cfg.Diagnostics != nil
+	cfg.Session.PrivateDNS = cfg.PrivateDNS
+	var res *resolver
+	var replies <-chan []byte
+	if cfg.PrivateDNS {
+		var err error
+		if res, err = newResolver(ctx, cfg.Gateway, cfg.DNSUpstream, log); err != nil {
+			return err
+		}
+		replies = res.replies
+	}
 	r := session.NewRelay(cfg.Session, time.Now())
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -296,6 +313,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 						"device", cfg.Gateway.DeviceName(addr), "reason", e.Err)
 				}
 				cfg.Gateway.Release(e.Session)
+				if res != nil {
+					res.closed(e.Session)
+				}
 				for k, b := range bridges {
 					if k.s == e.Session {
 						b.finish(true)
@@ -310,6 +330,19 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				k := streamKey{e.Session, e.ID}
 				if e.Diagnostics {
 					startDiagnostics(ctx, cfg, e, bridges, bridgeEvents, log)
+					continue
+				}
+				if res != nil && isResolverStream(e.Session, e.Dst) {
+					conn, release, ok := res.openStream(ctx, e.Session)
+					if !ok {
+						e.Session.StreamReset(time.Now(), e.ID, wire.CodeCapacity)
+						continue
+					}
+					b := newBridge(e.ID, e.Session, conn, func() { conn.Close() })
+					bridges[k] = b
+					b.forget = func() { delete(bridges, k); release() }
+					b.start(ctx, bridgeEvents)
+					b.service(time.Now())
 					continue
 				}
 				if cfg.Gateway.IsServiceFor(e.Session, e.Dst.Addr()) {
@@ -344,9 +377,15 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 				}
 			}
 		}
+		answered := false
 		for s, p, ok := r.PollIP(); ok; s, p, ok = r.PollIP() {
 			if testHookRelayIP != nil {
 				testHookRelayIP(p)
+			}
+			if res != nil && res.handleUDP(time.Now(), s, p) {
+				bufpool.Put(p) // the resolver's, answered or dropped
+				answered = true
+				continue
 			}
 			if !cfg.Gateway.AllowForward(s, p) {
 				bufpool.Put(p) // for another account, the relay host without RelayAccess, or denied
@@ -361,6 +400,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			for _, p := range toTUN {
 				bufpool.Put(p)
 			}
+		}
+		if answered {
+			continue // send the resolver's replies before waiting
 		}
 		resetTimer(timer, r.NextDeadline())
 
@@ -455,6 +497,8 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			}
 		case e := <-bridgeEvents:
 			e.b.handle(time.Now(), e)
+		case msg := <-replies:
+			res.deliver(time.Now(), msg)
 		case <-cfg.Gateway.Revocations():
 			now := time.Now()
 			for _, rv := range cfg.Gateway.TakeRevocations() {
@@ -470,6 +514,9 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 		case <-recheck.C:
 			if len(services.m) > 0 {
 				revokeServices(time.Now())
+			}
+			if res != nil {
+				res.sweep(time.Now())
 			}
 		case <-refusalTicker.C:
 			var tls stream.Refusals

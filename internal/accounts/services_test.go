@@ -314,6 +314,40 @@ func TestAuthorizeService(t *testing.T) {
 	}
 }
 
+// TestResolveService: a canonical name resolves, in any case, only for a
+// device that may connect to the service; an unknown name and one the
+// device may not use are refused alike.
+func TestResolveService(t *testing.T) {
+	st := registry(t)
+	web := mustService(t, st, "ops/web", &ServiceRequest{Port: 443, Provider: "relay", Target: "tcp:127.0.0.1:8443"})
+	laptop, desktop := dev(t, st, "ops/laptop"), dev(t, st, "alexei/desktop")
+	if _, err := GrantService(st, "ops/web", "alexei", nil, t0); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"web.ops", "WEB.Ops"} {
+		if x, err := st.ResolveService(desktop.ID, name, t0); err != nil || x != web {
+			t.Errorf("%s: %v %v", name, x, err)
+		}
+	}
+	for name, c := range map[string]struct {
+		device ID
+		name   string
+	}{
+		"ungranted":     {laptop.ID, "web.ops"},
+		"unknown":       {desktop.ID, "mail.ops"},
+		"account only":  {desktop.ID, "ops"},
+		"other account": {desktop.ID, "web.alexei"},
+	} {
+		if x, err := st.ResolveService(c.device, c.name, t0); x != nil || !errors.Is(err, ErrNoService) {
+			t.Errorf("%s: %v %v", name, x, err)
+		}
+	}
+	web.Expires = t0.Add(time.Minute)
+	if _, err := st.ResolveService(desktop.ID, "web.ops", t0.Add(time.Minute)); !errors.Is(err, ErrNoService) {
+		t.Errorf("expired: %v", err)
+	}
+}
+
 // TestRevocationDropsServices: revoking a device drops its grants and
 // detaches the services it provides, in the same state change, and a
 // restore revives neither (service-publication.md §3.4).

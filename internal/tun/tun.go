@@ -28,6 +28,7 @@ type Device struct {
 	// SetServiceRoute, or the zero prefix.
 	service netip.Prefix
 	dns     dnsState
+	zone    dnsState // ConfigureZone's, where it is apart from dns
 
 	rbufs  [][]byte
 	rsizes []int

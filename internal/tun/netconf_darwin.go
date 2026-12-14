@@ -21,6 +21,10 @@ const DefaultName = "utun"
 // DNSManager is the resolver manager ConfigureDNS uses.
 const DNSManager = "scutil"
 
+// SplitZones says ConfigureZone works beside ConfigureDNS: a zone can go
+// to one resolver while every other name goes to another.
+const SplitZones = true
+
 // PolicyRouting is false: macOS has no socket marks, so a full tunnel
 // needs every carrier bound to its underlay interface (see Underlay).
 const PolicyRouting = false

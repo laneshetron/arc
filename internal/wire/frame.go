@@ -178,7 +178,17 @@ const (
 	// services there (service-publication.md §5.1). Set only with
 	// FeatureStreams.
 	FeatureServices uint64 = 1 << 6
+	// FeaturePrivateDNS: the relay answers DNS, over UDP and TCP port 53,
+	// at the first host of the service subnet it announced: names under
+	// PrivateZone for the session's device, others forwarded to its
+	// upstream resolver (service-publication.md §5.3). Set only with
+	// FeatureServices.
+	FeaturePrivateDNS uint64 = 1 << 7
 )
+
+// PrivateZone is the DNS zone of the private resolver's service names:
+// SERVICE.ACCOUNT.arc.internal (service-publication.md §5.3).
+const PrivateZone = "arc.internal"
 
 // MaxStreamOffset bounds stream offsets and flow control limits, so that
 // offset plus length never overflows (§11.3).

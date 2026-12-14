@@ -400,6 +400,10 @@ flags:`)
 		Attempts: attempts, ServicesOnly: cfg.SplitTCP == "services-only",
 		MaxServiceStreams: cfg.Services.MaxStreamsPerSession, MaxServiceConns: cfg.Services.MaxConnsPerService,
 		MaxServiceTotal: cfg.Services.MaxConns,
+		PrivateDNS:      cfg.Services.DNS,
+	}
+	if gwCfg.DNS.IsValid() {
+		rcfg.DNSUpstream = netip.AddrPortFrom(gwCfg.DNS, 53)
 	}
 	if cfg.DiagnosticsDir != "" {
 		if err := os.MkdirAll(cfg.DiagnosticsDir, 0o700); err != nil {

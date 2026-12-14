@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -332,6 +333,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 	// off, and nothing to it leaves the client, neither split nor raw.
 	// (An invalid announcement is neither: see checkServiceSubnet.)
 	var serviceNet, refusedNet netip.Prefix
+	// privateDNS says the active session's relay answers DNS at its
+	// service subnet's first host (FeaturePrivateDNS): the one raw IP
+	// the subnet takes, UDP to port 53 there.
+	var privateDNS bool
 	// Split TCP: the userspace stack, created with the first session
 	// that needs it.
 	var split *splittcp.Stack
@@ -382,6 +387,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 					uploadAt = time.Now().Add(cfg.DiagnosticsDelay)
 				}
 				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
+				privateDNS = e.Config.Features&wire.FeaturePrivateDNS != 0
 				if serviceNet.IsValid() {
 					if refused, err := checkSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
 						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
@@ -499,7 +505,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						delete(flows, f)
 					}
 				}
-				serviceNet, refusedNet = netip.Prefix{}, netip.Prefix{}
+				serviceNet, refusedNet, privateDNS = netip.Prefix{}, netip.Prefix{}, false
 				uploadAt, upload, requestAt = time.Time{}, nil, time.Time{}
 				if errors.Is(e.Err, session.ErrAuthFailed) {
 					return e.Err
@@ -571,6 +577,8 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			for _, p := range pkts {
 				if isService(p, refusedNet) {
 					// Services are off: dropped, neither split nor raw.
+				} else if privateDNS && isResolverQuery(p, serviceNet) {
+					c.SendIP(now, p) // the private resolver: UDP as raw IP
 				} else if isService(p, serviceNet) {
 					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
 						split.Inject(p)
@@ -884,6 +892,17 @@ func always(time.Time) bool { return true }
 // subnet, by its destination alone: any protocol, any fragment.
 func isService(p []byte, subnet netip.Prefix) bool {
 	return subnet.IsValid() && len(p) >= 20 && p[0]>>4 == 4 && subnet.Contains(netip.AddrFrom4([4]byte(p[16:20])))
+}
+
+// isResolverQuery reports whether an IP packet from the TUN is a UDP
+// datagram to port 53 at subnet's first host, the private resolver, and
+// unfragmented: the one raw IP the service subnet takes.
+func isResolverQuery(p []byte, subnet netip.Prefix) bool {
+	if !subnet.IsValid() || len(p) < 20 || p[0]>>4 != 4 || p[9] != 17 || netip.AddrFrom4([4]byte(p[16:20])) != subnet.Addr().Next() {
+		return false
+	}
+	ihl := int(p[0]&0x0f) * 4
+	return ihl >= 20 && len(p) >= ihl+8 && binary.BigEndian.Uint16(p[6:8])&0x3fff == 0 && binary.BigEndian.Uint16(p[ihl+2:ihl+4]) == 53
 }
 
 // splitPacket reports whether an IPv4 packet from the TUN belongs to the

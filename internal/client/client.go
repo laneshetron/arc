@@ -65,7 +65,17 @@ type Network struct {
 	// refused. A reconnect may announce another, or none, so a route to
 	// a previous subnet must go.
 	ServiceSubnet netip.Prefix
+	// Resolver is the relay's private resolver, the first host of
+	// ServiceSubnet (service-publication.md §5.3), if the relay offers
+	// one: it answers names under PrivateZone for this device, and others
+	// as the relay's resolver (DNS) would, if the relay has one. The zero
+	// address if not offered, or ServiceSubnet is zero.
+	Resolver netip.Addr
 }
+
+// PrivateZone is the DNS zone of service names, SERVICE.ACCOUNT.zone,
+// which Network.Resolver answers.
+const PrivateZone = wire.PrivateZone
 
 func networkOf(r wire.AuthResult) Network {
 	return Network{
@@ -105,6 +115,9 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	ecfg.OnEstablished = func(r wire.AuthResult) error {
 		n := networkOf(r)
 		n.ServiceSubnet = guard.routed()
+		if n.ServiceSubnet.IsValid() && r.Features&wire.FeaturePrivateDNS != 0 {
+			n.Resolver = n.ServiceSubnet.Addr().Next()
+		}
 		if cfg.OnNetwork == nil {
 			guard.settle(n.ServiceSubnet)
 			return nil

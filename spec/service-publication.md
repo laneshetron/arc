@@ -621,6 +621,50 @@ An optional listing UI/CLI can use a separately authenticated
 application endpoint; no wire discovery protocol. Start with literal
 addresses, explicit routes and forced splitting, then add DNS.
 
+**Phase 3 contract (implemented).**
+
+- **Placement.** The resolver runs in the relay, at the reserved first
+  host of the service subnet (`.1`), port 53, for each session announced
+  the subnet. The relay advertises it with `AUTH_RESULT` features bit 7,
+  only with bit 6 (ARC/1 §11.6); `services.dns` (default on) turns it
+  off, leaving `.1` dropped as in phase 2.
+- **Session binding.** UDP queries are taken from the session's packets
+  before the gateway's forwarding policy, and TCP queries arrive as a
+  stream to `.1:53`, answered in process with no dial. The session is
+  the asker: answers go back on it alone, decided by its device's
+  grants, never by a source address or anything in the query. Only an
+  unfragmented UDP datagram to port 53 is a query; every other packet
+  to `.1` is dropped, and the client sends nothing else there.
+- **Names.** The zone is fixed, `arc.internal`, so no wire field names
+  it: a service is `NAME.ACCOUNT.arc.internal`, its canonical name in
+  the zone, in any case. A device the gateway would admit to the
+  service gets its A record (TTL 30 s). Every other name in the zone,
+  unknown, ungranted, expired or of an account, gets one answer:
+  NOERROR, no records, the zone's SOA (negative TTL 30 s). Not NXDOMAIN,
+  which would deny names below it, and accounts' names may have several
+  labels. A granted name's other types are NOERROR with no records too.
+- **Other names.** Forwarded to the relay's `dns` resolver, if set: UDP
+  under a relay-chosen ID, matched to its question and returned only to
+  the asking session while it lives; TCP one connection per query.
+  Without `dns`, refused (REFUSED). Nothing private is forwarded.
+- **Caching.** None in the relay: every query is decided against the
+  applied state, so a grant's change shows at once. Clients' caches are
+  bounded by the TTLs, and every connection is admitted afresh.
+- **Bounds.** Per session, 50 queries a second (burst 100) over UDP and
+  TCP together, 32 forwarded UDP queries waiting (1024 for the relay,
+  each for at most 4 s), and 4 resolver TCP streams (each at most 64
+  queries, closed after 10 s idle; a fifth is reset CAPACITY). Queries
+  are at most 1232 bytes. A UDP reply larger than the tunnel MTU is
+  truncated to its question with TC set, so the client retries over TCP.
+- **Clients.** arc-client routes the zone to `.1` through the host's
+  resolver manager (systemd-resolved: `~arc.internal` on the tunnel
+  link; macOS: a supplemental resolver matching the zone), in split and
+  full tunnels; `-service-dns=false` opts out. A full tunnel whose relay
+  offers a resolver uses `.1` as its only one, as it answers every
+  name; with `-dns` on Linux, where a link has one resolver list,
+  service names are not resolved. libarc reports `private_resolver` and
+  `private_zone` for the app's match domains.
+
 ## 6. Device-hosted services (reverse transport)
 
 Relay-local services terminate in an operator-configured exact TCP
@@ -910,9 +954,9 @@ introducing dependencies in ARC core.
 ## 12. Open decisions and spec integration
 
 Phase 2 must review forced-split client flow selection, trusted
-subnet announcement and routes, raw IP denial and failure behavior. Phase 3 must
-settle dedicated resolver placement, session-bound UDP/TCP ingress
-and scoped caching. Phase 4 must
+subnet announcement and routes, raw IP denial and failure behavior. Phase 3
+settled resolver placement (the relay, at `.1`), session-bound UDP/TCP
+ingress and caching (none in the relay; §5.3). Phase 4 must
 settle provider frame/ID namespace and backward-compatible flow
 accounting. Registry durability and account revoke/restore coupling
 are phase 1 gates. External edge placement and authenticated router
@@ -923,7 +967,8 @@ Amend ARC/1 §11.3 and §17.2–17.3 for configured forced splitting,
 virtual-subnet interception, stream admission policy, routing and
 private DNS; document named service semantics in §18 if useful.
 Phase 2 adds the `SERVICE_SUBNET` extension frame and features bit 6
-(ARC/1 §11.5, wire-registry.md, fixtures). Amend §10/§11.3 and
+(ARC/1 §11.5, wire-registry.md, fixtures); phase 3 adds features bit 7
+(ARC/1 §11.6), with no frame. Amend §10/§11.3 and
 wire-registry.md otherwise only for the negotiated provider
 extension, with fixtures and compatibility review. Neither changes
 existing wire behavior.

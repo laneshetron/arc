@@ -11,10 +11,22 @@ import (
 // ConfigureDNS requires systemd-resolved. Hosts using another resolver
 // manager must configure their resolver explicitly with -dns-mode manual.
 func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
+	return d.configureDNS(addr, "")
+}
+
+// ConfigureZone routes names under zone alone to the resolver at addr,
+// through the tunnel (split DNS), leaving every other name to the host's
+// resolvers. It requires systemd-resolved, and replaces ConfigureDNS's
+// settings: on one link, resolved has one list of servers.
+func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, error) {
+	return d.configureDNS(addr, zone)
+}
+
+func (d *Device) configureDNS(addr netip.Addr, zone string) (func() error, error) {
 	if err := ValidateDNS(addr); err != nil {
 		return nil, err
 	}
-	if addr == d.dns.current {
+	if addr == d.dns.current && zone == d.dns.zone {
 		return d.dns.cleanup, nil
 	}
 	path, err := exec.LookPath("resolvectl")
@@ -30,5 +42,5 @@ func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
 		}
 		return nil
 	}
-	return d.dns.configure(run, d.name, addr)
+	return d.dns.configure(run, d.name, addr, zone)
 }

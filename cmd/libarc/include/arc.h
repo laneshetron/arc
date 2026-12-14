@@ -43,7 +43,14 @@ extern "C" {
  *              or equal to it); then leave it unrouted and return
  *              ARC_SERVICE_SUBNET_REFUSED. Each event replaces the last,
  *              so remove a previous session's subnet route when it is
- *              absent or different. Return 0 once the settings are
+ *              absent or different. With the subnet, the relay may
+ *              offer its private resolver, as "private_resolver":
+ *              "10.78.0.1" and "private_zone":"arc.internal": it answers
+ *              service names under the zone, and, when dns is set,
+ *              every other name too, so it can be the tunnel's one
+ *              resolver; otherwise send it the zone alone (match
+ *              domains). Use neither if you refused the subnet. Return
+ *              0 once the settings are
  *              applied, or any other nonzero value to end the tunnel;
  *              the tunnel waits for the return, and carries no traffic
  *              until then.

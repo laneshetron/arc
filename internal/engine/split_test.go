@@ -19,6 +19,7 @@ import (
 	gvipv4 "gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	gvudp "gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"github.com/laneshetron/arc/internal/carrier/udp"
 	"github.com/laneshetron/arc/internal/crypto"
@@ -33,7 +34,7 @@ func appStack(t *testing.T, ctx context.Context, tun *memTUN, lease netip.Addr) 
 	t.Helper()
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{gvipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, gvudp.NewProtocol},
 	})
 	ep := channel.New(256, 1280, "")
 	if err := s.CreateNIC(1, ep); err != nil {

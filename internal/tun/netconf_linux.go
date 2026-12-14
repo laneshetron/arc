@@ -167,6 +167,10 @@ const DefaultName = "arc0"
 // DNSManager is the resolver manager ConfigureDNS uses.
 const DNSManager = "systemd-resolved"
 
+// SplitZones says ConfigureZone works beside ConfigureDNS: a zone can go
+// to one resolver while every other name goes to another.
+const SplitZones = false
+
 // PolicyRouting reports whether FullTunnel keeps carrier sockets out of the
 // tunnel by their mark. Otherwise each carrier must be bound to its
 // underlay interface (see Underlay).
