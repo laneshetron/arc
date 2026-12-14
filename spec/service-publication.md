@@ -681,16 +681,20 @@ addresses, explicit routes and forced splitting, then add DNS.
   name; with `-dns` on Linux, where a link has one resolver list,
   service names are not resolved. libarc reports `private_resolver` and
   `private_zone` for the app's match domains. As with the service route
-  itself, the zone's resolver stays installed only while its subnet is
-  routed: the client withdraws it before the route changes or goes, a
-  failed update removes it rather than restore a stale one, and a
-  removal it cannot confirm fails the network's setup (the client
-  stops), keeping the removal to retry at exit.
+  itself, a private resolver, the zone's or a full tunnel's only one,
+  stays installed only while its subnet is routed: the client withdraws
+  it before the route changes or goes (a new or refused subnet, or bit 7
+  gone), before installing anything else, so a failed update cannot
+  restore it, and a removal it cannot confirm fails the network's setup
+  (the client stops), keeping the removal to retry at exit. A public
+  resolver, not tied to the route, is restored by a failed update.
 - **Validation.** `test/netns/dns.sh` runs systemd-resolved in the
   client's namespaces and resolves names as applications do
   (`getent`, `curl http://NAME.ACCOUNT.arc.internal/`), beside the
   host's own resolver, through withdrawal, restoration, a failed
-  removal and the client's exit. The macOS supplemental resolver, and
+  removal and the client's exit; and a full tunnel whose only resolver
+  is the private one, giving way to the relay's and back, and failing
+  closed. The macOS supplemental resolver, and
   the libarc fields on iOS/macOS, are covered by unit tests only:
   validating them on real hosts is a rollout requirement.
 

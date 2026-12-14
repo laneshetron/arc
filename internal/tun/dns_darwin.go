@@ -16,7 +16,9 @@ const dnsService = "State:/Network/Service/arc"
 // override the primary service, so macOS resolves through the tunnel's DNS
 // instead of the underlay's while the tunnel is up (as VPN clients do).
 // Nothing persistent is changed: the entries live until removed or reboot,
-// and the returned function removes them.
+// and the returned function removes them. A failed change removes the
+// earlier entries too; if that fails, the error wraps ErrDNSUnremoved and
+// the function to retry the removal is returned with it.
 func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
 	if err := ValidateDNS(addr); err != nil {
 		return nil, err
@@ -35,7 +37,14 @@ func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
 		return err
 	}
 	if err := command(dnsScript(d.name, d.addr.Addr(), addr), "scutil"); err != nil {
-		return nil, errors.Join(fmt.Errorf("tun: configure DNS: %w", err), cleanup())
+		// Whatever the service held is removed, not restored: it may be
+		// an earlier service subnet's resolver.
+		err = fmt.Errorf("tun: configure DNS: %w", err)
+		if rerr := cleanup(); rerr != nil {
+			d.dns.cleanup = cleanup
+			return cleanup, errors.Join(err, fmt.Errorf("%w: %w", ErrDNSUnremoved, rerr))
+		}
+		return nil, err
 	}
 	d.dns.current, d.dns.cleanup = addr, cleanup
 	return cleanup, nil

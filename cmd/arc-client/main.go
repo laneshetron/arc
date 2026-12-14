@@ -257,16 +257,16 @@ func run(args []string, console io.Writer) error {
 	}
 	defer dev.Close()
 	var cleanup func() error
-	var cleanupDNS func() error
-	zones := &zoneDNS{configure: dev.ConfigureZone}
+	// The tunnel's default resolver (a managed full tunnel) and the
+	// service zone's (split DNS), each kept by hostDNS.
+	defaults := &hostDNS{configure: dev.ConfigureDNS, restores: true}
+	zones := &hostDNS{configure: func(a netip.Addr) (func() error, error) { return dev.ConfigureZone(client.PrivateZone, a) }}
 	defer func() {
-		if err := zones.withdraw(netip.Addr{}); err != nil {
-			log.Warn("removing DNS", "err", err)
+		if err := zones.withdraw(); err != nil {
+			log.Warn("removing the service names' DNS", "err", err)
 		}
-		if cleanupDNS != nil {
-			if err := cleanupDNS(); err != nil {
-				log.Warn("restoring DNS", "err", err)
-			}
+		if err := defaults.withdraw(); err != nil {
+			log.Warn("restoring DNS", "err", err)
 		}
 		if cleanup != nil {
 			if err := cleanup(); err != nil {
@@ -292,14 +292,17 @@ func run(args []string, console io.Writer) error {
 				return fmt.Errorf("route %v: %w", p, err)
 			}
 		}
-		// A private resolver that is not this session's is withdrawn
-		// before the route it belongs to changes (zoneDNS).
+		// A private resolver that is not this session's, in either
+		// setting, is withdrawn before the route it depends on changes
+		// (hostDNS): the route call removes the old route first.
 		keep := n.Resolver
 		if !*serviceDNS {
 			keep = netip.Addr{}
 		}
-		if err := zones.withdraw(keep); err != nil {
-			return err
+		for _, h := range []*hostDNS{zones, defaults} {
+			if err := h.withdrawStale(n.ServiceSubnet, keep); err != nil {
+				return err
+			}
 		}
 		// The relay's service subnet replaces the previous session's, if
 		// any. One overlapping a route of the host's (a LAN, another VPN)
@@ -328,13 +331,24 @@ func run(args []string, console io.Writer) error {
 		if *fullTunnel && !trustedDNS.IsValid() && private.IsValid() && n.DNS.IsValid() && !n.DNS.IsUnspecified() {
 			resolver = private
 		}
+		// The subnet routed now, which a private resolver depends on.
+		routed := n.ServiceSubnet
+		if refused != nil {
+			routed = netip.Prefix{}
+		}
 		zone := private.IsValid() && resolver != private
 		if *fullTunnel && *dnsMode == tun.DNSManager {
-			nextCleanup, err := dev.ConfigureDNS(resolver)
-			if nextCleanup != nil {
-				cleanupDNS = nextCleanup // kept on an error: settings may remain
+			// A private resolver this session no longer uses (refused, or
+			// the relay no longer offers it) goes first: a failed change
+			// must not roll back to it.
+			if err := defaults.withdrawStale(routed, resolver); err != nil {
+				return err
 			}
-			if err != nil {
+			var dependsOn netip.Prefix
+			if resolver == private {
+				dependsOn = routed
+			}
+			if err := defaults.install(resolver, dependsOn); err != nil {
 				return err
 			}
 			if zone && !tun.SplitZones {
@@ -351,18 +365,18 @@ func run(args []string, console io.Writer) error {
 			log.Info("relay offers a resolver; configure split-tunnel DNS with your resolver manager", "dns", resolver)
 		}
 		if !zone {
-			if err := zones.withdraw(netip.Addr{}); err != nil {
-				return err
+			if err := zones.withdraw(); err != nil {
+				return fmt.Errorf("service names' DNS: %w", err)
 			}
 			return refused
 		}
-		switch warn, fatal := zones.install(private); {
-		case fatal != nil:
+		switch err := zones.install(private, routed); {
+		case errors.Is(err, tun.ErrDNSUnremoved):
 			// A resolver may remain whose route is gone.
-			return fmt.Errorf("service names' DNS: %w", fatal)
-		case warn != nil:
+			return fmt.Errorf("service names' DNS: %w", err)
+		case err != nil:
 			// Nothing installed: services stay reachable by address.
-			log.Warn("service names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", warn)
+			log.Warn("service names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", err)
 		default:
 			log.Info("service names resolved by the relay", "zone", client.PrivateZone, "resolver", private)
 		}

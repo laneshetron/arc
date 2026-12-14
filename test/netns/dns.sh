@@ -10,7 +10,9 @@
 # host's own resolver, the zone is withdrawn when the relay stops
 # offering a resolver and restored when it does again, the client fails
 # closed when it cannot remove a stale resolver, and stopping it removes
-# the zone. Needs dig, curl, python3, dbus-daemon and systemd-resolved
+# the zone; and in a full tunnel, where the private resolver is the only
+# one, it gives way to the relay's resolver and back, likewise failing
+# closed. Needs dig, curl, python3, dbus-daemon and systemd-resolved
 # (not running: the test runs its own, in the client's namespaces).
 #
 # Usage: dns.sh BIN_DIR   (BIN_DIR holds arc-client and arc-relay)
@@ -307,7 +309,7 @@ wait "$RESOLVED_PID" 2>/dev/null || true
 stop_relay
 start_relay false
 if wait_until 30 bash -c "! kill -0 $CLIENT_PID"; then
-  grep -q "service names' DNS" "$HOST_LOG" && pass "a resolver that cannot be removed stops the client" ||
+  grep -q "removing DNS settings" "$HOST_LOG" && pass "a resolver that cannot be removed stops the client" ||
     fail "client stopped, but not for its DNS: $(tail -n 5 "$HOST_LOG")"
 else
   fail "client kept running with a resolver it could not remove: $(tail -n 5 "$HOST_LOG")"
@@ -326,6 +328,59 @@ wait_for 10 "the zone is removed" unresolved web.alexei.arc.internal &&
   pass "stopping the client removes the zone"
 resolves example.org 198.51.100.7 && pass "and leaves the host's resolver" ||
   fail "host DNS after the client stopped: [$(lookup example.org)]"
+
+# --- A full tunnel: the private resolver is the host's only resolver
+# (it answers every name), and depends on the service route as the zone
+# does. The host's own resolver steps aside, as a full tunnel's would.
+H resolvectl revert hostdns
+link_dns() { H resolvectl dns arc0 2>/dev/null | grep -qw "$1"; }
+# The link's cache outlives a change of its servers: look up afresh.
+fresh() { H resolvectl flush-caches && "$@"; }
+start_full_client() {
+  CLIENT_RUNS=$((CLIENT_RUNS + 1))
+  HOST_LOG="$WORK/host-client$CLIENT_RUNS.log"
+  "${IN_HOST[@]}" "$BIN/arc-client" run -profile "$WORK/laptop" -full-tunnel -bind c0 -tun arc0 >"$HOST_LOG" 2>&1 &
+  CLIENT_PID=$!
+  PIDS+=($CLIENT_PID)
+  wait_for 15 "full-tunnel client connects" grep -q "session established" "$HOST_LOG"
+}
+start_full_client
+wait_for 10 "the full tunnel's resolver is the private one" link_dns 10.78.0.1 &&
+  pass "full tunnel: the private resolver is the only resolver"
+fresh resolves web.alexei.arc.internal "$WEB" && fresh resolves example.org 192.0.2.1 &&
+  pass "it answers service names and forwards the rest" ||
+  fail "full tunnel lookups: web [$(lookup web.alexei.arc.internal)] example.org [$(lookup example.org)]"
+
+n=$(sessions)
+stop_relay
+start_relay false
+wait_for 20 "client reconnects" reconnected "$n"
+if wait_for 10 "the relay's resolver replaces the private one" link_dns 192.168.20.2; then
+  # The relay's upstream answers every name, the zone's too, with
+  # 192.0.2.1: only the private resolver gives the service's address.
+  ! link_dns 10.78.0.1 && ! fresh resolves web.alexei.arc.internal "$WEB" && fresh resolves example.org 192.0.2.1 &&
+    pass "full tunnel: without a private resolver, the relay's resolver replaces it" ||
+    fail "after the private resolver went: $(H resolvectl dns arc0 2>&1) web [$(lookup web.alexei.arc.internal)]"
+fi
+n=$(sessions)
+stop_relay
+start_relay true
+wait_for 20 "client reconnects" reconnected "$n"
+wait_for 10 "the private resolver returns" link_dns 10.78.0.1 && fresh resolves web.alexei.arc.internal "$WEB" &&
+  pass "and returns when the relay offers it again"
+
+# The private resolver cannot be removed (resolved is gone) when the
+# relay stops offering it: the client stops rather than keep it.
+kill "$RESOLVED_PID"
+wait "$RESOLVED_PID" 2>/dev/null || true
+stop_relay
+start_relay false
+if wait_until 30 bash -c "! kill -0 $CLIENT_PID"; then
+  grep -q "removing DNS settings" "$HOST_LOG" && pass "full tunnel: a private resolver that cannot be removed stops the client" ||
+    fail "full-tunnel client stopped, but not for its DNS: $(tail -n 5 "$HOST_LOG")"
+else
+  fail "full-tunnel client kept running with a private resolver it could not remove: $(tail -n 5 "$HOST_LOG")"
+fi
 
 echo
 if [[ $failures -ne 0 ]]; then
