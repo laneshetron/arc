@@ -306,3 +306,18 @@ func TestServiceRouteRemovalFails(t *testing.T) {
 		t.Fatalf("route already gone: %v, tracking %v", err, d.service)
 	}
 }
+
+// TestZoneScript: the zone's resolver is a supplemental one, matching
+// only the zone, under its own key, apart from ConfigureDNS's service.
+func TestZoneScript(t *testing.T) {
+	s := zoneScript("arc.internal", netip.MustParseAddr("10.78.0.1"))
+	for _, want := range []string{"d.add ServerAddresses * 10.78.0.1", "d.add SupplementalMatchDomains * arc.internal",
+		"set " + zoneService + "/DNS"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("zone script lacks %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, dnsService) || strings.Contains(s, "OverridePrimary") {
+		t.Errorf("zone script touches the tunnel's primary service:\n%s", s)
+	}
+}

@@ -59,3 +59,43 @@ quit
 }
 
 var dnsRemoveScript = fmt.Sprintf("remove %[1]s/IPv4\nremove %[1]s/DNS\nquit\n", dnsService)
+
+// zoneService is the configd key of the split-DNS resolver ConfigureZone
+// publishes, apart from dnsService, so the two coexist.
+const zoneService = "State:/Network/Service/arc-zone"
+
+// ConfigureZone routes names under zone alone to the resolver at addr
+// (split DNS): a supplemental resolver in configd's dynamic store,
+// matching only that domain, beside whatever resolves other names,
+// ConfigureDNS's included. The returned function removes it.
+func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, error) {
+	if err := ValidateDNS(addr); err != nil {
+		return nil, err
+	}
+	if addr == d.zone.current && zone == d.zone.zone {
+		return d.zone.cleanup, nil
+	}
+	cleanup := func() error {
+		err := command(zoneRemoveScript, "scutil")
+		if err == nil {
+			d.zone.current, d.zone.zone, d.zone.cleanup = netip.Addr{}, "", nil
+		}
+		return err
+	}
+	if err := command(zoneScript(zone, addr), "scutil"); err != nil {
+		return nil, errors.Join(fmt.Errorf("tun: configure the %s zone: %w", zone, err), cleanup())
+	}
+	d.zone.current, d.zone.zone, d.zone.cleanup = addr, zone, cleanup
+	return cleanup, nil
+}
+
+func zoneScript(zone string, resolver netip.Addr) string {
+	return fmt.Sprintf(`d.init
+d.add ServerAddresses * %[2]s
+d.add SupplementalMatchDomains * %[1]s
+set %[3]s/DNS
+quit
+`, zone, resolver, zoneService)
+}
+
+var zoneRemoveScript = fmt.Sprintf("remove %s/DNS\nquit\n", zoneService)

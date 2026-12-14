@@ -106,6 +106,7 @@ func run(args []string, console io.Writer) error {
 	shareDiagnostics := fs.Bool("share-diagnostics", false, "upload the journal to the relay's operator whenever a session is up, if the relay accepts diagnostics; it holds this client's log (carrier outcomes, path quality, addresses of the relay and of this host's links), not its traffic or token, which ARC does not log")
 	fullTunnel := fs.Bool("full-tunnel", false, "route all traffic through the tunnel")
 	dns := fs.String("dns", "", "trusted IPv4 DNS resolver (overrides the relay's resolver)")
+	serviceDNS := fs.Bool("service-dns", true, "resolve service names (NAME.ACCOUNT."+client.PrivateZone+") through the relay's private resolver, where it offers one")
 	dnsMode := fs.String("dns-mode", tun.DNSManager, "full-tunnel DNS setup: "+tun.DNSManager+" or manual (requires -dns and an externally configured resolver)")
 	var routes prefixList
 	fs.Var(&routes, "route", "route this prefix through the tunnel (repeatable)")
@@ -256,8 +257,13 @@ func run(args []string, console io.Writer) error {
 	}
 	defer dev.Close()
 	var cleanup func() error
-	var cleanupDNS func() error
+	var cleanupDNS, cleanupZone func() error
 	defer func() {
+		if cleanupZone != nil {
+			if err := cleanupZone(); err != nil {
+				log.Warn("removing the service names' DNS", "err", err)
+			}
+		}
 		if cleanupDNS != nil {
 			if err := cleanupDNS(); err != nil {
 				log.Warn("restoring DNS", "err", err)
@@ -303,16 +309,52 @@ func run(args []string, console io.Writer) error {
 				return err
 			}
 		}
+		// The private resolver (service-publication.md §5.3) answers the
+		// service names, and, where the relay has a resolver, every other
+		// name too: a full tunnel then uses it alone, unless -dns names
+		// another. Otherwise it serves the service zone alone (split DNS).
+		private := n.Resolver
+		if refused != nil || !*serviceDNS {
+			private = netip.Addr{}
+		}
+		if *fullTunnel && !trustedDNS.IsValid() && private.IsValid() && n.DNS.IsValid() && !n.DNS.IsUnspecified() {
+			resolver = private
+		}
+		zone := private.IsValid() && resolver != private
 		if *fullTunnel && *dnsMode == tun.DNSManager {
 			nextCleanup, err := dev.ConfigureDNS(resolver)
 			if err != nil {
 				return err
 			}
 			cleanupDNS = nextCleanup
+			if zone && !tun.SplitZones {
+				log.Warn("service names are not resolved: the tunnel's one resolver is -dns's; connect to services by address", "dns", resolver)
+				zone = false
+			}
 		} else if *fullTunnel {
 			log.Info("using externally configured DNS", "resolver", resolver)
-		} else if !resolver.IsUnspecified() {
+			if zone {
+				log.Info("the relay's private resolver answers service names; route "+client.PrivateZone+" to it", "resolver", private)
+				zone = false
+			}
+		} else if !private.IsValid() && !resolver.IsUnspecified() {
 			log.Info("relay offers a resolver; configure split-tunnel DNS with your resolver manager", "dns", resolver)
+		}
+		switch {
+		case zone:
+			nextCleanup, err := dev.ConfigureZone(client.PrivateZone, private)
+			if err != nil {
+				// Services stay reachable by address.
+				log.Warn("service names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", err)
+				break
+			}
+			cleanupZone = nextCleanup
+			log.Info("service names resolved by the relay", "zone", client.PrivateZone, "resolver", private)
+		case cleanupZone != nil:
+			if err := cleanupZone(); err != nil {
+				log.Warn("removing the service names' DNS", "err", err)
+			}
+			cleanupZone = nil
 		}
 		return refused
 	}

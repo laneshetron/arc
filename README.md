@@ -152,7 +152,8 @@ connection attempt until one succeeds. Restart the client to refresh endpoints a
 the operator changes the relay's DNS records. Managed DNS reconnects with
 the same resolver are no-ops; resolver changes update the link in place
 and restore the previous resolver on failure. `-dns` and `-dns-mode` are
-rejected in split-tunnel mode; configure that mode's DNS externally.
+rejected in split-tunnel mode; configure that mode's DNS externally (service
+names under `arc.internal` are routed to the relay either way: see Services).
 
 These bounds do not replace operator firewall policy. Static bearer tokens
 still require operator rotation/restart for revocation; this pre-alpha does
@@ -216,6 +217,7 @@ limits:
   handshakes-per-second: 256      # global Noise handshake work rate and burst
   handshakes-per-source: 8        # per-source-IP Noise handshake work rate and burst
 services:
+  dns: true                       # the private resolver at the service subnet's .1
   max-streams-per-session: 128    # of a session's 256 streams
   max-conns-per-service: 1024     # across the relay
   max-conns: 4096                 # all services and sessions
@@ -499,7 +501,7 @@ tunnel and carries its TCP connections there as streams to the relay,
 which admits each one against the registry and connects it to the
 service's upstream. The subnet must be private (10/8, 172.16/12,
 192.168/16 or 100.64/10); changing it reconnects the relay's sessions. Raw IP to the subnet goes
-nowhere. Device-provided services are not reachable yet.
+nowhere, but for DNS to its resolver. Device-provided services are not reachable yet.
 
 ```sh
 arc-relay services subnet 10.78.0.0/16        # once; .1 is kept for the resolver
@@ -512,10 +514,33 @@ arc-relay services list
 
 ```sh
 # Client: nothing to configure. The announced subnet is routed and its TCP
-# is always split, even with -split-tcp off.
+# is always split, even with -split-tcp off; service names resolve.
 sudo bin/arc-client run ...
-curl http://10.78.0.2/            # ops/mailbox's address, from services list
+curl http://mailbox.ops.arc.internal/   # or its address, from services list
 ```
+
+The relay answers DNS at the subnet's first host (`.1`, port 53, UDP and
+TCP), for each session alone
+([spec/service-publication.md](spec/service-publication.md) §5.3). A
+service is `NAME.ACCOUNT.arc.internal`, and resolves only for a device
+granted it; an unknown name and one the device may not use get the same
+empty answer. Other names go to the relay's `dns` resolver, if set, else
+are refused. The relay caches nothing, so a revoked grant stops resolving
+at once, and every connection is still checked. `services.dns: false`
+turns the resolver off.
+
+The client routes `arc.internal` to the resolver through the host's
+resolver manager (systemd-resolved, or macOS's), in split and full
+tunnels alike, so browsers and other applications resolve service names
+with no configuration; `-service-dns=false` opts out. A full tunnel whose
+relay offers a resolver uses `.1` as its only one, since it answers every
+name. On Linux, a full tunnel with `-dns` cannot also route the zone (a
+link has one resolver list), so services are reached by address there.
+Browsers that send DNS over HTTPS strictly (bypassing the system
+resolver) do not see service names. A name gives only the address: a
+service on a port other than 80 or 443 still needs its port in the URL,
+and no public certificate authority issues certificates for
+`arc.internal`.
 
 A relay may accept service streams only, leaving clients' other TCP to
 raw IP: `split-tcp: services-only`. Revoking a grant,
@@ -618,6 +643,9 @@ docker build -f test/netns/Dockerfile -t arc-e2e . && docker run --rm --privileg
 
 `test/netns/accounts.sh` checks account isolation, the relay host's addresses and `deny` with
 two clients and split TCP (`docker run --rm --privileged arc-e2e accounts`).
+`test/netns/dns.sh` checks the private resolver: a granted service's name over UDP and TCP, the
+same empty answer for an ungranted and an unknown name, forwarding, and connecting by the resolved
+address (needs `dig`, `curl` and `python3`).
 `test/netns/degraded.sh` runs plain routing, ARC, and WireGuard under netem loss, delay, jitter, and
 bandwidth limits, and measures ARC's failover across two links, whether it moves traffic off a lossy
 link, and what redundancy does when both links are lossy (`docker run --rm --privileged arc-e2e degraded`).

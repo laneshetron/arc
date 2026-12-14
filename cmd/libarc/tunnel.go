@@ -176,6 +176,10 @@ type networkEvent struct {
 	// ServiceSubnet, if set, is to be routed through the tunnel too
 	// (service-publication.md §5.1).
 	ServiceSubnet string `json:"service_subnet,omitempty"`
+	// PrivateResolver, if set, answers names under PrivateZone, and with
+	// DNS set every other name too (service-publication.md §5.3).
+	PrivateResolver string `json:"private_resolver,omitempty"`
+	PrivateZone     string `json:"private_zone,omitempty"`
 }
 
 type stoppedEvent struct {
@@ -269,6 +273,9 @@ func (t *tunnel) run(ctx context.Context, cfg config, cc client.Config, level sl
 		}
 		if n.ServiceSubnet.IsValid() {
 			ev.ServiceSubnet = n.ServiceSubnet.String()
+		}
+		if n.Resolver.IsValid() {
+			ev.PrivateResolver, ev.PrivateZone = n.Resolver.String(), client.PrivateZone
 		}
 		switch rc := events.emitJSON(ev); {
 		case rc == serviceSubnetRefused && ev.ServiceSubnet != "":

@@ -885,19 +885,48 @@ func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst
 	return g.serviceLocked(addr, s, dst)
 }
 
+// ResolveService resolves a canonical service name for session s, for
+// the private resolver (service-publication.md §5.3): as AuthorizeService
+// decides, by s's device's grants in the applied state and failing closed
+// while the gate is closed, so a name resolves only where a connection
+// would be admitted. Every refusal is accounts.ErrNoService.
+func (g *Gateway) ResolveService(s *session.RelaySession, canonical string) (*accounts.Service, error) {
+	addr := netip.AddrFrom4(s.Config().IPv4)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cfg.Gate != nil && !g.cfg.Gate() {
+		return nil, &accounts.ServiceDenied{Reason: "the relay is not serving accounts (lease lost or a change unresolved)"}
+	}
+	l, err := g.serviceLeaseLocked(addr, s)
+	if err != nil {
+		return nil, err
+	}
+	return g.st.ResolveService(l.device, canonical, g.now())
+}
+
 func (g *Gateway) serviceLocked(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
+	l, err := g.serviceLeaseLocked(addr, s)
+	if err != nil {
+		return nil, err
+	}
+	return g.st.AuthorizeService(l.device, dst, g.now())
+}
+
+// serviceLeaseLocked is the lease of s, at addr, if services may be used
+// on it: live, held by a device, with services enabled.
+func (g *Gateway) serviceLeaseLocked(addr netip.Addr, s *session.RelaySession) (lease, error) {
 	l, ok := g.leased[addr]
 	switch {
 	case !ok || l.session != s || l.revoked:
-		return nil, &accounts.ServiceDenied{Reason: "no live lease"}
+		return lease{}, &accounts.ServiceDenied{Reason: "no live lease"}
 	case l.device.IsZero():
-		return nil, &accounts.ServiceDenied{Reason: "a static credential has no device"}
+		return lease{}, &accounts.ServiceDenied{Reason: "a static credential has no device"}
 	case g.st == nil:
-		return nil, &accounts.ServiceDenied{Reason: "no accounts state"}
+		return lease{}, &accounts.ServiceDenied{Reason: "no accounts state"}
 	case g.servicesErr != nil:
-		return nil, &accounts.ServiceDenied{Reason: g.servicesErr.Error()}
+		return lease{}, &accounts.ServiceDenied{Reason: g.servicesErr.Error()}
 	}
-	return g.st.AuthorizeService(l.device, dst, g.now())
+	return l, nil
 }
 
 // mint is MintInvite for the session s leasing addr.

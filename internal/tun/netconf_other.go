@@ -18,7 +18,10 @@ func (d *Device) ConfigureDNS(netip.Addr) (func() error, error) { return nil, er
 const (
 	DefaultName   = "arc0"
 	DNSManager    = "none"
+	SplitZones    = false
 	PolicyRouting = false
 )
 
 func Underlay() (string, error) { return "", errUnsupported }
+
+func (d *Device) ConfigureZone(string, netip.Addr) (func() error, error) { return nil, errUnsupported }

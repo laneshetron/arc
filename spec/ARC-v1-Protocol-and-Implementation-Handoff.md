@@ -575,6 +575,16 @@ A relay that publishes services (`service-publication.md`) gives them virtual ad
 - **Validation.** A client MUST refuse a subnet that is not wholly within 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10, or that overlaps its leased network, the relay's address or a carrier endpoint; the session then continues without services. A client MUST NOT replace or shadow an existing route on another interface to route the subnet.
 - **Compatibility.** Clients that predate the frame ignore it and use the session normally. Clients of relays that predate it see no bit 6.
 
+### 11.6 Private resolver
+
+A relay may answer DNS for the sessions it announces a service subnet (`service-publication.md` §5.3), so clients find services by name.
+
+- **Negotiation.** The relay sets `AUTH_RESULT` features bit 7, only together with bit 6. A client that sees bit 7 without bit 6 ignores it. There is no new frame.
+- **Endpoint.** The resolver is the first host of the session's service subnet, port 53: UDP as IP packets through the tunnel, the one raw IP the subnet takes, and TCP (DNS over TCP, RFC 7766 framing) as a stream to that address (§11.3), dispatched by the relay without a dial. Only an unfragmented UDP datagram to port 53 is a query; every other packet to the address is dropped. Answers go only to the session that asked.
+- **Names.** Under the zone `arc.internal`, a service is `NAME.ACCOUNT.arc.internal`. Its A record, the service's virtual address, is answered only for a device that may connect to it now; every other name in the zone, unknown or not granted, gets the same answer: success with no records and the zone's SOA. Names outside the zone are forwarded to the relay's own resolver (the `dns` of `AUTH_RESULT`, if any), else refused. Answers are not cached by the relay, and DNS grants nothing: each connection is still admitted afresh.
+- **Clients.** With bit 7 and a routed subnet, a client may send the zone to the resolver (split DNS) or, where `AUTH_RESULT` offers a resolver, use it as its only resolver. Without bit 7 it sends nothing to the address.
+- **Compatibility.** Clients that predate bit 7 ignore it. Clients of relays that predate it see no bit 7 and send nothing to the resolver address.
+
 ## 12. Carrier framing and cells
 
 ### 12.1 Cells (constrained carriers only)

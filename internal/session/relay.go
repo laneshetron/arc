@@ -103,6 +103,12 @@ type RelayConfig struct {
 	// arrives as a StreamOpened with Diagnostics set, which the caller
 	// answers by storing the stream's bytes or resetting it.
 	Diagnostics bool
+
+	// PrivateDNS advertises FeaturePrivateDNS to sessions announced a
+	// service subnet: the caller answers their DNS at the subnet's first
+	// host (service-publication.md §5.3), UDP from PollIP and TCP as
+	// StreamOpened.
+	PrivateDNS bool
 }
 
 // RelayDatagram is an outgoing packet for a client address.
@@ -782,6 +788,9 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	}
 	if !r.cfg.NoStreams && auth.ServiceSubnet.IsValid() {
 		result.Features |= wire.FeatureServices
+		if r.cfg.PrivateDNS {
+			result.Features |= wire.FeaturePrivateDNS
+		}
 		s.serviceNet = auth.ServiceSubnet
 	}
 	if !r.cfg.NoStreams || r.cfg.Diagnostics {
@@ -963,6 +972,16 @@ func (s *RelaySession) queueResult() {
 // ServiceSubnet returns the service subnet the session was announced,
 // fixed for its lifetime, or the zero prefix if none was.
 func (s *RelaySession) ServiceSubnet() netip.Prefix { return s.serviceNet }
+
+// Resolver is the private resolver's address for the session, the first
+// host of its service subnet, if the session was given FeaturePrivateDNS
+// (service-publication.md §5.3); else the zero address.
+func (s *RelaySession) Resolver() netip.Addr {
+	if s.result.Features&wire.FeaturePrivateDNS == 0 || !s.serviceNet.IsValid() {
+		return netip.Addr{}
+	}
+	return s.serviceNet.Addr().Next()
+}
 
 // Enrolled returns the device the session's enrollment credential
 // enrolled (or re-enrolled, for a repeat), or nil for a token's session.

@@ -728,6 +728,7 @@ func (c *Client) onAuthResult(now time.Time, r wire.AuthResult) {
 	}
 	if !services {
 		c.serviceNet = netip.Prefix{} // announced without the features: ignored
+		r.Features &^= wire.FeaturePrivateDNS
 	}
 	c.result = nil
 	c.config = r

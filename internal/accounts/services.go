@@ -389,6 +389,20 @@ func (s *State) AuthorizeService(device ID, dst netip.AddrPort, now time.Time) (
 	return nil, denied("device %v has no grant for service %v", device, x.ID)
 }
 
+// ResolveService resolves a canonical service name (SERVICE.ACCOUNT, in
+// any case) for device, for the private resolver (§5.3): the service if
+// device may connect to it now (AuthorizeService), else an error, the
+// same for a name that does not exist and one the device may not use.
+func (s *State) ResolveService(device ID, canonical string, now time.Time) (*Service, error) {
+	canonical = strings.ToLower(canonical)
+	for _, x := range s.Services {
+		if s.CanonicalName(x) == canonical {
+			return s.AuthorizeService(device, netip.AddrPortFrom(x.Addr, x.Port), now)
+		}
+	}
+	return nil, denied("no service named %q", canonical)
+}
+
 // dropDeviceServices removes what a device's removal invalidates: its
 // grants, and its provider registrations, which are detached (§3.4).
 // Restoring the device revives neither.

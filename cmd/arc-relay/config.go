@@ -92,9 +92,10 @@ type LimitsConfig struct {
 
 // ServicesConfig bounds service connections.
 type ServicesConfig struct {
-	MaxStreamsPerSession int `yaml:"max-streams-per-session"`
-	MaxConnsPerService   int `yaml:"max-conns-per-service"`
-	MaxConns             int `yaml:"max-conns"`
+	DNS                  bool `yaml:"dns"` // the private resolver (service-publication.md §5.3)
+	MaxStreamsPerSession int  `yaml:"max-streams-per-session"`
+	MaxConnsPerService   int  `yaml:"max-conns-per-service"`
+	MaxConns             int  `yaml:"max-conns"`
 }
 
 // defaultRelayConfig is the configuration with no file.
@@ -107,7 +108,7 @@ func defaultRelayConfig() Config {
 		TLS: TLSConfig{Cert: "relay.crt", Key: "relay.tls.key", HandshakeTimeout: 10 * time.Second,
 			MaxConns: 4096, MaxHandshakes: 128, MaxConnsPerSource: 64},
 		Limits: LimitsConfig{Sessions: 1024, PendingHandshakes: 4096, HandshakesPerSecond: 256, HandshakesPerSource: 8},
-		Services: ServicesConfig{MaxStreamsPerSession: engine.DefaultMaxServiceStreams,
+		Services: ServicesConfig{DNS: true, MaxStreamsPerSession: engine.DefaultMaxServiceStreams,
 			MaxConnsPerService: engine.DefaultMaxServiceConns, MaxConns: engine.DefaultMaxServiceTotal},
 	}
 }
