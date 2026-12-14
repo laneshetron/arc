@@ -137,12 +137,16 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 	cfg.Session.PrivateDNS = cfg.PrivateDNS
 	var res *resolver
 	var replies <-chan []byte
+	var resolverSweep <-chan time.Time
 	if cfg.PrivateDNS {
 		var err error
 		if res, err = newResolver(ctx, cfg.Gateway, cfg.DNSUpstream, log); err != nil {
 			return err
 		}
 		replies = res.replies
+		t := time.NewTicker(resolverSweepInterval)
+		defer t.Stop()
+		resolverSweep = t.C
 	}
 	r := session.NewRelay(cfg.Session, time.Now())
 	timer := time.NewTimer(time.Hour)
@@ -333,9 +337,12 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 					continue
 				}
 				if res != nil && isResolverStream(e.Session, e.Dst) {
-					conn, release, ok := res.openStream(ctx, e.Session)
-					if !ok {
-						e.Session.StreamReset(time.Now(), e.ID, wire.CodeCapacity)
+					if e.Session.StreamInfo(e.ID).Done {
+						continue // reset already: nothing to bridge
+					}
+					conn, release, refuse := res.openStream(time.Now(), e.Session)
+					if refuse != 0 {
+						e.Session.StreamReset(time.Now(), e.ID, refuse)
 						continue
 					}
 					b := newBridge(e.ID, e.Session, conn, func() { conn.Close() })
@@ -515,9 +522,8 @@ func RunRelay(ctx context.Context, cfg RelayConfig) error {
 			if len(services.m) > 0 {
 				revokeServices(time.Now())
 			}
-			if res != nil {
-				res.sweep(time.Now())
-			}
+		case <-resolverSweep:
+			res.sweep(time.Now())
 		case <-refusalTicker.C:
 			var tls stream.Refusals
 			if refusers != nil {

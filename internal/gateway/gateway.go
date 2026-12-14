@@ -885,6 +885,22 @@ func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst
 	return g.serviceLocked(addr, s, dst)
 }
 
+// AllowResolver reports whether session s may use the private resolver
+// now (service-publication.md §5.3): its lease live, unrevoked, and bound
+// to s. The resolver's upstream is the relay's own infrastructure, so no
+// destination policy applies, but a session that lost its lease, or was
+// never bound, asks it nothing. Like AllowForward, it does not consult
+// the gate: while the writer stops serving, admitted sessions keep their
+// resolver for names outside the zone, and the zone's names fail closed
+// (ResolveService).
+func (g *Gateway) AllowResolver(s *session.RelaySession) bool {
+	a := netip.AddrFrom4(s.Config().IPv4)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	l, ok := g.leased[a]
+	return ok && l.session == s && !l.revoked
+}
+
 // ResolveService resolves a canonical service name for session s, for
 // the private resolver (service-publication.md §5.3): as AuthorizeService
 // decides, by s's device's grants in the applied state and failing closed

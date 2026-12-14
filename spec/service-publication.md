@@ -635,6 +635,14 @@ addresses, explicit routes and forced splitting, then add DNS.
   grants, never by a source address or anything in the query. Only an
   unfragmented UDP datagram to port 53 is a query; every other packet
   to `.1` is dropped, and the client sends nothing else there.
+- **Admission.** Each UDP query, each stream, each query on a stream,
+  and each forwarded answer before it is sent, needs the session's
+  lease live and bound to it; one revoked, or whose binding was
+  refused, gets nothing more. The resolver is exempt from destination
+  policy as the operator's infrastructure, not from session validity.
+  The writer gate is not consulted, as for forwarding: admitted
+  sessions keep the resolver while the writer is not serving, and the
+  zone's names then fail closed with service authorization.
 - **Names.** The zone is fixed, `arc.internal`, so no wire field names
   it: a service is `NAME.ACCOUNT.arc.internal`, its canonical name in
   the zone, in any case. A device the gateway would admit to the
@@ -651,11 +659,20 @@ addresses, explicit routes and forced splitting, then add DNS.
   applied state, so a grant's change shows at once. Clients' caches are
   bounded by the TTLs, and every connection is admitted afresh.
 - **Bounds.** Per session, 50 queries a second (burst 100) over UDP and
-  TCP together, 32 forwarded UDP queries waiting (1024 for the relay,
-  each for at most 4 s), and 4 resolver TCP streams (each at most 64
-  queries, closed after 10 s idle; a fifth is reset CAPACITY). Queries
-  are at most 1232 bytes. A UDP reply larger than the tunnel MTU is
-  truncated to its question with TC set, so the client retries over TCP.
+  TCP together, 32 forwarded UDP queries waiting, and 4 resolver TCP
+  streams (each at most 64 queries, one at a time, closed after 10 s
+  idle; a fifth is reset CAPACITY). The relay has 1024 places upstream
+  for UDP and TCP queries together, each held until its query settles
+  (an answer, its 4 s timeout, or cancellation); a TCP query refused a
+  place gets SERVFAIL. A stream's reset, its session's end or the
+  relay's shutdown cancels its work upstream at once, and its place
+  among the session's streams is held until that work has settled.
+  Forwarded UDP queries past their timeout are forgotten within a
+  second, and a reply after it is dropped. An upstream answer, over UDP
+  or TCP, must be a response with the query's ID and its one question.
+  Queries are at most 1232 bytes. A UDP reply larger than the tunnel
+  MTU is truncated to its question with TC set, so the client retries
+  over TCP.
 - **Clients.** arc-client routes the zone to `.1` through the host's
   resolver manager (systemd-resolved: `~arc.internal` on the tunnel
   link; macOS: a supplemental resolver matching the zone), in split and
@@ -663,7 +680,19 @@ addresses, explicit routes and forced splitting, then add DNS.
   offers a resolver uses `.1` as its only one, as it answers every
   name; with `-dns` on Linux, where a link has one resolver list,
   service names are not resolved. libarc reports `private_resolver` and
-  `private_zone` for the app's match domains.
+  `private_zone` for the app's match domains. As with the service route
+  itself, the zone's resolver stays installed only while its subnet is
+  routed: the client withdraws it before the route changes or goes, a
+  failed update removes it rather than restore a stale one, and a
+  removal it cannot confirm fails the network's setup (the client
+  stops), keeping the removal to retry at exit.
+- **Validation.** `test/netns/dns.sh` runs systemd-resolved in the
+  client's namespaces and resolves names as applications do
+  (`getent`, `curl http://NAME.ACCOUNT.arc.internal/`), beside the
+  host's own resolver, through withdrawal, restoration, a failed
+  removal and the client's exit. The macOS supplemental resolver, and
+  the libarc fields on iOS/macOS, are covered by unit tests only:
+  validating them on real hosts is a rollout requirement.
 
 ## 6. Device-hosted services (reverse transport)
 

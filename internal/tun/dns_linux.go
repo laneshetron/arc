@@ -17,7 +17,10 @@ func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
 // ConfigureZone routes names under zone alone to the resolver at addr,
 // through the tunnel (split DNS), leaving every other name to the host's
 // resolvers. It requires systemd-resolved, and replaces ConfigureDNS's
-// settings: on one link, resolved has one list of servers.
+// settings: on one link, resolved has one list of servers. A failed
+// change removes the link's settings rather than restore the earlier
+// zone's; if that fails, the error wraps ErrDNSUnremoved and the
+// function to retry it is returned.
 func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, error) {
 	return d.configureDNS(addr, zone)
 }

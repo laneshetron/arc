@@ -40,10 +40,15 @@ const (
 	maxResolverQuery = 1232
 	// maxResolverReply bounds a forwarded reply over TCP.
 	maxResolverReply = 65535
-	// Forwarded UDP queries waiting for the upstream, per session and in
-	// all, and how long each waits.
+	// Queries forwarded upstream and not yet settled: a session's over
+	// UDP, and the relay's over UDP and TCP together; and how long each
+	// waits. (A session's over TCP are bounded by its streams, each
+	// carrying one query at a time.)
 	maxForwardsPerSession, maxForwards = 32, 1024
 	forwardTimeout                     = 4 * time.Second
+	// resolverSweep is how often forwarded UDP queries past their wait
+	// are forgotten, freeing their places.
+	resolverSweepInterval = time.Second
 	// A session's resolver TCP streams at once, the queries each carries,
 	// and how long one waits for its next query.
 	maxResolverStreams, resolverStreamQueries = 4, 64
@@ -52,24 +57,45 @@ const (
 
 // resolverGateway is the part of the gateway the resolver uses.
 type resolverGateway interface {
+	// AllowResolver reports whether s may use its resolver now: its
+	// lease live and bound to it (Gateway.AllowResolver).
+	AllowResolver(s *session.RelaySession) bool
 	ResolveService(s *session.RelaySession, canonical string) (*accounts.Service, error)
 }
 
-// resolver answers sessions' DNS. Its maps are the relay loop's, but for
-// the rate buckets, which TCP streams' goroutines share.
+// resolver answers sessions' DNS. Its forwards are the relay loop's;
+// what TCP streams' goroutines share is under mu.
+//
+// Every query is admitted afresh (resolverGateway.AllowResolver): a UDP
+// query, a stream, each query on a stream, and each answer from the
+// upstream before it is sent. A session that ends, or loses its lease,
+// asks nothing more, and its streams' work upstream is canceled.
 type resolver struct {
+	ctx      context.Context
 	gw       resolverGateway
 	upstream netip.AddrPort // zero: names outside the zone are refused
 	conn     *net.UDPConn   // forwards UDP queries; nil without upstream
 	log      *slog.Logger
 
-	mu      sync.Mutex
-	buckets map[*session.RelaySession]*bucket
+	mu       sync.Mutex
+	sessions map[*session.RelaySession]*resolverSession
+	inflight int // queries upstream not yet settled, UDP and TCP
 
 	forwards   map[uint16]*forward // by the ID sent upstream
 	perSession map[*session.RelaySession]int
-	streams    map[*session.RelaySession]int
 	replies    chan []byte // from the upstream, for the loop
+}
+
+// resolverSession is a session's use of the resolver, under resolver.mu.
+// Its streams' goroutines hold it, not the map: once closed, it is gone
+// from the map and nothing recreates it.
+type resolverSession struct {
+	ctx     context.Context // ends when the session does
+	cancel  context.CancelFunc
+	tokens  float64
+	last    time.Time
+	streams int // streams whose goroutine has not yet returned
+	closed  bool
 }
 
 // forward is a UDP query sent upstream, awaiting its reply.
@@ -81,16 +107,11 @@ type forward struct {
 	expires  time.Time
 }
 
-type bucket struct {
-	tokens float64
-	last   time.Time
-}
-
 // newResolver returns a resolver forwarding to upstream, if valid. Its
 // forwarding socket's reader runs until ctx ends.
 func newResolver(ctx context.Context, gw resolverGateway, upstream netip.AddrPort, log *slog.Logger) (*resolver, error) {
-	r := &resolver{gw: gw, log: log, buckets: map[*session.RelaySession]*bucket{}, forwards: map[uint16]*forward{},
-		perSession: map[*session.RelaySession]int{}, streams: map[*session.RelaySession]int{}, replies: make(chan []byte, 64)}
+	r := &resolver{ctx: ctx, gw: gw, log: log, sessions: map[*session.RelaySession]*resolverSession{}, forwards: map[uint16]*forward{},
+		perSession: map[*session.RelaySession]int{}, replies: make(chan []byte, 64)}
 	if !upstream.IsValid() {
 		return r, nil
 	}
@@ -127,22 +148,52 @@ func newResolver(ctx context.Context, gw resolverGateway, upstream netip.AddrPor
 	return r, nil
 }
 
-// allow takes one of s's query tokens, if it has one left.
-func (r *resolver) allow(now time.Time, s *session.RelaySession) bool {
+// session is s's state, made if s has none. Only the loop calls it, for
+// a session it has just admitted.
+func (r *resolver) session(now time.Time, s *session.RelaySession) *resolverSession {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	b := r.buckets[s]
-	if b == nil {
-		b = &bucket{tokens: resolverBurst, last: now}
-		r.buckets[s] = b
+	st := r.sessions[s]
+	if st == nil {
+		ctx, cancel := context.WithCancel(r.ctx)
+		st = &resolverSession{ctx: ctx, cancel: cancel, tokens: resolverBurst, last: now}
+		r.sessions[s] = st
 	}
-	b.tokens = min(resolverBurst, b.tokens+now.Sub(b.last).Seconds()*resolverRate)
-	b.last = now
-	if b.tokens < 1 {
+	return st
+}
+
+// allow takes one of a session's query tokens, if it has one left and
+// has not closed.
+func (r *resolver) allow(now time.Time, st *resolverSession) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if st.closed {
 		return false
 	}
-	b.tokens--
+	st.tokens = min(resolverBurst, st.tokens+now.Sub(st.last).Seconds()*resolverRate)
+	st.last = now
+	if st.tokens < 1 {
+		return false
+	}
+	st.tokens--
 	return true
+}
+
+// acquire takes a place for a query upstream, if the relay has one.
+func (r *resolver) acquire() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inflight >= maxForwards {
+		return false
+	}
+	r.inflight++
+	return true
+}
+
+func (r *resolver) settle() {
+	r.mu.Lock()
+	r.inflight--
+	r.mu.Unlock()
 }
 
 // handleUDP takes a packet from s if it is for s's resolver: every
@@ -150,7 +201,11 @@ func (r *resolver) allow(now time.Time, s *session.RelaySession) bool {
 // query to UDP port 53 is answered; the rest are dropped. It reports
 // whether it took p, which the caller then releases.
 func (r *resolver) handleUDP(now time.Time, s *session.RelaySession, p []byte) bool {
-	res := s.Resolver()
+	return r.takeUDP(now, s, s.Resolver(), p)
+}
+
+// takeUDP is handleUDP for a session whose resolver is res.
+func (r *resolver) takeUDP(now time.Time, s *session.RelaySession, res netip.Addr, p []byte) bool {
 	if !res.IsValid() || len(p) < 20 || p[0]>>4 != 4 || netip.AddrFrom4([4]byte(p[16:20])) != res {
 		return false
 	}
@@ -164,7 +219,7 @@ func (r *resolver) handleUDP(now time.Time, s *session.RelaySession, p []byte) b
 		return true
 	}
 	q := udp[8:]
-	if len(q) < 12 || len(q) > maxResolverQuery || !r.allow(now, s) {
+	if len(q) < 12 || len(q) > maxResolverQuery || !r.gw.AllowResolver(s) || !r.allow(now, r.session(now, s)) {
 		return true
 	}
 	src := netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[12:16])), binary.BigEndian.Uint16(udp[0:2]))
@@ -321,9 +376,15 @@ func (r *resolver) message(h dnsmessage.Header, qs []dnsmessage.Question, rcode 
 // forwardUDP sends query q of the client at src upstream, under an ID
 // of the relay's choosing, unless s or the relay has too many waiting.
 func (r *resolver) forwardUDP(now time.Time, s *session.RelaySession, src netip.AddrPort, q []byte) {
-	if r.perSession[s] >= maxForwardsPerSession || len(r.forwards) >= maxForwards {
+	if r.perSession[s] >= maxForwardsPerSession || !r.acquire() {
 		return // the client retries
 	}
+	settled := false
+	defer func() {
+		if !settled {
+			r.settle()
+		}
+	}()
 	var p dnsmessage.Parser
 	h, err := p.Start(q)
 	if err != nil {
@@ -349,31 +410,58 @@ func (r *resolver) forwardUDP(now time.Time, s *session.RelaySession, src netip.
 	}
 	r.forwards[id] = &forward{s: s, id: h.ID, src: src, question: question, expires: now.Add(forwardTimeout)}
 	r.perSession[s]++
+	settled = true // by done
 }
 
+// What deliver did with an upstream reply.
+type delivery int
+
+const (
+	deliverIgnored delivery = iota // answers no waiting query
+	deliverLate                    // past its query's wait: dropped, the query forgotten
+	deliverRefused                 // its session may no longer use the resolver
+	deliverSent
+)
+
 // deliver returns an upstream reply to the client that asked, if it
-// answers a query still waiting, from a session still live.
-func (r *resolver) deliver(now time.Time, msg []byte) {
-	var p dnsmessage.Parser
-	h, err := p.Start(msg)
-	if err != nil || !h.Response {
-		return
+// answers a query still waiting, within its wait, for a session still
+// admitted and live.
+func (r *resolver) deliver(now time.Time, msg []byte) delivery {
+	if len(msg) < 12 {
+		return deliverIgnored
 	}
-	f := r.forwards[h.ID]
+	id := binary.BigEndian.Uint16(msg[0:2])
+	f := r.forwards[id]
 	if f == nil {
-		return
+		return deliverIgnored
 	}
-	question, err := p.Question()
-	if err != nil || !strings.EqualFold(question.Name.String(), f.question.Name.String()) ||
-		question.Type != f.question.Type || question.Class != f.question.Class {
-		return // not this query's answer: keep waiting
+	if now.After(f.expires) {
+		r.done(id, f) // the client has given up or asked again
+		return deliverLate
 	}
-	r.done(h.ID, f)
-	if f.s.State() != session.StateActive || !f.s.Resolver().IsValid() {
-		return
+	if !answers(msg, id, f.question) {
+		return deliverIgnored // not this query's answer: keep waiting
+	}
+	r.done(id, f)
+	if !r.gw.AllowResolver(f.s) || f.s.State() != session.StateActive || !f.s.Resolver().IsValid() {
+		return deliverRefused
 	}
 	binary.BigEndian.PutUint16(msg[0:2], f.id)
 	r.reply(now, f.s, f.src, msg)
+	return deliverSent
+}
+
+// answers reports whether msg is a reply, with the ID id, to question q:
+// a response, with that ID, whose one question is q's.
+func answers(msg []byte, id uint16, q dnsmessage.Question) bool {
+	var p dnsmessage.Parser
+	h, err := p.Start(msg)
+	if err != nil || !h.Response || h.ID != id {
+		return false
+	}
+	qs, err := p.AllQuestions()
+	return err == nil && len(qs) == 1 && strings.EqualFold(qs[0].Name.String(), q.Name.String()) &&
+		qs[0].Type == q.Type && qs[0].Class == q.Class
 }
 
 func (r *resolver) done(id uint16, f *forward) {
@@ -381,6 +469,7 @@ func (r *resolver) done(id uint16, f *forward) {
 	if r.perSession[f.s]--; r.perSession[f.s] <= 0 {
 		delete(r.perSession, f.s)
 	}
+	r.settle()
 }
 
 // sweep forgets forwarded queries past their wait.
@@ -392,11 +481,15 @@ func (r *resolver) sweep(now time.Time) {
 	}
 }
 
-// closed forgets a session that ended: its rate, and its queries, whose
-// replies are then dropped.
+// closed forgets a session that ended: its state, its streams' work
+// (canceled), and its queries, whose replies are then dropped.
 func (r *resolver) closed(s *session.RelaySession) {
 	r.mu.Lock()
-	delete(r.buckets, s)
+	if st := r.sessions[s]; st != nil {
+		st.closed = true
+		st.cancel()
+		delete(r.sessions, s)
+	}
 	r.mu.Unlock()
 	for id, f := range r.forwards {
 		if f.s == s {
@@ -412,29 +505,47 @@ func isResolverStream(s *session.RelaySession, dst netip.AddrPort) bool {
 }
 
 // openStream takes a stream of s to its resolver, as DNS over TCP: a
-// conn for the caller to bridge the stream to, or false if s has as many
-// as it may (maxResolverStreams). release, called once the bridge is
-// done, frees its place.
-func (r *resolver) openStream(ctx context.Context, s *session.RelaySession) (conn halfCloser, release func(), ok bool) {
-	if r.streams[s] >= maxResolverStreams {
-		return nil, nil, false
+// conn for the caller to bridge the stream to, or a code to reset it
+// with: UNAUTHORIZED if s may not use its resolver now, CAPACITY if it
+// has as many streams as it may (maxResolverStreams). release, called
+// once the bridge is done, cancels the stream's work; its place is freed
+// once that work has settled.
+func (r *resolver) openStream(now time.Time, s *session.RelaySession) (conn halfCloser, release func(), refuse wire.ErrorCode) {
+	if !r.gw.AllowResolver(s) {
+		return nil, nil, wire.CodeUnauthorized
 	}
-	r.streams[s]++
+	st := r.session(now, s)
+	r.mu.Lock()
+	if st.closed || st.streams >= maxResolverStreams {
+		r.mu.Unlock()
+		return nil, nil, wire.CodeCapacity
+	}
+	st.streams++
+	r.mu.Unlock()
+	ctx, cancel := context.WithCancel(st.ctx)
 	bridged, served := halfPipe()
-	go r.serveTCP(ctx, s, served)
+	go func() {
+		defer func() {
+			r.mu.Lock()
+			st.streams--
+			r.mu.Unlock()
+		}()
+		r.serveTCP(ctx, st, s, served)
+	}()
 	return bridged, func() {
-		if r.streams[s]--; r.streams[s] <= 0 {
-			delete(r.streams, s)
-		}
-	}, true
+		cancel()
+		served.Close()
+	}, 0
 }
 
 // serveTCP answers DNS over TCP on conn for s: each query a two-byte
 // length and a message, each answer likewise, in turn, until the client
 // ends the stream, falls idle, sends something malformed or has sent
-// resolverStreamQueries queries.
-func (r *resolver) serveTCP(ctx context.Context, s *session.RelaySession, conn net.Conn) {
+// resolverStreamQueries queries, or ctx ends.
+func (r *resolver) serveTCP(ctx context.Context, st *resolverSession, s *session.RelaySession, conn net.Conn) {
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	idle := time.AfterFunc(resolverIdle, func() { conn.Close() })
 	defer idle.Stop()
 	var size [2]byte
@@ -448,12 +559,15 @@ func (r *resolver) serveTCP(ctx context.Context, s *session.RelaySession, conn n
 			return
 		}
 		q := make([]byte, n)
-		if _, err := io.ReadFull(conn, q); err != nil || !r.allow(time.Now(), s) {
+		if _, err := io.ReadFull(conn, q); err != nil || ctx.Err() != nil || !r.gw.AllowResolver(s) || !r.allow(time.Now(), st) {
 			return
 		}
 		resp, fwd := r.answer(s, q)
 		if fwd {
 			resp = r.forwardTCP(ctx, q)
+			if ctx.Err() != nil || !r.gw.AllowResolver(s) {
+				return // the session lost its resolver meanwhile
+			}
 		}
 		if resp == nil {
 			return
@@ -466,8 +580,23 @@ func (r *resolver) serveTCP(ctx context.Context, s *session.RelaySession, conn n
 	}
 }
 
-// forwardTCP asks the upstream q over TCP, returning its answer or nil.
+// forwardTCP asks the upstream q over TCP, returning its answer, a
+// SERVFAIL if the relay has no place for it upstream, or nil. Its place
+// is held until it returns; ctx's end interrupts it at any step.
 func (r *resolver) forwardTCP(ctx context.Context, q []byte) []byte {
+	var p dnsmessage.Parser
+	h, err := p.Start(q)
+	if err != nil {
+		return nil
+	}
+	question, err := p.Question()
+	if err != nil {
+		return nil
+	}
+	if !r.acquire() {
+		return r.message(h, []dnsmessage.Question{question}, dnsmessage.RCodeServerFailure, false, nil, false)
+	}
+	defer r.settle()
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	var d net.Dialer
@@ -476,6 +605,8 @@ func (r *resolver) forwardTCP(ctx context.Context, q []byte) []byte {
 		return nil
 	}
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	deadline, _ := ctx.Deadline()
 	c.SetDeadline(deadline)
 	out := binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(q)), uint16(len(q)))
@@ -491,7 +622,7 @@ func (r *resolver) forwardTCP(ctx context.Context, q []byte) []byte {
 		return nil
 	}
 	resp := make([]byte, n)
-	if _, err := io.ReadFull(c, resp); err != nil || binary.BigEndian.Uint16(resp[0:2]) != binary.BigEndian.Uint16(q[0:2]) {
+	if _, err := io.ReadFull(c, resp); err != nil || !answers(resp, h.ID, question) {
 		return nil
 	}
 	return resp

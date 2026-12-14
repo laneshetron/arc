@@ -22,6 +22,11 @@ func configureDNS(run func(...string) error, iface string, addr netip.Addr) (fun
 	return new(dnsState).configure(run, iface, addr, "")
 }
 
+// ErrDNSUnremoved, wrapped in a ConfigureZone error, says the change
+// failed and the zone's earlier resolver could not be removed either: it
+// may still be installed, though its service route may be gone.
+var ErrDNSUnremoved = errors.New("tun: the earlier DNS settings could not be removed")
+
 type dnsState struct {
 	current netip.Addr
 	zone    string // the routing domain current serves; "" for all
@@ -29,10 +34,15 @@ type dnsState struct {
 }
 
 // Reconnects with the same resolver are no-ops. Changes overwrite the
-// per-link settings in place; a failed update restores the old resolver
-// without first exposing the other links' resolver configuration. With a
-// zone, the link resolves that zone alone (a routing domain ~zone, and
-// not the default route); without one, every name.
+// per-link settings in place. A failed update between resolvers for
+// every name restores the old one without first exposing the other
+// links' resolver configuration. A failed update to or from a zone
+// removes the link's settings instead: a zone's resolver is a service
+// subnet's, valid only while its route is, and the route may have just
+// changed. If that removal fails too, the error wraps ErrDNSUnremoved,
+// and the function to retry it is returned with the error.
+// With a zone, the link resolves that zone alone (a routing domain
+// ~zone, and not the default route); without one, every name.
 func (s *dnsState) configure(run func(...string) error, iface string, addr netip.Addr, zone string) (func() error, error) {
 	if err := ValidateDNS(addr); err != nil {
 		return nil, err
@@ -66,13 +76,16 @@ func (s *dnsState) configure(run func(...string) error, iface string, addr netip
 	}
 	if err := apply(addr, zone); err != nil {
 		var rollback error
-		if s.current.IsValid() {
+		if s.current.IsValid() && s.zone == "" && zone == "" {
 			rollback = apply(s.current, s.zone)
 			if rollback != nil {
 				s.current = netip.Addr{}
 			}
-		} else {
-			rollback = cleanup()
+		} else if rollback = cleanup(); rollback != nil {
+			// Settings of ours may remain: the caller keeps the means to
+			// remove them, returned with the error.
+			s.cleanup = cleanup
+			return cleanup, errors.Join(fmt.Errorf("tun: configure DNS: %w", err), fmt.Errorf("%w: %w", ErrDNSUnremoved, rollback))
 		}
 		return nil, errors.Join(fmt.Errorf("tun: configure DNS: %w", err), rollback)
 	}

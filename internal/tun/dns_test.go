@@ -111,7 +111,8 @@ func TestDNSZone(t *testing.T) {
 	if _, err := s.configure(run, "arc0", res, ""); err != nil || len(calls) != 3 || calls[1][2] != "~." || calls[2][2] != "yes" {
 		t.Fatalf("every name after the zone: %v %v", calls, err)
 	}
-	// A failed change restores the zone it replaced.
+	// A failed change to a zone removes the link's settings, rather than
+	// restore a resolver that may be an old service subnet's.
 	calls = nil
 	failure := errors.New("failed")
 	failing := func(args ...string) error {
@@ -121,10 +122,58 @@ func TestDNSZone(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := s.configure(failing, "arc0", res, "arc.internal"); !errors.Is(err, failure) {
+	other := netip.MustParseAddr("10.79.0.1")
+	if _, err := s.configure(failing, "arc0", other, "arc.internal"); !errors.Is(err, failure) || errors.Is(err, ErrDNSUnremoved) {
+		t.Fatalf("expected failure, removed: %v", err)
+	}
+	if last := calls[len(calls)-1]; last[0] != "revert" || s.current.IsValid() || s.cleanup != nil {
+		t.Fatalf("not removed: %v state %+v", calls, s)
+	}
+	// And from a zone: the new zone fails, the old one is removed.
+	if _, err := s.configure(run, "arc0", res, "arc.internal"); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if _, err := s.configure(failing, "arc0", other, "arc.internal"); !errors.Is(err, failure) {
 		t.Fatal("expected failure")
 	}
-	if s.zone != "" || calls[len(calls)-2][2] != "~." {
-		t.Fatalf("not restored to every name: %v zone %q", calls, s.zone)
+	if last := calls[len(calls)-1]; last[0] != "revert" || s.current.IsValid() {
+		t.Fatalf("old zone kept: %v", calls)
+	}
+}
+
+// TestDNSZoneUnremoved: a zone change whose removal fails too says so,
+// and returns the removal to retry, which keeps working until it does.
+func TestDNSZoneUnremoved(t *testing.T) {
+	var s dnsState
+	res := netip.MustParseAddr("10.78.0.1")
+	ok := func(...string) error { return nil }
+	if _, err := s.configure(ok, "arc0", res, "arc.internal"); err != nil {
+		t.Fatal(err)
+	}
+	broken := true
+	failure := errors.New("failed")
+	failing := func(args ...string) error {
+		if args[0] == "dns" || (args[0] == "revert" && broken) {
+			return failure
+		}
+		return nil
+	}
+	retry, err := s.configure(failing, "arc0", netip.MustParseAddr("10.79.0.1"), "arc.internal")
+	if !errors.Is(err, ErrDNSUnremoved) || retry == nil {
+		t.Fatalf("want ErrDNSUnremoved and a retry: %v %v", err, retry != nil)
+	}
+	if err := retry(); err == nil {
+		t.Fatal("removal reported done while still failing")
+	}
+	broken = false
+	if err := retry(); err != nil || s.current.IsValid() || s.cleanup != nil {
+		t.Fatalf("retry: %v state %+v", err, s)
+	}
+	// With nothing before it, a failed zone whose removal fails still
+	// hands back the removal.
+	broken = true
+	if retry, err := s.configure(failing, "arc0", res, "arc.internal"); !errors.Is(err, ErrDNSUnremoved) || retry == nil {
+		t.Fatalf("first zone: %v", err)
 	}
 }

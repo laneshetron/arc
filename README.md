@@ -536,6 +536,10 @@ with no configuration; `-service-dns=false` opts out. A full tunnel whose
 relay offers a resolver uses `.1` as its only one, since it answers every
 name. On Linux, a full tunnel with `-dns` cannot also route the zone (a
 link has one resolver list), so services are reached by address there.
+The resolver stays installed only while the service subnet is routed:
+it is withdrawn when the relay stops offering one, and a client that
+cannot remove a stale one stops rather than run with it. The macOS
+resolver has not yet been validated on a real host.
 Browsers that send DNS over HTTPS strictly (bypassing the system
 resolver) do not see service names. A name gives only the address: a
 service on a port other than 80 or 443 still needs its port in the URL,
@@ -645,7 +649,10 @@ docker build -f test/netns/Dockerfile -t arc-e2e . && docker run --rm --privileg
 two clients and split TCP (`docker run --rm --privileged arc-e2e accounts`).
 `test/netns/dns.sh` checks the private resolver: a granted service's name over UDP and TCP, the
 same empty answer for an ungranted and an unknown name, forwarding, and connecting by the resolved
-address (needs `dig`, `curl` and `python3`).
+address; then, with its own systemd-resolved in the client's namespaces, that applications resolve
+service names through the host's DNS beside its own resolver, and that the client withdraws,
+restores and removes the zone, stopping when it cannot remove a stale one (needs `dig`, `curl`,
+`python3`, `dbus-daemon` and systemd-resolved installed).
 `test/netns/degraded.sh` runs plain routing, ARC, and WireGuard under netem loss, delay, jitter, and
 bandwidth limits, and measures ARC's failover across two links, whether it moves traffic off a lossy
 link, and what redundancy does when both links are lossy (`docker run --rm --privileged arc-e2e degraded`).

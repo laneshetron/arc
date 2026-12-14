@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,28 +301,75 @@ func TestResolverPackets(t *testing.T) {
 	_ = wire.PrivateZone
 }
 
+// fakeResolverGW admits sessions to their resolver until denied, and
+// knows no services.
+type fakeResolverGW struct {
+	deny  atomic.Bool
+	asked atomic.Int32
+}
+
+func (g *fakeResolverGW) AllowResolver(*session.RelaySession) bool {
+	g.asked.Add(1)
+	return !g.deny.Load()
+}
+
+func (g *fakeResolverGW) ResolveService(*session.RelaySession, string) (*accounts.Service, error) {
+	return nil, &accounts.ServiceDenied{Reason: "none"}
+}
+
+func newTestResolver(t *testing.T, upstream netip.AddrPort) (*resolver, *fakeResolverGW) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	gw := &fakeResolverGW{}
+	res, err := newResolver(ctx, gw, upstream, slogDiscard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, gw
+}
+
+// counts are the resolver's upstream places in use, and s's streams.
+func (r *resolver) counts(st *resolverSession) (inflight, streams int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inflight, st.streams
+}
+
+// settled waits until nothing is upstream and st has no streams.
+func settled(t *testing.T, r *resolver, st *resolverSession) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		inflight, streams := r.counts(st)
+		if inflight == 0 && streams == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not settled: %d upstream, %d streams", inflight, streams)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestResolverLimits: each session's queries are rate limited, its and
 // the relay's forwarded queries bounded, an upstream reply for a session
 // that ended is dropped, and a query past its wait is forgotten.
 func TestResolverLimits(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	res, err := newResolver(ctx, nil, upstreamDNS(t), slogDiscard())
-	if err != nil {
-		t.Fatal(err)
-	}
+	res, _ := newTestResolver(t, upstreamDNS(t))
 	s := &session.RelaySession{}
 	now := time.Now()
+	st := res.session(now, s)
 	n := 0
 	for range 2 * resolverBurst {
-		if res.allow(now, s) {
+		if res.allow(now, st) {
 			n++
 		}
 	}
 	if n != resolverBurst {
 		t.Errorf("a burst of %d allowed, want %d", n, resolverBurst)
 	}
-	if !res.allow(now.Add(time.Second), s) {
+	if !res.allow(now.Add(time.Second), st) {
 		t.Error("no tokens a second later")
 	}
 
@@ -335,7 +383,9 @@ func TestResolverLimits(t *testing.T) {
 	// Replies for a session no longer active are dropped, not sent.
 	select {
 	case msg := <-res.replies:
-		res.deliver(now, msg)
+		if d := res.deliver(now, msg); d != deliverRefused {
+			t.Errorf("reply for an inactive session: %v", d)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no upstream reply")
 	}
@@ -343,20 +393,315 @@ func TestResolverLimits(t *testing.T) {
 		t.Errorf("a delivered reply left %d waiting", len(res.forwards))
 	}
 	res.closed(s)
-	if len(res.forwards) != 0 || len(res.perSession) != 0 {
-		t.Errorf("a closed session left %d forwards", len(res.forwards))
+	if len(res.forwards) != 0 || len(res.perSession) != 0 || res.inflight != 0 {
+		t.Errorf("a closed session left %d forwards, %d upstream", len(res.forwards), res.inflight)
 	}
 	res.forwardUDP(now, s, src, query(t, 1, "example.com.", dnsmessage.TypeA))
 	res.sweep(now.Add(forwardTimeout + time.Second))
-	if len(res.forwards) != 0 {
+	if len(res.forwards) != 0 || res.inflight != 0 {
 		t.Error("an expired forward was kept")
 	}
 	// The relay's bound, across sessions.
 	for i := range maxForwards + 8 {
 		res.forwardUDP(now, &session.RelaySession{}, src, query(t, uint16(i), "example.com.", dnsmessage.TypeA))
 	}
-	if len(res.forwards) != maxForwards {
-		t.Errorf("%d forwards waiting, want %d", len(res.forwards), maxForwards)
+	if len(res.forwards) != maxForwards || res.inflight != maxForwards {
+		t.Errorf("%d forwards waiting, %d upstream, want %d", len(res.forwards), res.inflight, maxForwards)
+	}
+}
+
+// TestResolverDeliverDeadline: a reply is accepted up to its query's
+// deadline and not after, without waiting for the sweep, and a late one
+// frees its place.
+func TestResolverDeliverDeadline(t *testing.T) {
+	res, _ := newTestResolver(t, upstreamDNS(t))
+	s := &session.RelaySession{}
+	src := netip.MustParseAddrPort("10.77.0.2:5353")
+	now := time.Now()
+	reply := func() []byte {
+		select {
+		case msg := <-res.replies:
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("no upstream reply")
+			return nil
+		}
+	}
+	res.forwardUDP(now, s, src, query(t, 1, "example.com.", dnsmessage.TypeA))
+	if d := res.deliver(now.Add(forwardTimeout), reply()); d == deliverLate || d == deliverIgnored {
+		t.Errorf("a reply at its deadline: %v", d)
+	}
+	res.forwardUDP(now, s, src, query(t, 2, "example.com.", dnsmessage.TypeA))
+	if d := res.deliver(now.Add(forwardTimeout+time.Nanosecond), reply()); d != deliverLate {
+		t.Errorf("a reply past its deadline: %v", d)
+	}
+	if len(res.forwards) != 0 || res.inflight != 0 {
+		t.Errorf("a late reply left %d waiting, %d upstream", len(res.forwards), res.inflight)
+	}
+}
+
+// TestResolverAdmission: a session that may not use its resolver (its
+// lease revoked, or never bound) has no UDP query answered or forwarded
+// and no state made, opens no stream, gets no answer to a query already
+// upstream, and an established stream ends at its next query.
+func TestResolverAdmission(t *testing.T) {
+	res, gw := newTestResolver(t, upstreamDNS(t))
+	s := &session.RelaySession{}
+	resolverAddr := netip.MustParseAddr("10.78.0.1")
+	src := netip.MustParseAddrPort("10.77.0.2:5353")
+	now := time.Now()
+	pkt := udpPacket(src, netip.AddrPortFrom(resolverAddr, 53), query(t, 1, "example.com.", dnsmessage.TypeA))
+
+	gw.deny.Store(true)
+	if !res.takeUDP(now, s, resolverAddr, pkt) {
+		t.Fatal("the resolver's packet was not taken")
+	}
+	if len(res.forwards) != 0 || len(res.sessions) != 0 {
+		t.Fatalf("refused session: %d forwards, %d sessions", len(res.forwards), len(res.sessions))
+	}
+	if _, _, refuse := res.openStream(now, s); refuse != wire.CodeUnauthorized {
+		t.Fatalf("stream for a refused session: %v", refuse)
+	}
+	gw.deny.Store(false)
+	if res.takeUDP(now, s, resolverAddr, pkt); len(res.forwards) != 1 {
+		t.Fatal("admitted session's query not forwarded")
+	}
+	// Revoked while its query is upstream: the answer is not sent.
+	gw.deny.Store(true)
+	asked := gw.asked.Load()
+	select {
+	case msg := <-res.replies:
+		if d := res.deliver(now, msg); d != deliverRefused || gw.asked.Load() == asked {
+			t.Errorf("late reply for a revoked session: %v", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no upstream reply")
+	}
+
+	// An established stream answers until its session is refused.
+	gw.deny.Store(false)
+	conn, release, refuse := res.openStream(now, s)
+	if refuse != 0 {
+		t.Fatal(refuse)
+	}
+	defer release()
+	if r := ask(t, conn, query(t, 7, "web.ops.arc.internal.", dnsmessage.TypeA)); r == nil || parseReply(t, r).id != 7 {
+		t.Fatal("no answer on an admitted stream")
+	}
+	gw.deny.Store(true)
+	if r := ask(t, conn, query(t, 8, "example.com.", dnsmessage.TypeA)); r != nil {
+		t.Error("a refused session's stream answered")
+	}
+	settled(t, res, res.sessions[s])
+}
+
+// ask writes a framed query on conn and reads its framed answer, or nil
+// if the stream ends first.
+func ask(t *testing.T, conn net.Conn, q []byte) []byte {
+	t.Helper()
+	type result struct{ b []byte }
+	done := make(chan result, 1)
+	go func() {
+		conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(q))), q...))
+		var size [2]byte
+		if _, err := io.ReadFull(conn, size[:]); err != nil {
+			done <- result{}
+			return
+		}
+		b := make([]byte, binary.BigEndian.Uint16(size[:]))
+		if _, err := io.ReadFull(conn, b); err != nil {
+			done <- result{}
+			return
+		}
+		done <- result{b}
+	}()
+	select {
+	case r := <-done:
+		return r.b
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer and no end")
+		return nil
+	}
+}
+
+// heldUpstream is an upstream that accepts TCP queries and never
+// answers, reporting each connection it accepts and each that closes.
+func heldUpstream(t *testing.T) (addr netip.AddrPort, accepted, closed chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	accepted, closed = make(chan struct{}, 64), make(chan struct{}, 64)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			go func() {
+				io.Copy(io.Discard, c)
+				c.Close()
+				closed <- struct{}{}
+			}()
+		}
+	}()
+	return netip.MustParseAddrPort(ln.Addr().String()), accepted, closed
+}
+
+func waitFor(t *testing.T, c chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(2 * time.Second): // well inside forwardTimeout
+		t.Fatalf("no %s", what)
+	}
+}
+
+// TestResolverStreamLifecycle: a stream's work upstream is canceled when
+// the stream is reset, its place (and the relay's upstream place) held
+// until that work settles; resets and reopens cannot pile up work; a
+// session's end cancels all its streams; and with the relay's upstream
+// places taken, a TCP query gets SERVFAIL.
+func TestResolverStreamLifecycle(t *testing.T) {
+	up, accepted, closed := heldUpstream(t)
+	res, _ := newTestResolver(t, up)
+	s := &session.RelaySession{}
+	now := time.Now()
+	q := query(t, 3, "example.com.", dnsmessage.TypeA)
+	framed := append(binary.BigEndian.AppendUint16(nil, uint16(len(q))), q...)
+
+	// Churn: each stream's held query is canceled at its reset.
+	for range 3 * maxResolverStreams {
+		conn, release, refuse := res.openStream(now, s)
+		if refuse != 0 {
+			t.Fatalf("stream refused during churn: %v", refuse)
+		}
+		conn.Write(framed)
+		waitFor(t, accepted, "upstream query")
+		if inflight, streams := res.counts(res.sessions[s]); inflight != 1 || streams != 1 {
+			t.Fatalf("one held query: %d upstream, %d streams", inflight, streams)
+		}
+		release()
+		conn.Close()
+		waitFor(t, closed, "upstream cancellation")
+		settled(t, res, res.sessions[s])
+	}
+
+	// The cap counts streams until their work settles.
+	var releases []func()
+	for range maxResolverStreams {
+		conn, release, refuse := res.openStream(now, s)
+		if refuse != 0 {
+			t.Fatal(refuse)
+		}
+		releases = append(releases, release)
+		conn.Write(framed)
+		waitFor(t, accepted, "upstream query")
+	}
+	if _, _, refuse := res.openStream(now, s); refuse != wire.CodeCapacity {
+		t.Fatalf("stream past the cap: %v", refuse)
+	}
+	// The session's end cancels every stream's work, and its state
+	// cannot come back: a stream's goroutine holds the closed state.
+	st := res.sessions[s]
+	res.closed(s)
+	for range maxResolverStreams {
+		waitFor(t, closed, "upstream cancellation at the session's end")
+	}
+	settled(t, res, st)
+	if res.allow(time.Now(), st) {
+		t.Error("a closed session's state allowed a query")
+	}
+	res.mu.Lock()
+	_, back := res.sessions[s]
+	res.mu.Unlock()
+	if back {
+		t.Error("a closed session's state was recreated")
+	}
+	for _, release := range releases {
+		release()
+	}
+
+	// The relay's upstream places, UDP and TCP together.
+	s2 := &session.RelaySession{}
+	res.mu.Lock()
+	res.inflight = maxForwards
+	res.mu.Unlock()
+	conn, release, refuse := res.openStream(now, s2)
+	if refuse != 0 {
+		t.Fatal(refuse)
+	}
+	defer release()
+	if r := ask(t, conn, q); r == nil || parseReply(t, r).rcode != dnsmessage.RCodeServerFailure {
+		t.Errorf("TCP query with no upstream place: %v", r)
+	}
+	res.forwardUDP(now, s2, netip.MustParseAddrPort("10.77.0.2:5353"), q)
+	if len(res.forwards) != 0 {
+		t.Error("UDP forward with no upstream place")
+	}
+}
+
+// TestResolverTCPValidation: an upstream TCP answer must be a response
+// to the query's own ID and question, as over UDP.
+func TestResolverTCPValidation(t *testing.T) {
+	q := query(t, 9, "example.com.", dnsmessage.TypeA)
+	var question dnsmessage.Question
+	{
+		var p dnsmessage.Parser
+		p.Start(q)
+		question, _ = p.Question()
+	}
+	response := func(id uint16, name string, qtype dnsmessage.Type, isResponse bool) []byte {
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, Response: isResponse})
+		b.StartQuestions()
+		b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name), Type: qtype, Class: dnsmessage.ClassINET})
+		out, _ := b.Finish()
+		return out
+	}
+	cases := []struct {
+		name string
+		msg  []byte
+		ok   bool
+	}{
+		{"the answer", response(9, "EXAMPLE.com.", dnsmessage.TypeA, true), true},
+		{"another ID", response(10, "example.com.", dnsmessage.TypeA, true), false},
+		{"another name", response(9, "example.net.", dnsmessage.TypeA, true), false},
+		{"another type", response(9, "example.com.", dnsmessage.TypeAAAA, true), false},
+		{"query-shaped", response(9, "example.com.", dnsmessage.TypeA, false), false},
+		{"malformed", []byte{0, 9, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xff}, false},
+	}
+	for _, c := range cases {
+		if answers(c.msg, 9, question) != c.ok {
+			t.Errorf("%s: answers = %v", c.name, !c.ok)
+		}
+	}
+	// Over TCP, each refused answer ends the stream unanswered.
+	for _, c := range cases[1:] {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func(msg []byte) {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var size [2]byte
+			io.ReadFull(conn, size[:])
+			io.ReadFull(conn, make([]byte, binary.BigEndian.Uint16(size[:])))
+			conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(msg))), msg...))
+		}(c.msg)
+		res, _ := newTestResolver(t, netip.MustParseAddrPort(ln.Addr().String()))
+		conn, release, _ := res.openStream(time.Now(), &session.RelaySession{})
+		if r := ask(t, conn, q); r != nil {
+			t.Errorf("%s: answered over TCP", c.name)
+		}
+		release()
+		ln.Close()
 	}
 }
 

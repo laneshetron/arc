@@ -257,12 +257,11 @@ func run(args []string, console io.Writer) error {
 	}
 	defer dev.Close()
 	var cleanup func() error
-	var cleanupDNS, cleanupZone func() error
+	var cleanupDNS func() error
+	zones := &zoneDNS{configure: dev.ConfigureZone}
 	defer func() {
-		if cleanupZone != nil {
-			if err := cleanupZone(); err != nil {
-				log.Warn("removing the service names' DNS", "err", err)
-			}
+		if err := zones.withdraw(netip.Addr{}); err != nil {
+			log.Warn("removing DNS", "err", err)
 		}
 		if cleanupDNS != nil {
 			if err := cleanupDNS(); err != nil {
@@ -292,6 +291,15 @@ func run(args []string, console io.Writer) error {
 			if err := dev.AddRoute(p); err != nil {
 				return fmt.Errorf("route %v: %w", p, err)
 			}
+		}
+		// A private resolver that is not this session's is withdrawn
+		// before the route it belongs to changes (zoneDNS).
+		keep := n.Resolver
+		if !*serviceDNS {
+			keep = netip.Addr{}
+		}
+		if err := zones.withdraw(keep); err != nil {
+			return err
 		}
 		// The relay's service subnet replaces the previous session's, if
 		// any. One overlapping a route of the host's (a LAN, another VPN)
@@ -323,10 +331,12 @@ func run(args []string, console io.Writer) error {
 		zone := private.IsValid() && resolver != private
 		if *fullTunnel && *dnsMode == tun.DNSManager {
 			nextCleanup, err := dev.ConfigureDNS(resolver)
+			if nextCleanup != nil {
+				cleanupDNS = nextCleanup // kept on an error: settings may remain
+			}
 			if err != nil {
 				return err
 			}
-			cleanupDNS = nextCleanup
 			if zone && !tun.SplitZones {
 				log.Warn("service names are not resolved: the tunnel's one resolver is -dns's; connect to services by address", "dns", resolver)
 				zone = false
@@ -340,21 +350,21 @@ func run(args []string, console io.Writer) error {
 		} else if !private.IsValid() && !resolver.IsUnspecified() {
 			log.Info("relay offers a resolver; configure split-tunnel DNS with your resolver manager", "dns", resolver)
 		}
-		switch {
-		case zone:
-			nextCleanup, err := dev.ConfigureZone(client.PrivateZone, private)
-			if err != nil {
-				// Services stay reachable by address.
-				log.Warn("service names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", err)
-				break
+		if !zone {
+			if err := zones.withdraw(netip.Addr{}); err != nil {
+				return err
 			}
-			cleanupZone = nextCleanup
+			return refused
+		}
+		switch warn, fatal := zones.install(private); {
+		case fatal != nil:
+			// A resolver may remain whose route is gone.
+			return fmt.Errorf("service names' DNS: %w", fatal)
+		case warn != nil:
+			// Nothing installed: services stay reachable by address.
+			log.Warn("service names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", warn)
+		default:
 			log.Info("service names resolved by the relay", "zone", client.PrivateZone, "resolver", private)
-		case cleanupZone != nil:
-			if err := cleanupZone(); err != nil {
-				log.Warn("removing the service names' DNS", "err", err)
-			}
-			cleanupZone = nil
 		}
 		return refused
 	}
