@@ -1086,9 +1086,53 @@ func TestCheckServiceSubnet(t *testing.T) {
 		"10.0.0.0/8":      false, // holds the tunnel network
 		"192.168.1.0/24":  false, // holds the relay
 	} {
-		if err := checkServiceSubnet(netip.MustParsePrefix(p), r, relay); (err == nil) != ok {
+		if _, err := checkServiceSubnet(netip.MustParsePrefix(p), r, relay); (err == nil) != ok {
 			t.Errorf("%s: %v", p, err)
 		}
+	}
+	// Only a conflict with the client's configuration is refused space.
+	for p, refused := range map[string]bool{"192.168.1.0/24": true, "198.51.100.0/24": false, "10.77.4.0/24": false} {
+		if got, _ := checkServiceSubnet(netip.MustParsePrefix(p), r, relay); got != refused {
+			t.Errorf("%s: refused space %v, want %v", p, got, refused)
+		}
+	}
+}
+
+// TestServiceSubnetLocalConflict: a valid announcement the client
+// refuses for its own configuration (here, as if it held the relay's
+// address) is refused space: a granted service in it is not reached,
+// even with every connection split, and nothing reaches the upstream.
+func TestServiceSubnetLocalConflict(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	saved := checkSubnet
+	checkSubnet = func(p netip.Prefix, r wire.AuthResult, relay netip.Addr) (bool, error) {
+		return true, fmt.Errorf("%v contains the relay's address (test)", p)
+	}
+	t.Cleanup(func() { checkSubnet = saved })
+	dials := &atomic.Int32{}
+	subnets := make(chan netip.Prefix, 4)
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a"}, split: SplitAlways, dials: dials, subnets: subnets})
+	if p := <-subnets; p.IsValid() {
+		t.Fatalf("OnServiceSubnet got %v, want none", p)
+	}
+	dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
+	conn, _, err := rig.dial(t, dctx, rig.services[0])
+	dcancel()
+	if err == nil {
+		err = echoes(conn)
+		conn.Close()
+		if err == nil {
+			t.Fatal("reached a service in a refused subnet")
+		}
+	}
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("the relay dialed the upstream %d times", n)
+	}
+	// Ordinary connections are still split and carried.
+	marker := ipv4(rig.lease, netip.MustParseAddr("198.51.100.7"), 60, 5)
+	rig.clientTUN.in <- [][]byte{marker}
+	for !bytes.Equal(recv(t, rig.relayTUN.out), marker) {
 	}
 }
 
