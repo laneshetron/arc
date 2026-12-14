@@ -390,8 +390,22 @@ func (g *Gateway) AuthorizeSession(credential, clientStatic []byte, prior *wire.
 	// under the same lock; a refresh keeps the one it was announced.
 	if err == nil && a.Result.Status == 0 && prior == nil {
 		a.ServiceSubnet = g.announcedLocked()
+		a.Resolver = g.Resolver()
 	}
 	return a, err
+}
+
+// Resolver is the address at which the private resolver answers a
+// session in the tunnel network (wire.FeatureTunnelDNS): the network's
+// last host, never leased. None if the network is smaller than /29, or
+// the relay's own address is that host.
+func (g *Gateway) Resolver() netip.Addr {
+	n := g.cfg.Network
+	a := wire.TunnelResolver(n.Addr().As4(), uint8(n.Bits()))
+	if a == n.Addr() {
+		return netip.Addr{}
+	}
+	return a
 }
 
 // announcedLocked is the service subnet a new session is announced: the
@@ -466,7 +480,7 @@ func (g *Gateway) authorizeLocked(token, clientStatic []byte, prior *wire.AuthRe
 var testHookAuthorize func()
 
 // leaseLocked reserves an address that is neither the relay's own, the
-// network address, nor the broadcast address.
+// resolver's, the network address, nor the broadcast address.
 func (g *Gateway) leaseLocked(c credential) (netip.Addr, error) {
 	l := lease{account: c.account, device: c.device, name: c.name}
 	if n := len(g.free); n > 0 {
@@ -478,8 +492,8 @@ func (g *Gateway) leaseLocked(c credential) (netip.Addr, error) {
 	for g.cfg.Network.Contains(g.next) {
 		addr := g.next
 		g.next = addr.Next()
-		if addr == g.cfg.Network.Addr() || !g.cfg.Network.Contains(addr.Next()) {
-			continue // the relay itself, or the broadcast address
+		if addr == g.cfg.Network.Addr() || addr == g.Resolver() || !g.cfg.Network.Contains(addr.Next()) {
+			continue // the relay itself, the resolver, or the broadcast address
 		}
 		g.leased[addr] = l
 		return addr, nil

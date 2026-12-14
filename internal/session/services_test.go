@@ -149,3 +149,51 @@ func TestServiceSubnetNeedsStreams(t *testing.T) {
 		t.Errorf("relay announced %v", s.ServiceSubnet())
 	}
 }
+
+// TestTunnelResolverOffered: a relay running the private resolver offers
+// FeatureTunnelDNS with no service subnet, and without streams, but only
+// at its tunnel network's resolver address; FeaturePrivateDNS needs the
+// service subnet. The session answers at the addresses it offered.
+func TestTunnelResolverOffered(t *testing.T) {
+	res := wire.TunnelResolver(lease, 16) // 10.77.255.254
+	for _, tc := range []struct {
+		name      string
+		subnet    bool
+		resolver  netip.Addr
+		noStreams bool
+		tunnel    bool
+		legacy    bool
+	}{
+		{"resolver alone", false, res, false, true, false},
+		{"without streams", false, res, true, true, false},
+		{"another address", false, netip.MustParseAddr("10.77.0.9"), false, false, false},
+		{"and the service subnet", true, res, false, true, true},
+		{"the service subnet alone", true, netip.Addr{}, false, false, true},
+	} {
+		rc := defaultRelayConfig()
+		rc.PrivateDNS, rc.NoStreams = true, tc.noStreams
+		rc.Authorize = func(c, k []byte, prior *wire.AuthResult) (Authorization, error) {
+			a, err := testAuthorizer(c, k, prior)
+			if tc.subnet {
+				a.ServiceSubnet = testServiceNet
+			}
+			a.Resolver = tc.resolver
+			return a, err
+		}
+		n := newNetwork(t, 1, rc, ClientConfig{})
+		s := n.establish()
+		f := s.Config().Features
+		if got := f&wire.FeatureTunnelDNS != 0; got != tc.tunnel {
+			t.Errorf("%s: FeatureTunnelDNS %v, want %v", tc.name, got, tc.tunnel)
+		}
+		if got := s.IsResolver(res); got != tc.tunnel {
+			t.Errorf("%s: answers at %v: %v, want %v", tc.name, res, got, tc.tunnel)
+		}
+		if got := s.IsResolver(testServiceNet.Addr().Next()); got != tc.legacy {
+			t.Errorf("%s: answers at the subnet's first host: %v, want %v", tc.name, got, tc.legacy)
+		}
+		if s.IsResolver(netip.Addr{}) {
+			t.Errorf("%s: answers at the zero address", tc.name)
+		}
+	}
+}

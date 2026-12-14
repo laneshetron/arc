@@ -184,7 +184,29 @@ const (
 	// upstream resolver (service-publication.md §5.3). Set only with
 	// FeatureServices.
 	FeaturePrivateDNS uint64 = 1 << 7
+	// FeatureTunnelDNS: the relay answers DNS, over UDP and TCP port 53,
+	// at TunnelResolver of the session's tunnel network: names under
+	// PrivateZone for the session's account, others forwarded to its
+	// upstream resolver. It needs no service subnet; DNS over TCP needs
+	// FeatureStreams. A client given both this and FeaturePrivateDNS uses
+	// this one.
+	FeatureTunnelDNS uint64 = 1 << 8
 )
+
+// TunnelResolver is the private resolver's address in a tunnel network
+// (FeatureTunnelDNS): its last host, which is never leased. A network
+// smaller than /29 has none: the zero address, so a /30 keeps its one
+// client address.
+func TunnelResolver(addr [4]byte, bits uint8) netip.Addr {
+	if bits > 29 {
+		return netip.Addr{}
+	}
+	v := binary.BigEndian.Uint32(addr[:])
+	host := uint32(1)<<(32-bits) - 1
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], v&^host|(host-1))
+	return netip.AddrFrom4(out)
+}
 
 // PrivateZone is the DNS zone of the private resolver's service names:
 // SERVICE.ACCOUNT.arc.internal (service-publication.md §5.3).

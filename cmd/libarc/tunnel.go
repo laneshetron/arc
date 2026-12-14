@@ -177,7 +177,8 @@ type networkEvent struct {
 	// (service-publication.md §5.1).
 	ServiceSubnet string `json:"service_subnet,omitempty"`
 	// PrivateResolver, if set, answers names under PrivateZone, and with
-	// DNS set every other name too (service-publication.md §5.3).
+	// DNS set every other name too (service-publication.md §5.3): in the
+	// tunnel network, or from an older relay in ServiceSubnet.
 	PrivateResolver string `json:"private_resolver,omitempty"`
 	PrivateZone     string `json:"private_zone,omitempty"`
 }

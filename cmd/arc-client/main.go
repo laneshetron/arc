@@ -106,7 +106,7 @@ func run(args []string, console io.Writer) error {
 	shareDiagnostics := fs.Bool("share-diagnostics", false, "upload the journal to the relay's operator whenever a session is up, if the relay accepts diagnostics; it holds this client's log (carrier outcomes, path quality, addresses of the relay and of this host's links), not its traffic or token, which ARC does not log")
 	fullTunnel := fs.Bool("full-tunnel", false, "route all traffic through the tunnel")
 	dns := fs.String("dns", "", "trusted IPv4 DNS resolver (overrides the relay's resolver)")
-	serviceDNS := fs.Bool("service-dns", true, "resolve service names (NAME.ACCOUNT."+client.PrivateZone+") through the relay's private resolver, where it offers one")
+	serviceDNS := fs.Bool("service-dns", true, "resolve names under "+client.PrivateZone+" (devices and services) through the relay's private resolver, where it offers one")
 	dnsMode := fs.String("dns-mode", tun.DNSManager, "full-tunnel DNS setup: "+tun.DNSManager+" or manual (requires -dns and an externally configured resolver)")
 	var routes prefixList
 	fs.Var(&routes, "route", "route this prefix through the tunnel (repeatable)")
@@ -284,24 +284,25 @@ func run(args []string, console io.Writer) error {
 				return fmt.Errorf("full tunnel requires -dns ADDRESS or an authenticated relay resolver: %w", err)
 			}
 		}
+		// A private resolver that is not this session's, in either
+		// setting, is withdrawn before the route it depends on changes
+		// (hostDNS): the tunnel network's here, or the service subnet's
+		// below, whose call removes the old route first.
+		keep := n.Resolver
+		if !*serviceDNS {
+			keep = netip.Addr{}
+		}
+		for _, h := range []*hostDNS{zones, defaults} {
+			if err := h.withdrawStale(n.ResolverNet, keep); err != nil {
+				return err
+			}
+		}
 		if err := dev.Configure(n.Addr, n.MTU); err != nil {
 			return fmt.Errorf("configure %s: %w", dev.Name(), err)
 		}
 		for _, p := range routes {
 			if err := dev.AddRoute(p); err != nil {
 				return fmt.Errorf("route %v: %w", p, err)
-			}
-		}
-		// A private resolver that is not this session's, in either
-		// setting, is withdrawn before the route it depends on changes
-		// (hostDNS): the route call removes the old route first.
-		keep := n.Resolver
-		if !*serviceDNS {
-			keep = netip.Addr{}
-		}
-		for _, h := range []*hostDNS{zones, defaults} {
-			if err := h.withdrawStale(n.ServiceSubnet, keep); err != nil {
-				return err
 			}
 		}
 		// The relay's service subnet replaces the previous session's, if
@@ -324,16 +325,18 @@ func run(args []string, console io.Writer) error {
 		// service names, and, where the relay has a resolver, every other
 		// name too: a full tunnel then uses it alone, unless -dns names
 		// another. Otherwise it serves the service zone alone (split DNS).
+		// A refused service subnet takes only a resolver in it away.
+		inSubnet := n.ResolverNet.IsValid() && n.ResolverNet == n.ServiceSubnet
 		private := n.Resolver
-		if refused != nil || !*serviceDNS {
+		if (refused != nil && inSubnet) || !*serviceDNS {
 			private = netip.Addr{}
 		}
 		if *fullTunnel && !trustedDNS.IsValid() && private.IsValid() && n.DNS.IsValid() && !n.DNS.IsUnspecified() {
 			resolver = private
 		}
-		// The subnet routed now, which a private resolver depends on.
-		routed := n.ServiceSubnet
-		if refused != nil {
+		// The route a private resolver depends on, as routed now.
+		routed := n.ResolverNet
+		if refused != nil && inSubnet {
 			routed = netip.Prefix{}
 		}
 		zone := private.IsValid() && resolver != private

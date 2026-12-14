@@ -519,8 +519,10 @@ sudo bin/arc-client run ...
 curl http://mailbox.ops.arc.internal/   # or its address, from services list
 ```
 
-The relay answers DNS at the subnet's first host (`.1`, port 53, UDP and
-TCP), for each session alone
+The relay answers DNS at the tunnel network's last host (`10.77.255.254`
+in a /16, port 53, UDP and TCP; never leased), for each session alone,
+with or without a service subnet (older clients use the subnet's first
+host, `.1`, which it also answers)
 ([spec/service-publication.md](spec/service-publication.md) §5.3). A
 service is `NAME.ACCOUNT.arc.internal`, and resolves only for a device
 granted it; an unknown name and one the device may not use get the same

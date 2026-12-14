@@ -623,18 +623,27 @@ addresses, explicit routes and forced splitting, then add DNS.
 
 **Phase 3 contract (implemented).**
 
-- **Placement.** The resolver runs in the relay, at the reserved first
-  host of the service subnet (`.1`), port 53, for each session announced
-  the subnet. The relay advertises it with `AUTH_RESULT` features bit 7,
-  only with bit 6 (ARC/1 §11.6); `services.dns` (default on) turns it
-  off, leaving `.1` dropped as in phase 2.
+- **Placement.** The resolver runs in the relay, port 53, at the
+  tunnel network's last host (`10.77.255.254` in a /16), never leased,
+  for every session: `AUTH_RESULT` features bit 8 (ARC/1 §11.6). It
+  needs no service subnet, so device names resolve without one. The
+  relay also answers at the reserved first host of the service subnet
+  (`.1`), with bit 7 (only with bit 6), for clients that predate bit 8;
+  a client given bit 8 uses it alone. A tunnel network smaller than
+  /29 has no bit 8 (a /30's one client address stays leasable).
+  `services.dns` (default on) turns both off, leaving the addresses
+  dropped. (Phase 3 first placed the resolver at `.1` alone; moving it
+  out of the service subnet keeps DNS independent of service
+  publication, which may be retired.)
 - **Session binding.** UDP queries are taken from the session's packets
   before the gateway's forwarding policy, and TCP queries arrive as a
   stream to `.1:53`, answered in process with no dial. The session is
   the asker: answers go back on it alone, decided by its device's
   grants, never by a source address or anything in the query. Only an
   unfragmented UDP datagram to port 53 is a query; every other packet
-  to `.1` is dropped, and the client sends nothing else there.
+  to the resolver's address is dropped, and the client sends nothing
+  else there. Its TCP to the resolver is the one TCP into the tunnel
+  network the client splits.
 - **Admission.** Each UDP query, each stream, each query on a stream,
   and each forwarded answer before it is sent, needs the session's
   lease live and bound to it; one revoked, or whose binding was
@@ -685,18 +694,19 @@ addresses, explicit routes and forced splitting, then add DNS.
   Queries are at most 1232 bytes. A UDP reply larger than the tunnel
   MTU is truncated to its question with TC set, so the client retries
   over TCP.
-- **Clients.** arc-client routes the zone to `.1` through the host's
+- **Clients.** arc-client routes the zone to the resolver through the host's
   resolver manager (systemd-resolved: `~arc.internal` on the tunnel
   link; macOS: a supplemental resolver matching the zone), in split and
   full tunnels; `-service-dns=false` opts out. A full tunnel whose relay
-  offers a resolver uses `.1` as its only one, as it answers every
+  offers a resolver uses the private one as its only one, as it answers every
   name; with `-dns` on Linux, where a link has one resolver list,
   service names are not resolved. libarc reports `private_resolver` and
-  `private_zone` for the app's match domains. As with the service route
-  itself, a private resolver, the zone's or a full tunnel's only one,
-  stays installed only while its subnet is routed: the client withdraws
-  it before the route changes or goes (a new or refused subnet, or bit 7
-  gone), before installing anything else, so a failed update cannot
+  `private_zone` for the app's match domains. A private resolver, the
+  zone's or a full tunnel's only one, stays installed only while the
+  route it depends on (the tunnel network's, or with bit 7 the service
+  subnet's) is in place: the client withdraws it before the route
+  changes or goes (a new or refused subnet takes only a resolver in it,
+  or the bit gone), before installing anything else, so a failed update cannot
   restore it, and a removal it cannot confirm fails the network's setup
   (the client stops), keeping the removal to retry at exit. A public
   resolver, not tied to the route, is restored by a failed update.
