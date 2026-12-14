@@ -337,6 +337,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 	// service subnet's first host (FeaturePrivateDNS): the one raw IP
 	// the subnet takes, UDP to port 53 there.
 	var privateDNS bool
+	// tunnelNet is the session's tunnel network. Its TCP is never split:
+	// the relay connects no stream to another client (AllowDial), so a
+	// peer of the account is reached by raw IP alone.
+	var tunnelNet netip.Prefix
 	// Split TCP: the userspace stack, created with the first session
 	// that needs it.
 	var split *splittcp.Stack
@@ -387,6 +391,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 					uploadAt = time.Now().Add(cfg.DiagnosticsDelay)
 				}
 				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
+				tunnelNet = netip.PrefixFrom(addr, int(e.Config.Prefix4)).Masked()
 				privateDNS = e.Config.Features&wire.FeaturePrivateDNS != 0
 				if serviceNet.IsValid() {
 					if refused, err := checkSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
@@ -575,15 +580,15 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 		case pkts := <-tunCh:
 			now := time.Now()
 			for _, p := range pkts {
-				if isService(p, refusedNet) {
+				if dstIn(p, refusedNet) {
 					// Services are off: dropped, neither split nor raw.
 				} else if privateDNS && isResolverQuery(p, serviceNet) {
 					c.SendIP(now, p) // the private resolver: UDP as raw IP
-				} else if isService(p, serviceNet) {
+				} else if dstIn(p, serviceNet) {
 					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
 						split.Inject(p)
 					}
-				} else if split != nil && splitPacket(now, p, flows, wantSplit) {
+				} else if split != nil && !dstIn(p, tunnelNet) && splitPacket(now, p, flows, wantSplit) {
 					split.Inject(p)
 				} else {
 					c.SendIP(now, p) // dropped while not active, like an unplugged link
@@ -888,9 +893,10 @@ var checkSubnet = checkServiceSubnet
 // always splits every new connection.
 func always(time.Time) bool { return true }
 
-// isService reports whether an IP packet from the TUN is for the service
-// subnet, by its destination alone: any protocol, any fragment.
-func isService(p []byte, subnet netip.Prefix) bool {
+// dstIn reports whether an IP packet from the TUN is for subnet (the
+// service subnet, say), by its destination alone: any protocol, any
+// fragment.
+func dstIn(p []byte, subnet netip.Prefix) bool {
 	return subnet.IsValid() && len(p) >= 20 && p[0]>>4 == 4 && subnet.Contains(netip.AddrFrom4([4]byte(p[16:20])))
 }
 

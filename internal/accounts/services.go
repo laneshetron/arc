@@ -169,6 +169,19 @@ func dnsAccount(name string) (string, bool) {
 	return l, true
 }
 
+// DeviceHostName is the name a device's tunnel address has under the
+// private zone (§5.3): DEVICE.ACCOUNT, lowercased, like a service's
+// canonical name. It reports false for a device or account name that is
+// not in DNS form: a device name must lowercase to one DNS label.
+func DeviceHostName(account, device string) (string, bool) {
+	d := strings.ToLower(device)
+	a, ok := dnsAccount(account)
+	if !ok || !ValidServiceName(d) {
+		return "", false
+	}
+	return d + "." + a, true
+}
+
 // validCanonical reports whether s is a canonical service name.
 func validCanonical(s string) bool {
 	svc, account, ok := strings.Cut(s, ".")
@@ -341,8 +354,9 @@ func (s *State) QualifiedName(x *Service) string {
 	return a.Name + "/" + x.Name
 }
 
-// nameTaken reports whether a canonical name is live or retired.
-func (s *State) nameTaken(canonical string) bool {
+// NameTaken reports whether a canonical name is a service's, live or
+// retired: such a name is never a device's (DeviceHostName).
+func (s *State) NameTaken(canonical string) bool {
 	return slices.ContainsFunc(s.RetiredServices, func(r *Retired) bool { return r.Name == canonical }) ||
 		slices.ContainsFunc(s.Services, func(x *Service) bool { return s.CanonicalName(x) == canonical })
 }
@@ -951,7 +965,7 @@ func AddService(st *State, qname string, req *ServiceRequest, now time.Time) (st
 		return "", fmt.Errorf("account %s cannot hold services: its name is not a DNS name (letters, digits, inner '-', and '.' between labels)", a.Name)
 	case st.serviceByName(a.ID, name) != nil:
 		return "", fmt.Errorf("account %s already has a service %s", a.Name, name)
-	case st.nameTaken(name + "." + acct):
+	case st.NameTaken(name + "." + acct):
 		return "", fmt.Errorf("service name %s.%s is taken or was registered before; a retired name is never reused", name, acct)
 	case req.Port == 0:
 		return "", errors.New("give the service's port (-port)")

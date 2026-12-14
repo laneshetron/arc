@@ -25,6 +25,7 @@ import (
 	"github.com/laneshetron/arc/internal/crypto"
 	"github.com/laneshetron/arc/internal/gateway"
 	"github.com/laneshetron/arc/internal/session"
+	"github.com/laneshetron/arc/internal/splittcp"
 	"github.com/laneshetron/arc/internal/wire"
 )
 
@@ -111,6 +112,20 @@ func TestSplitTCP(t *testing.T) {
 	refused := netip.MustParseAddrPort("198.51.100.7:444")
 	dialed := make(chan netip.AddrPort, 4)
 
+	// A peer in the tunnel network: its TCP stays raw IP, even with
+	// SplitAlways, since the relay connects no stream to a client.
+	peer := netip.MustParseAddrPort("10.77.0.200:22")
+	peerRaw := make(chan struct{}, 1)
+	testHookRelayIP = func(p []byte) {
+		if f, _, ok := splittcp.TCPFlow(p); ok && f.Dst == peer {
+			select {
+			case peerRaw <- struct{}{}:
+			default:
+			}
+		}
+	}
+	t.Cleanup(func() { testHookRelayIP = nil })
+
 	relayConn, err := udp.Listen(loop, udp.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -193,5 +208,20 @@ func TestSplitTCP(t *testing.T) {
 	}
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("connection to a refused destination: %v, want a reset", err)
+	}
+
+	peerCtx, peerCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer peerCancel()
+	go gonet.DialContextTCP(peerCtx, app, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(peer.Addr().As4()), Port: peer.Port()},
+		gvipv4.ProtocolNumber)
+	select {
+	case <-peerRaw:
+	case <-peerCtx.Done():
+		t.Error("TCP to a tunnel peer did not reach the relay as raw IP")
+	}
+	for len(dialed) > 0 {
+		if d := <-dialed; d == peer {
+			t.Errorf("the relay dialed the peer %v", d)
+		}
 	}
 }

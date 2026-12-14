@@ -651,6 +651,18 @@ addresses, explicit routes and forced splitting, then add DNS.
   NOERROR, no records, the zone's SOA (negative TTL 30 s). Not NXDOMAIN,
   which would deny names below it, and accounts' names may have several
   labels. A granted name's other types are NOERROR with no records too.
+- **Device names (phase 4).** A device is `DEVICE.ACCOUNT.arc.internal`
+  (`accounts.DeviceHostName`: its name lowercased, which must then be
+  one DNS label, under its account's DNS name), answered only to a
+  device of the same account, which reaches it by tunnel address
+  already: the A records of its live sessions' tunnel addresses (one,
+  or briefly two while it reconnects). A name that is a service's,
+  live or retired, is never a device's, and a name two devices of the
+  account share (`Laptop` and `laptop`) is neither's. Like forwarding,
+  device names do not consult the writer gate. Any other device's name
+  gets the zone's common empty answer. Since the relay connects no
+  stream to another client, arc-client never splits TCP to its tunnel
+  network, whatever `-split-tcp` says: a peer is reached by raw IP.
 - **Other names.** Forwarded to the relay's `dns` resolver, if set: UDP
   under a relay-chosen ID, matched to its question and returned only to
   the asking session while it lives; TCP one connection per query.
