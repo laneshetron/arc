@@ -894,7 +894,13 @@ func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst
 // the gate: while the writer stops serving, admitted sessions keep their
 // resolver for names outside the zone, and the zone's names fail closed
 // (ResolveService).
-func (g *Gateway) AllowResolver(s *session.RelaySession) bool {
+func (g *Gateway) AllowResolver(s *session.RelaySession) bool { return g.Holds(s) }
+
+// Holds reports whether session s holds its lease now: live, unrevoked,
+// and bound to s. The relay's own packets to a device's session, and the
+// device's packets to the relay's provider stack, pass only while it
+// does (service-publication.md §6).
+func (g *Gateway) Holds(s *session.RelaySession) bool {
 	a := netip.AddrFrom4(s.Config().IPv4)
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1008,31 +1014,22 @@ func (g *Gateway) ProviderSource() netip.Addr {
 // TunMTU is the tunnel MTU the relay offers its sessions.
 func (g *Gateway) TunMTU() int { return int(g.cfg.TunMTU) }
 
-// ProviderAddr is the tunnel address at which the relay reaches device
-// for a service it provides (service-publication.md §6): the lease of its
-// most recently bound live session, or false if it has none.
-func (g *Gateway) ProviderAddr(device accounts.ID) (netip.Addr, bool) {
+// ProviderSession is the session at which the relay reaches device for
+// a service it provides (service-publication.md §6): its most recently
+// bound live, unrevoked session, or nil if it has none. A connection to
+// the service belongs to that session, never to its lease's address,
+// which the next device to connect may hold.
+func (g *Gateway) ProviderSession(device accounts.ID) *session.RelaySession {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var best netip.Addr
+	var best *session.RelaySession
 	var at time.Time
-	for a, l := range g.leased {
-		if l.device == device && !device.IsZero() && l.session != nil && !l.revoked && (!best.IsValid() || l.bound.After(at)) {
-			best, at = a, l.bound
+	for _, l := range g.leased {
+		if l.device == device && !device.IsZero() && l.session != nil && !l.revoked && (best == nil || l.bound.After(at)) {
+			best, at = l.session, l.bound
 		}
 	}
-	return best, best.IsValid()
-}
-
-// LeaseSession returns the live, bound session leasing addr, or nil: where
-// the relay sends its own packets to a device (ProviderSource).
-func (g *Gateway) LeaseSession(addr netip.Addr) *session.RelaySession {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if l, ok := g.leased[addr]; ok && !l.revoked {
-		return l.session
-	}
-	return nil
+	return best
 }
 
 // mint is MintInvite for the session s leasing addr.

@@ -105,10 +105,9 @@ func TestResolveDevice(t *testing.T) {
 	}
 }
 
-// TestProviderAddr: the relay reaches a device at the lease of its most
-// recently bound live session; never a revoked or unbound one, and its
-// packets go only to live, bound, unrevoked leases.
-func TestProviderAddr(t *testing.T) {
+// TestProviderSession: the relay reaches a device at its most recently
+// bound live session; never a revoked or unbound one.
+func TestProviderSession(t *testing.T) {
 	g, err := New(Config{Network: netip.MustParsePrefix("10.77.0.1/16"), TunMTU: 1280})
 	if err != nil {
 		t.Fatal(err)
@@ -116,8 +115,8 @@ func TestProviderAddr(t *testing.T) {
 	dev := accounts.ID{1}
 	at := func(i byte) netip.Addr { return netip.AddrFrom4([4]byte{10, 77, 0, i}) }
 	t0 := time.Unix(1_800_000_000, 0)
-	if _, ok := g.ProviderAddr(dev); ok {
-		t.Error("a device with no lease has an address")
+	if g.ProviderSession(dev) != nil {
+		t.Error("a device with no lease has a session")
 	}
 	old, newer := &session.RelaySession{}, &session.RelaySession{}
 	g.leased[at(2)] = lease{device: dev, session: old, bound: t0}
@@ -125,15 +124,10 @@ func TestProviderAddr(t *testing.T) {
 	g.leased[at(4)] = lease{device: dev, bound: t0.Add(time.Hour)} // not yet bound
 	g.leased[at(5)] = lease{device: dev, session: &session.RelaySession{}, bound: t0.Add(time.Hour), revoked: true}
 	g.leased[at(6)] = lease{device: accounts.ID{2}, session: &session.RelaySession{}, bound: t0.Add(time.Hour)}
-	if a, ok := g.ProviderAddr(dev); !ok || a != at(3) {
-		t.Errorf("provider address %v, %v; want %v", a, ok, at(3))
+	if s := g.ProviderSession(dev); s != newer {
+		t.Errorf("provider session %p, want %p", s, newer)
 	}
-	if _, ok := g.ProviderAddr(accounts.ID{}); ok {
-		t.Error("the zero device has an address")
-	}
-	for a, want := range map[netip.Addr]*session.RelaySession{at(2): old, at(3): newer, at(4): nil, at(5): nil, at(9): nil} {
-		if got := g.LeaseSession(a); got != want {
-			t.Errorf("LeaseSession(%v) = %p, want %p", a, got, want)
-		}
+	if g.ProviderSession(accounts.ID{}) != nil {
+		t.Error("the zero device has a session")
 	}
 }

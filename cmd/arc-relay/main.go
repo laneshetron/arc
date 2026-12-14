@@ -399,8 +399,8 @@ flags:`)
 		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: cfg.StatusInterval,
 		Attempts: attempts, ServicesOnly: cfg.SplitTCP == "services-only",
 		MaxServiceStreams: cfg.Services.MaxStreamsPerSession, MaxServiceConns: cfg.Services.MaxConnsPerService,
-		MaxServiceTotal: cfg.Services.MaxConns,
-		PrivateDNS:      cfg.Services.DNS,
+		MaxServiceTotal: cfg.Services.MaxConns, MaxProviderConns: cfg.Services.MaxConnsPerProvider,
+		PrivateDNS: cfg.Services.DNS,
 	}
 	if gwCfg.DNS.IsValid() {
 		rcfg.DNSUpstream = netip.AddrPortFrom(gwCfg.DNS, 53)

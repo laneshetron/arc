@@ -40,6 +40,7 @@ tls:
   handshake-timeout: 3s
 services:
   max-conns: 2048
+  max-conns-per-provider: 64
 `)
 	c, got, err := readConfig(p, true)
 	if err != nil {
@@ -56,7 +57,7 @@ services:
 	want.StatusInterval = 30 * time.Second
 	want.Accounts.Store, want.Accounts.Lease = "file:/var/lib/arc/accounts", 5*time.Minute
 	want.TLS.Listen, want.TLS.HandshakeTimeout = "0.0.0.0:443", 3*time.Second
-	want.Services.MaxConns = 2048
+	want.Services.MaxConns, want.Services.MaxConnsPerProvider = 2048, 64
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("config\n got %+v\nwant %+v", c, want)
 	}
@@ -99,6 +100,7 @@ func TestConfigErrors(t *testing.T) {
 		{"limits", "limits:\n  sessions: 0\n", "limits must be positive"},
 		{"tls limits", "tls:\n  max-conns: -1\n", "tls limits"},
 		{"services limits", "services:\n  max-conns: 0\n", "services limits"},
+		{"provider limit", "services:\n  max-conns-per-provider: 0\n", "services limits"},
 		{"mtu", "mtu: 576\n", "mtu 576"},
 		{"tls and front", "tls:\n  listen: a\nfront:\n  listen: b\n", "exclusive"},
 		{"services-only without store", "split-tcp: services-only\n", "needs accounts.store"},

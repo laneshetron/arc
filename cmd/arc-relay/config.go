@@ -96,6 +96,9 @@ type ServicesConfig struct {
 	MaxStreamsPerSession int  `yaml:"max-streams-per-session"`
 	MaxConnsPerService   int  `yaml:"max-conns-per-service"`
 	MaxConns             int  `yaml:"max-conns"`
+	// MaxConnsPerProvider bounds the connections to one device's
+	// services, across its services and sessions (§6).
+	MaxConnsPerProvider int `yaml:"max-conns-per-provider"`
 }
 
 // defaultRelayConfig is the configuration with no file.
@@ -109,7 +112,8 @@ func defaultRelayConfig() Config {
 			MaxConns: 4096, MaxHandshakes: 128, MaxConnsPerSource: 64},
 		Limits: LimitsConfig{Sessions: 1024, PendingHandshakes: 4096, HandshakesPerSecond: 256, HandshakesPerSource: 8},
 		Services: ServicesConfig{DNS: true, MaxStreamsPerSession: engine.DefaultMaxServiceStreams,
-			MaxConnsPerService: engine.DefaultMaxServiceConns, MaxConns: engine.DefaultMaxServiceTotal},
+			MaxConnsPerService: engine.DefaultMaxServiceConns, MaxConns: engine.DefaultMaxServiceTotal,
+			MaxConnsPerProvider: engine.DefaultMaxProviderConns},
 	}
 }
 
@@ -157,7 +161,7 @@ func (c *Config) validate() error {
 		return errors.New("limits must be positive")
 	case t.MaxConns <= 0 || t.MaxHandshakes <= 0 || t.MaxConnsPerSource <= 0 || t.HandshakeTimeout <= 0:
 		return errors.New("tls limits and handshake-timeout must be positive")
-	case s.MaxStreamsPerSession < 1 || s.MaxConnsPerService < 1 || s.MaxConns < 1:
+	case s.MaxStreamsPerSession < 1 || s.MaxConnsPerService < 1 || s.MaxConns < 1 || s.MaxConnsPerProvider < 1:
 		return errors.New("services limits must be at least 1")
 	case c.MTU < 1280 || c.MTU > 65535:
 		return fmt.Errorf("mtu %d: want 1280 to 65535", c.MTU)

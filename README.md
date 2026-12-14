@@ -221,6 +221,7 @@ services:
   max-streams-per-session: 128    # of a session's 256 streams
   max-conns-per-service: 1024     # across the relay
   max-conns: 4096                 # all services and sessions
+  max-conns-per-provider: 256     # to one device's services
 ```
 
 A typical file sets only what differs:
@@ -568,7 +569,9 @@ raw IP: `split-tcp: services-only`. Revoking a grant,
 the consumer or the provider, or changing the service, resets its open
 connections. A session holds at most `services.max-streams-per-session` (128)
 service connections, a service at most `services.max-conns-per-service`
-(1024) and the relay at most `services.max-conns` (4096); opens past them are reset. An expired
+(1024), one device's services together at most
+`services.max-conns-per-provider` (256), and the relay at most
+`services.max-conns` (4096); opens past them are reset. An expired
 grant or service closes its connections within about 5 s.
 
 A service is named by a DNS label (lowercase letters, digits, inner

@@ -84,6 +84,10 @@ const (
 	DefaultMaxServiceConns = 1024
 	// DefaultMaxServiceTotal bounds all service connections of the relay.
 	DefaultMaxServiceTotal = 4096
+	// DefaultMaxProviderConns bounds the connections to one device's
+	// services (§6), across its services and its sessions: what a
+	// laptop's sshd or dev server should be asked to hold.
+	DefaultMaxProviderConns = 256
 )
 
 // serviceConn is a service stream from admission until it is settled:
@@ -96,19 +100,25 @@ type serviceConn struct {
 	dialing  bool
 	canceled bool
 	cancel   context.CancelFunc
+	// provider is the stack of the device session a device's service is
+	// connected through (§6), nil for the relay's own; device is that
+	// device.
+	provider *providerStack
+	device   accounts.ID
 }
 
 // serviceTable holds each service stream until it is settled, and counts
 // them per session, per service and in all, for the limits.
 type serviceTable struct {
-	m         map[streamKey]*serviceConn
-	bySession map[*session.RelaySession]int
-	byService map[accounts.ServiceID]int
+	m          map[streamKey]*serviceConn
+	bySession  map[*session.RelaySession]int
+	byService  map[accounts.ServiceID]int
+	byProvider map[accounts.ID]int
 }
 
 func newServiceTable() *serviceTable {
 	return &serviceTable{m: map[streamKey]*serviceConn{}, bySession: map[*session.RelaySession]int{},
-		byService: map[accounts.ServiceID]int{}}
+		byService: map[accounts.ServiceID]int{}, byProvider: map[accounts.ID]int{}}
 }
 
 func (t *serviceTable) add(k streamKey, c *serviceConn) {
@@ -116,6 +126,10 @@ func (t *serviceTable) add(k streamKey, c *serviceConn) {
 	t.m[k] = c
 	t.bySession[k.s]++
 	t.byService[c.binding.id]++
+	if c.provider != nil {
+		c.provider.conns++
+		t.byProvider[c.device]++
+	}
 }
 
 // remove forgets k's stream, if it is held. A dial's entry is removed
@@ -132,14 +146,20 @@ func (t *serviceTable) remove(k streamKey) {
 	if t.byService[c.binding.id]--; t.byService[c.binding.id] <= 0 {
 		delete(t.byService, c.binding.id)
 	}
+	if c.provider != nil {
+		c.provider.conns--
+		if t.byProvider[c.device]--; t.byProvider[c.device] <= 0 {
+			delete(t.byProvider, c.device)
+		}
+	}
 }
 
 // serviceLimits are the relay's limits on service connections.
-type serviceLimits struct{ perSession, perService, total int }
+type serviceLimits struct{ perSession, perService, total, perProvider int }
 
 // full reports which limit refuses another stream of s to service id,
-// or "" if none does.
-func (t *serviceTable) full(s *session.RelaySession, id accounts.ServiceID, l serviceLimits) string {
+// provided by device (zero for the relay's own), or "" if none does.
+func (t *serviceTable) full(s *session.RelaySession, id accounts.ServiceID, device accounts.ID, l serviceLimits) string {
 	switch {
 	case len(t.m) >= l.total:
 		return "the relay's service connections"
@@ -147,6 +167,8 @@ func (t *serviceTable) full(s *session.RelaySession, id accounts.ServiceID, l se
 		return "the session's service streams"
 	case t.byService[id] >= l.perService:
 		return "the service's connections"
+	case !device.IsZero() && t.byProvider[device] >= l.perProvider:
+		return "the provider device's connections"
 	}
 	return ""
 }

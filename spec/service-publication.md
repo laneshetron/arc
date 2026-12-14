@@ -564,7 +564,9 @@ ordinary and diagnostics streams.
   across the relay.
 - `services.max-conns` (default 4096) bounds all service connections of
   the relay.
-- All three count connections from admission until settled: dialing,
+- `services.max-conns-per-provider` (default 256, phase 4) bounds the
+  connections to one device's services (§6).
+- All of them count connections from admission until settled: dialing,
   including canceled dials not yet back, and bridged.
 - An open past any limit is reset with CAPACITY and logged, naming
   the limit. Nothing is preempted, nothing falls back, and a closed
@@ -733,29 +735,55 @@ path reaches the device: the registry fixes the port.
   the operator reassigns the service's provider with a port.
 - **Provider source.** The relay connects from a reserved address of
   the tunnel network, its last host (`10.77.255.254` in a /16), never
-  leased, through an in-process TCP/IP stack (gVisor's netstack). Its
-  packets travel as IP packets in the device's session; a session's
-  packets to that address are taken before the gateway's forwarding
-  policy and given to the stack, so the relay host's kernel is not
-  involved, and no account needs RelayAccess for a device to answer.
-  The stack accepts no connections and resets anything not of its own:
-  each session's packets carry its own lease as their source (ARC/1
-  §11), so no session can reach another's connection. A tunnel network
-  smaller than /29 has no provider source, and its devices' services
-  are offline.
+  leased, through in-process TCP/IP stacks (gVisor's netstack), so the
+  relay host's kernel is not involved, and no account needs
+  RelayAccess for a device to answer. A tunnel network smaller than
+  /29 has no provider source, and its devices' services are offline.
+- **Session ownership.** A service ID is the resource's identity, a
+  device ID the provider's, and a session the lifetime of a
+  connection's authority; a lease address is only routing, which the
+  next device to connect may hold. So each provider *session* gets its
+  own stack, created with its first connection, and everything of it
+  belongs to that session for good. The stack's packets are tagged
+  with it from the moment the stack emits them and go only to it, only
+  while it holds its lease (live, bound, unrevoked) and only to its
+  lease; anything else, queued or not, is dropped, never resolved to
+  whoever holds the address now. When the session ends the stack is
+  retired: its connections end, its queued output is dropped, and a
+  dial not yet started never starts, since dials and retirement are
+  ordered by one lock in the stack. An idle stack is retired after two
+  rechecks (about 5–10 s) without connections.
+- **Ingress.** A session's packets to the provider source are taken
+  before the gateway's forwarding policy, and never forwarded. One
+  reaches the session's own stack only if the session has one and
+  holds its lease now (as for the resolver, §5.3), and the packet is a
+  well-formed, unfragmented IPv4 TCP segment from the session's lease
+  that answers a relay connection: an ACK or a reset, never a bare SYN
+  (the stack listens for nothing). Everything else, from a session
+  with no stack included, is dropped unanswered, so a device that
+  carries no service connection costs the relay nothing.
 - **Dial.** At each admitted open, the relay looks up the device's live
-  session (the most recently bound, should it briefly have two) and
-  connects to `LEASE:PORT` within the usual dial timeout, then admits
-  the stream again before bridging it, as for relay upstreams. A device
+  session (the most recently bound, should it briefly have two), binds
+  the connection to it, and connects to `LEASE:PORT` on that session's
+  stack within the usual dial timeout. Before bridging, it admits the
+  stream again, as for relay upstreams, and checks the provider
+  session still holds its lease and its stack is still live. A device
   with no session, a detached service (its device revoked) or a legacy
   label is offline: the stream is reset `CONNECT_FAILED`, as is a port
   the device refuses. The relay-side TCP keeps keepalives on.
-- **Lifetime.** A device's connections are reset when its session
-  ends: a reconnecting device gets a new lease, and connections to the
-  old one would never be answered. Revocation, expiry, ungrant and
-  reassignment close connections through the service's generation, as
-  in phase 2; the service limits (§5.2) count device and relay
-  services alike.
+- **Lifetime.** A connection ends with either of its sessions. When
+  the provider's ends, each of its connections, dialing or bridged, is
+  reset `CONNECT_FAILED` to its consumer; a dial in progress is
+  canceled and stays charged until its result is back, as in phase 2.
+  A reconnecting device gets a new session (and lease) and a new stack.
+  Revocation, expiry, ungrant and reassignment close connections
+  through the service's generation, as in phase 2.
+- **Limits.** The service limits (§5.2) count device and relay services
+  alike. `services.max-conns-per-provider` (default 256) also bounds
+  the connections to one device's services, across its services and
+  sessions, so several services on one laptop cannot take thousands
+  of connections together. It counts from admission until settled,
+  like the others, and an open past it is reset `CAPACITY`.
 - **Device exposure.** The service listens on the device's tunnel
   interface (or all interfaces), not loopback only. The account's other
   devices reach it there by IP already (same-account routing; device
@@ -764,11 +792,28 @@ path reaches the device: the registry fixes the port.
   and the account's peers as wanted.
 - **Performance.** The device leg is plain TCP over the tunnel (with
   the session's FEC and redundancy), not ARC streams: it does not get
-  split TCP's loss tolerance (ARC/1 §11.3).
+  split TCP's loss tolerance (ARC/1 §11.3). Before rollout (not before
+  merge), benchmark relay services (split TCP), device services (split
+  TCP plus tunneled TCP) and direct same-account connections (tunneled
+  TCP) on healthy and degraded links, for goodput, connection setup
+  and tail latency. Measurements decide whether reverse streams (§6.1)
+  are ever worth their complexity.
+- **Consent.** The provider's consent here is the operator's: the
+  registered port, the device's listener binding and its host firewall,
+  in place of the earlier design's provider-local allowlist. That fits
+  operator-managed private networks. Public exposure (§7) needs its own
+  reviewed authorization and consent policy, which need not use
+  reverse streams.
 - **Validation.** `internal/engine` tests run a consumer and a
   provider client through one relay: the connection reaches the
   device's port from the provider source, a closed port and an offline
-  device refuse, and the device leaving resets its connections.
+  device refuse, and the device leaving resets its connections. A dial
+  held before it starts, while its device leaves and another device
+  takes the address with a listener at the same port, sends the new
+  device nothing once released. The provider cap is exercised across
+  two services, and recovers. Unit tests drop a retired or unleased
+  stack's output, read or still queued, and refuse malformed,
+  fragmented, non-TCP, SYN and foreign-source ingress.
   `test/netns/provider.sh` puts the device behind NAT with a real
   kernel and TUN: a device of its account and one of another account
   reach its web server by name and address, the server sees the
@@ -1001,7 +1046,9 @@ introducing dependencies in ARC core.
 - Two devices behind NAT exchange SSH/HTTP; the relay reaches only
   the registered port, from the provider source alone; an offline
   device or closed port refuses; a device's reconnect resets its
-  connections and the next ones reach its new address.
+  connections and the next ones reach its new address. Nothing of a
+  provider session (a dial, a connection, a queued packet) reaches the
+  next holder of its lease.
 - Public/protected ingress shares provider routing without granting
   private identity; reject route collisions, bad auth/headers and
   slow clients. Public default off, application auth intact.

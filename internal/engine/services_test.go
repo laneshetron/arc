@@ -478,6 +478,9 @@ type serviceRig struct {
 	// its lease, and its host (an application stack on its TUN).
 	desktopLease netip.Addr
 	desktop      *stack.Stack
+	// relayPublic and relayAddr reach the relay, for more devices.
+	relayPublic []byte
+	relayAddr   netip.AddrPort
 }
 
 // syncBuffer is a goroutine-safe log sink.
@@ -601,32 +604,101 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	}
 	rig.lease, rig.clientTUN, rig.relayTUN = lease, clientTUN, relayTUN
 	rig.app = appStack(t, ctx, clientTUN, lease)
+	rig.relayPublic, rig.relayAddr = relayKey.Public, relayConn.LocalAddr()
 	if o.provider != nil {
-		conn, _ := udp.Listen(loop, udp.Options{})
-		t.Cleanup(func() { conn.Close() })
-		tun := newMemTUN()
-		t.Cleanup(tun.Close)
-		up := make(chan wire.AuthResult, 1)
-		go RunClient(o.provider, ClientConfig{
-			Session: session.ClientConfig{Static: desktopKey, RelayPublic: relayKey.Public, Credential: desktopToken},
-			Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: conn}}, TUN: tun,
-			OnEstablished: func(r wire.AuthResult) error {
-				select {
-				case up <- r:
-				default:
-				}
-				return nil
-			},
-		})
-		select {
-		case r := <-up:
-			rig.desktopLease = netip.AddrFrom4(r.IPv4)
-		case <-ctx.Done():
-			t.Fatal("the desktop's session not established")
-		}
+		var tun *memTUN
+		rig.desktopLease, tun = rig.runDevice(t, ctx, o.provider, desktopKey, desktopToken)
 		rig.desktop = appStack(t, ctx, tun, rig.desktopLease)
 	}
 	return rig
+}
+
+// deviceEcho runs an echo service on a device's host at its lease and
+// port, and returns the peer address of each connection it accepts.
+func deviceEcho(t *testing.T, host *stack.Stack, lease netip.Addr, port uint16) chan netip.Addr {
+	t.Helper()
+	ln, err := gonet.ListenTCP(host, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(lease.As4()), Port: port}, gvipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	peers := make(chan netip.Addr, 64)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case peers <- netip.MustParseAddrPort(c.RemoteAddr().String()).Addr():
+			default:
+			}
+			go func() {
+				io.Copy(c, c)
+				c.(*gonet.TCPConn).CloseWrite()
+			}()
+		}
+	}()
+	return peers
+}
+
+// addDeviceService adds the service ops/NAME at port, provided by the
+// device provider with target, granted to the laptop: its address.
+func (r *serviceRig) addDeviceService(t *testing.T, name, provider string, port uint16, target string) netip.AddrPort {
+	t.Helper()
+	r.apply(t, func(st *accounts.State) (string, error) {
+		if _, err := accounts.AddService(st, "ops/"+name, &accounts.ServiceRequest{Port: port, Provider: provider, Target: target}, time.Now()); err != nil {
+			return "", err
+		}
+		return accounts.GrantService(st, "ops/"+name, "ops/laptop", nil, time.Now())
+	})
+	return netip.AddrPortFrom(r.st.Services[len(r.st.Services)-1].Addr, port)
+}
+
+// runDevice runs a device's client, with key and credential, on runCtx
+// until it ends: its lease and TUN.
+func (r *serviceRig) runDevice(t *testing.T, ctx, runCtx context.Context, key crypto.StaticKey, credential []byte) (netip.Addr, *memTUN) {
+	t.Helper()
+	conn, _ := udp.Listen(netip.MustParseAddrPort("127.0.0.1:0"), udp.Options{})
+	t.Cleanup(func() { conn.Close() })
+	tun := newMemTUN()
+	t.Cleanup(tun.Close)
+	up := make(chan wire.AuthResult, 1)
+	go RunClient(runCtx, ClientConfig{
+		Session: session.ClientConfig{Static: key, RelayPublic: r.relayPublic, Credential: credential},
+		Relay:   r.relayAddr, Carriers: []Carrier{{Name: "lo", Conn: conn}}, TUN: tun,
+		OnEstablished: func(a wire.AuthResult) error {
+			select {
+			case up <- a:
+			default:
+			}
+			return nil
+		},
+	})
+	select {
+	case a := <-up:
+		return netip.AddrFrom4(a.IPv4), tun
+	case <-ctx.Done():
+		t.Fatal("the device's session not established")
+	}
+	return netip.Addr{}, nil
+}
+
+// addDevice adds the device ops/NAME, key-bound, and runs it on runCtx:
+// its lease, and its TUN.
+func (r *serviceRig) addDevice(t *testing.T, ctx, runCtx context.Context, name string) (netip.Addr, *memTUN) {
+	t.Helper()
+	key, _ := crypto.GenerateStaticKey(nil)
+	var token []byte
+	r.apply(t, func(st *accounts.State) (string, error) {
+		var err error
+		if _, token, err = accounts.AddToken(st, "ops", name, time.Now()); err != nil {
+			return "", err
+		}
+		st.Devices[len(st.Devices)-1].Key = key.Public
+		return "", nil
+	})
+	return r.runDevice(t, ctx, runCtx, key, token)
 }
 
 // apply applies change to a copy of the rig's state.
@@ -1064,18 +1136,39 @@ func TestServiceTableCounts(t *testing.T) {
 	tab.add(streamKey{s1, 2}, conn(y))
 	tab.add(streamKey{s2, 1}, conn(x))
 	limits := func(perSession, perService, total int) serviceLimits {
-		return serviceLimits{perSession, perService, total}
+		return serviceLimits{perSession, perService, total, 9}
 	}
-	if tab.bySession[s1] != 2 || tab.byService[x] != 2 || tab.full(s1, y, limits(2, 9, 9)) == "" ||
-		tab.full(s2, x, limits(9, 2, 9)) == "" || tab.full(s2, y, limits(9, 9, 3)) == "" || tab.full(s2, y, limits(2, 2, 4)) != "" {
+	none := accounts.ID{}
+	if tab.bySession[s1] != 2 || tab.byService[x] != 2 || tab.full(s1, y, none, limits(2, 9, 9)) == "" ||
+		tab.full(s2, x, none, limits(9, 2, 9)) == "" || tab.full(s2, y, none, limits(9, 9, 3)) == "" ||
+		tab.full(s2, y, none, limits(2, 2, 4)) != "" {
 		t.Fatalf("counts %v %v", tab.bySession, tab.byService)
 	}
+	// A device's connections count against it across its services and
+	// sessions, and against its sessions' stacks, until removed.
+	dev := accounts.ID{7}
+	st1, st2 := &providerStack{}, &providerStack{}
+	devConn := func(id accounts.ServiceID, st *providerStack) *serviceConn {
+		return &serviceConn{binding: serviceBinding{id: id}, provider: st, device: dev}
+	}
+	tab.add(streamKey{s1, 3}, devConn(x, st1))
+	tab.add(streamKey{s2, 3}, devConn(y, st2))
+	l := serviceLimits{9, 9, 9, 2}
+	if tab.byProvider[dev] != 2 || st1.conns != 1 || st2.conns != 1 ||
+		tab.full(s1, x, dev, l) != "the provider device's connections" || tab.full(s1, x, none, l) != "" {
+		t.Fatalf("provider counts %v %d %d", tab.byProvider, st1.conns, st2.conns)
+	}
+	tab.remove(streamKey{s1, 3})
+	if tab.full(s1, x, dev, l) != "" || st1.conns != 0 {
+		t.Errorf("after a provider connection settled: %q, %d", tab.full(s1, x, dev, l), st1.conns)
+	}
+	tab.remove(streamKey{s2, 3})
 	tab.remove(streamKey{s1, 1})
 	tab.remove(streamKey{s1, 1})
 	tab.remove(streamKey{s1, 2})
 	tab.remove(streamKey{s2, 1})
-	if len(tab.m)+len(tab.bySession)+len(tab.byService) != 0 {
-		t.Fatalf("left %v %v %v", tab.m, tab.bySession, tab.byService)
+	if len(tab.m)+len(tab.bySession)+len(tab.byService)+len(tab.byProvider) != 0 {
+		t.Fatalf("left %v %v %v %v", tab.m, tab.bySession, tab.byService, tab.byProvider)
 	}
 }
 
@@ -1276,34 +1369,9 @@ func TestDeviceService(t *testing.T) {
 	rig := startServiceRig(t, ctx, rigOptions{provider: provCtx})
 
 	// The desktop's sshd: an echo at its tunnel address.
-	ln, err := gonet.ListenTCP(rig.desktop, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(rig.desktopLease.As4()), Port: 2222},
-		gvipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	peers := make(chan netip.Addr, 8)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			peers <- netip.MustParseAddrPort(c.RemoteAddr().String()).Addr()
-			go func() {
-				io.Copy(c, c)
-				c.(*gonet.TCPConn).CloseWrite()
-			}()
-		}
-	}()
+	peers := deviceEcho(t, rig.desktop, rig.desktopLease, 2222)
 	addService := func(name string, port uint16, target string) netip.AddrPort {
-		rig.apply(t, func(st *accounts.State) (string, error) {
-			if _, err := accounts.AddService(st, "ops/"+name, &accounts.ServiceRequest{Port: port, Provider: "ops/desktop", Target: target}, time.Now()); err != nil {
-				return "", err
-			}
-			return accounts.GrantService(st, "ops/"+name, "ops/laptop", nil, time.Now())
-		})
-		return netip.AddrPortFrom(rig.st.Services[len(rig.st.Services)-1].Addr, port)
+		return rig.addDeviceService(t, name, "ops/desktop", port, target)
 	}
 	reset := func(dst netip.AddrPort) error {
 		conn, _, err := rig.dial(t, ctx, dst)
@@ -1343,7 +1411,7 @@ func TestDeviceService(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if _, ok := rig.gw.ProviderAddr(rig.st.Devices[1].ID); !ok {
+		if rig.gw.ProviderSession(rig.st.Devices[1].ID) == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -1357,4 +1425,136 @@ func TestDeviceService(t *testing.T) {
 	if !strings.Contains(rig.logs.String(), "its device has no session") {
 		t.Errorf("no offline refusal logged:\n%s", rig.logs)
 	}
+}
+
+// TestDeviceServiceLeaseReuse: a connection to a device's service
+// belongs to the device session it was admitted through, not to that
+// session's address. A dial held before it starts, while its device
+// leaves and another device takes the address, with a listener at the
+// same port, sends that device nothing once released: not a SYN, not a
+// byte. The consumer's stream is reset when the provider leaves.
+func TestDeviceServiceLeaseReuse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	provCtx, leave := context.WithCancel(ctx)
+	defer leave()
+	rig := startServiceRig(t, ctx, rigOptions{provider: provCtx})
+	deviceEcho(t, rig.desktop, rig.desktopLease, 2222)
+	ssh := rig.addDeviceService(t, "ssh", "ops/desktop", 22, "port:2222")
+	rig.open(t, ctx, ssh).Close() // reachable
+
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	var once sync.Once
+	releaseDial := func() { once.Do(func() { close(release) }) }
+	defer releaseDial()
+	hold := func() {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+	testHookProviderDial.Store(&hold)
+	defer testHookProviderDial.Store(nil)
+
+	conn, _, err := rig.dial(t, ctx, ssh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the dial never started")
+	}
+
+	// The desktop leaves; another device connects and takes its address,
+	// listening at the same port, and counting what the relay sends it.
+	leave()
+	eventually(t, "the desktop's session ending", func() error {
+		if rig.gw.ProviderSession(rig.st.Devices[1].ID) != nil {
+			return errors.New("still live")
+		}
+		return nil
+	})
+	lease, tun := rig.addDevice(t, ctx, ctx, "intruder")
+	if lease != rig.desktopLease {
+		t.Fatalf("the next device leased %v, not the desktop's %v", lease, rig.desktopLease)
+	}
+	var fromRelay atomic.Int32
+	inner := newMemTUN()
+	go func() {
+		for {
+			select {
+			case p := <-tun.out:
+				if len(p) >= 20 && netip.AddrFrom4([4]byte(p[12:16])) == rig.gw.ProviderSource() {
+					fromRelay.Add(1)
+				}
+				inner.out <- p
+			case p := <-inner.in:
+				tun.in <- p
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	host := appStack(t, ctx, inner, lease)
+	accepted := deviceEcho(t, host, lease, 2222)
+
+	// The consumer's stream was reset when its provider left.
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); !isReset(err) {
+		t.Errorf("the consumer's connection after its provider left: %v, want a reset", err)
+	}
+	releaseDial()
+	time.Sleep(time.Second) // what the released dial could send, it has
+	if n := fromRelay.Load(); n != 0 {
+		t.Errorf("the device now at the address received %d packets from the relay", n)
+	}
+	select {
+	case p := <-accepted:
+		t.Errorf("the device now at the address accepted a connection from %v", p)
+	default:
+	}
+
+	// The tap sees the relay's packets: a service the new device provides
+	// reaches it.
+	testHookProviderDial.Store(nil)
+	own := rig.addDeviceService(t, "intruder-ssh", "ops/intruder", 23, "port:2222")
+	rig.open(t, ctx, own).Close()
+	if fromRelay.Load() == 0 {
+		t.Error("the tap saw nothing of the device's own service")
+	}
+}
+
+// TestProviderConnLimit: one device's services together take at most
+// services.max-conns-per-provider connections, counted across its
+// services; the relay's own services are not counted, and a settled
+// connection frees its place.
+func TestProviderConnLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"local"}, provider: ctx, relay: RelayConfig{MaxProviderConns: 2}})
+	deviceEcho(t, rig.desktop, rig.desktopLease, 2222)
+	deviceEcho(t, rig.desktop, rig.desktopLease, 2223)
+	ssh := rig.addDeviceService(t, "ssh", "ops/desktop", 22, "port:2222")
+	web := rig.addDeviceService(t, "web", "ops/desktop", 80, "port:2223")
+
+	a := rig.open(t, ctx, ssh)
+	b := rig.open(t, ctx, web)
+	rig.refused(t, ctx, "a third connection to the device", ssh, "the provider device's connections")
+	rig.refused(t, ctx, "a third connection, to its other service", web, "the provider device's connections")
+	rig.open(t, ctx, rig.services[0]).Close() // the relay's own: not counted
+	b.Close()
+	eventually(t, "a place freed", func() error {
+		dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		conn, _, err := rig.dial(t, dctx, web)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return echoes(conn)
+	})
+	a.Close()
 }

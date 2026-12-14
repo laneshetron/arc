@@ -78,57 +78,46 @@ func TestDialer(t *testing.T) {
 	}
 	c.Close()
 
-	// AbortTo resets what is open to the address, and only that.
+	// Close ends a dial in progress, and every connection: its session
+	// ended, so nothing more of them would arrive. Nothing is dialed
+	// after it, not even a SYN.
 	a, err := d.Dial(ctx, dst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := d.Dial(ctx, netip.MustParseAddrPort("10.77.0.10:22"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.AbortTo(dst.Addr())
-	a.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := a.Read(make([]byte, 1)); err == nil || errors.Is(err, io.EOF) {
-		t.Errorf("read after AbortTo: %v, want a reset", err)
-	}
-	if _, err := other.Write([]byte("x")); err != nil {
-		t.Errorf("another address's connection: %v", err)
-	}
-	other.Close()
-
-	// AbortTo ends a dial in progress to the address: nothing answers
-	// it, and the address may be another device's next.
-	silent := netip.MustParseAddrPort("10.77.0.11:22")
 	quietDev, err := NewDialer(src, 1280)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer quietDev.Close()
 	dialErr := make(chan error, 1)
 	go func() {
-		_, err := quietDev.Dial(ctx, silent)
+		_, err := quietDev.Dial(ctx, netip.MustParseAddrPort("10.77.0.11:22"))
 		dialErr <- err
 	}()
-	for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
-		quietDev.mu.Lock()
-		n := len(quietDev.conns[silent.Addr()])
-		quietDev.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		if time.Since(start) > 5*time.Second {
-			t.Fatal("the dial never started")
-		}
+	if syn, err := quietDev.ReadOutbound(ctx, 1); err != nil {
+		t.Fatal(err)
+	} else if _, isSyn, ok := TCPFlow(syn[0]); !ok || !isSyn {
+		t.Fatalf("the dial sent %x, not a SYN", syn[0])
 	}
-	quietDev.AbortTo(silent.Addr())
+	quietDev.Close()
 	select {
 	case err := <-dialErr:
 		if err == nil {
-			t.Error("an aborted dial connected")
+			t.Error("a closed dialer's dial connected")
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("AbortTo left a dial in progress")
+		t.Error("Close left a dial in progress")
+	}
+	if _, err := quietDev.Dial(ctx, dst); !errors.Is(err, ErrDialerClosed) {
+		t.Errorf("dial after Close: %v", err)
+	}
+	if pkts, err := quietDev.ReadOutbound(ctx, 1); err == nil {
+		t.Errorf("a closed dialer sent %d packets", len(pkts))
+	}
+	d.Close()
+	a.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := a.Read(make([]byte, 1)); err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("read after Close: %v, want a reset", err)
 	}
 
 	// Nothing answers: the dial ends with its context.
