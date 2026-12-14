@@ -45,6 +45,11 @@ const (
 	// Frame types at or above FirstExtensionFrame are optional extensions
 	// that receivers may ignore; unknown types below it are required.
 	FirstExtensionFrame FrameType = 0x80
+
+	// FrameServiceSubnet announces the relay's service subnet
+	// (service-publication.md §5.1). An extension, so a client predating
+	// it ignores it.
+	FrameServiceSubnet FrameType = 0x83
 )
 
 var frameNames = [...]string{
@@ -58,6 +63,9 @@ var frameNames = [...]string{
 func (t FrameType) String() string {
 	if int(t) < len(frameNames) {
 		return frameNames[t]
+	}
+	if t == FrameServiceSubnet {
+		return "SERVICE_SUBNET"
 	}
 	return fmt.Sprintf("FrameType(%#02x)", uint8(t))
 }
@@ -165,6 +173,11 @@ const (
 	// and revoke them, with DEVICES_REQUEST and REVOKE_REQUEST
 	// (self-service-accounts.md §3.8).
 	FeatureDevices uint64 = 1 << 5
+	// FeatureServices: the relay announces its service subnet with
+	// SERVICE_SUBNET, sent with AUTH_RESULT, and connects streams to
+	// services there (service-publication.md §5.1). Set only with
+	// FeatureStreams.
+	FeatureServices uint64 = 1 << 6
 )
 
 // MaxStreamOffset bounds stream offsets and flow control limits, so that
@@ -191,6 +204,14 @@ type DiagOpen struct {
 type Enrolled struct {
 	DeviceID [8]byte
 	Name     string
+}
+
+// ServiceSubnet announces the relay's service subnet for the session's
+// lifetime (service-publication.md §5.1): an IPv4 prefix without host
+// bits. Relay to client only, and only with a successful AUTH_RESULT
+// advertising FeatureServices.
+type ServiceSubnet struct {
+	Prefix netip.Prefix
 }
 
 // MaxDeviceName is the longest device name in ENROLLED.
@@ -410,6 +431,7 @@ func (MaxData) Type() FrameType        { return FrameMaxData }
 func (StreamReset) Type() FrameType    { return FrameStreamReset }
 func (DiagOpen) Type() FrameType       { return FrameDiagOpen }
 func (Enrolled) Type() FrameType       { return FrameEnrolled }
+func (ServiceSubnet) Type() FrameType  { return FrameServiceSubnet }
 func (InviteRequest) Type() FrameType  { return FrameInviteRequest }
 func (Invite) Type() FrameType         { return FrameInvite }
 func (DevicesRequest) Type() FrameType { return FrameDevicesReq }
@@ -505,6 +527,11 @@ func (o StreamOpen) appendValue(b []byte) []byte {
 
 func (o DiagOpen) appendValue(b []byte) []byte {
 	return binary.BigEndian.AppendUint32(b, o.ID)
+}
+
+func (n ServiceSubnet) appendValue(b []byte) []byte {
+	a := n.Prefix.Addr().As4()
+	return append(append(b, a[:]...), byte(n.Prefix.Bits()))
 }
 
 func (e Enrolled) appendValue(b []byte) []byte {
@@ -653,6 +680,7 @@ var (
 	errFrameHeader      = malformed("truncated frame header")
 	errFrameLen         = malformed("frame length exceeds payload")
 	errUnknownFrame     = unsupported("unknown required frame type")
+	errServiceSubnet    = malformed("SERVICE_SUBNET not an IPv4 prefix without host bits")
 	errFrameSize        = malformed("invalid frame value length")
 	errPadding          = malformed("nonzero padding")
 	errAuthResultFields = malformed("AUTH_RESULT failure with nonzero fields")
@@ -993,6 +1021,16 @@ func parseValue(t FrameType, v []byte) (Frame, error) {
 			return CloseFrame{Code: code}, nil
 		}
 		return ErrorFrame{Code: code}, nil
+
+	case FrameServiceSubnet:
+		if len(v) != 5 {
+			return nil, errFrameSize
+		}
+		p := netip.PrefixFrom(netip.AddrFrom4([4]byte(v[:4])), int(v[4]))
+		if !p.IsValid() || p != p.Masked() {
+			return nil, errServiceSubnet
+		}
+		return ServiceSubnet{Prefix: p}, nil
 	}
 
 	if t >= FirstExtensionFrame {

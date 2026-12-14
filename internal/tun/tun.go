@@ -24,7 +24,10 @@ type Device struct {
 	dev  wgtun.Device
 	name string
 	addr netip.Prefix // as last configured
-	dns  dnsState
+	// service is the service subnet routed through the interface by
+	// SetServiceRoute, or the zero prefix.
+	service netip.Prefix
+	dns     dnsState
 
 	rbufs  [][]byte
 	rsizes []int

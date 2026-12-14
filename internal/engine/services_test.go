@@ -164,7 +164,7 @@ func TestServiceIngress(t *testing.T) {
 		Session: session.ClientConfig{Static: clientKey, RelayPublic: relayKey.Public, Credential: token},
 		Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: clientConn}}, TUN: clientTUN,
 		OnEstablished: func(r wire.AuthResult) error { established <- r; return nil },
-		SplitTCP:      SplitOff, ServiceSubnet: netip.MustParsePrefix("10.78.0.0/24"),
+		SplitTCP:      SplitOff,
 	})
 	var lease netip.Addr
 	select {
@@ -340,67 +340,45 @@ func TestServicesOnlyRefusesOrdinaryStreams(t *testing.T) {
 	}
 }
 
-// TestServiceSubnetNeverRawIP: a client configured with a service subnet
-// sends nothing to it as raw IP, whatever the protocol or fragment, even
-// when the relay offers no streams. The relay here knows no subnet and
-// would forward whatever arrived.
+// TestServiceSubnetNeverRawIP: a client announced a service subnet
+// sends nothing to it as raw IP, whatever the protocol or fragment. The
+// relay would drop such packets too; the hook sees what the client sent.
 func TestServiceSubnetNeverRawIP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	loop := netip.MustParseAddrPort("127.0.0.1:0")
-	relayKey, _ := crypto.GenerateStaticKey(nil)
-	clientKey, _ := crypto.GenerateStaticKey(nil)
-	gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1280,
-		Tokens: [][]byte{[]byte("secret")}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	relayConn, _ := udp.Listen(loop, udp.Options{})
-	defer relayConn.Close()
-	relayTUN := newMemTUN()
-	defer relayTUN.Close()
-	go RunRelay(ctx, RelayConfig{
-		Session: session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}, NoStreams: true},
-		Conn:    relayConn, TUN: relayTUN, Gateway: gw,
-	})
-	clientConn, _ := udp.Listen(loop, udp.Options{})
-	defer clientConn.Close()
-	clientTUN := newMemTUN()
-	defer clientTUN.Close()
-	established := make(chan wire.AuthResult, 1)
 	subnet := netip.MustParsePrefix("10.78.0.0/24")
-	go RunClient(ctx, ClientConfig{
-		Session: session.ClientConfig{Static: clientKey, RelayPublic: relayKey.Public, Credential: []byte("secret")},
-		Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: clientConn}}, TUN: clientTUN,
-		OnEstablished: func(r wire.AuthResult) error { established <- r; return nil },
-		SplitTCP:      SplitAlways, ServiceSubnet: subnet,
-	})
-	var lease netip.Addr
-	select {
-	case r := <-established:
-		lease = netip.AddrFrom4(r.IPv4)
-	case <-ctx.Done():
-		t.Fatal("session not established")
+	raw := make(chan []byte, 16)
+	testHookRelayIP = func(p []byte) {
+		if len(p) >= 20 && subnet.Contains(netip.AddrFrom4([4]byte(p[16:20]))) {
+			raw <- bytes.Clone(p)
+		}
 	}
-	svc := netip.MustParseAddr("10.78.0.2")
+	t.Cleanup(func() { testHookRelayIP = nil })
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a"}, split: SplitAlways})
+	lease := rig.lease
+	svc := rig.services[0].Addr()
 	udpPkt := ipv4(lease, svc, 60, 1)
 	syn := ipv4(lease, svc, 60, 2)
-	syn[9], syn[20+13] = 6, 0x02
+	syn[9], syn[20+13] = 6, 0x02 // split: a stream, not raw IP
 	frag := ipv4(lease, svc, 60, 3)
 	frag[9], frag[6], frag[7] = 6, 0x00, 0x10 // a later fragment of a TCP packet
-	clientTUN.in <- [][]byte{udpPkt, syn, frag}
+	unknown := ipv4(lease, svc, 60, 4)
+	unknown[9], unknown[20+13] = 6, 0x10 // an ACK of no split connection
+	rig.clientTUN.in <- [][]byte{udpPkt, syn, frag, unknown}
 	// An ordinary packet after them shows the path works and that the
 	// others had their chance to arrive first.
-	marker := ipv4(lease, netip.MustParseAddr("198.51.100.7"), 60, 4)
-	clientTUN.in <- [][]byte{marker}
+	marker := ipv4(lease, netip.MustParseAddr("198.51.100.7"), 60, 5)
+	rig.clientTUN.in <- [][]byte{marker}
 	for {
-		p := recv(t, relayTUN.out)
-		if subnet.Contains(netip.AddrFrom4([4]byte(p[16:20]))) {
-			t.Fatalf("raw IP to the service subnet reached the relay: %x", p[:24])
-		}
+		p := recv(t, rig.relayTUN.out)
 		if bytes.Equal(p, marker) {
 			break
 		}
+	}
+	select {
+	case p := <-raw:
+		t.Fatalf("raw IP to the service subnet left the client: %x", p[:24])
+	default:
 	}
 }
 
@@ -478,6 +456,11 @@ type serviceRig struct {
 	st       *accounts.State // the applied state; change a Clone and apply it
 	app      *stack.Stack
 	logs     *syncBuffer
+	lease    netip.Addr
+	echo     netip.AddrPort // the echo upstream every service targets
+	// clientTUN and relayTUN are the client's and relay's TUN devices:
+	// raw IP in at the client, out at the relay.
+	clientTUN, relayTUN *memTUN
 	// relayDone is closed once RunRelay has returned.
 	relayDone chan struct{}
 }
@@ -520,7 +503,7 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	if _, err := accounts.SetServiceSubnet(st, "10.78.0.0/24"); err != nil {
 		t.Fatal(err)
 	}
-	rig := &serviceRig{logs: &syncBuffer{}, relayDone: make(chan struct{})}
+	rig := &serviceRig{logs: &syncBuffer{}, relayDone: make(chan struct{}), echo: netip.MustParseAddrPort(echo.Addr().String())}
 	for _, name := range o.names {
 		if _, err := accounts.AddService(st, "ops/"+name, &accounts.ServiceRequest{Port: 7, Provider: "relay", Target: "tcp:" + echo.Addr().String()}, now); err != nil {
 			t.Fatal(err)
@@ -561,7 +544,7 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 		Session: session.ClientConfig{Static: clientKey, RelayPublic: relayKey.Public, Credential: token},
 		Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: clientConn}}, TUN: clientTUN,
 		OnEstablished: func(r wire.AuthResult) error { established <- r; return nil },
-		SplitTCP:      o.split, ServiceSubnet: netip.MustParsePrefix("10.78.0.0/24"),
+		SplitTCP:      o.split,
 	})
 	var lease netip.Addr
 	select {
@@ -570,6 +553,7 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	case <-ctx.Done():
 		t.Fatal("session not established")
 	}
+	rig.lease, rig.clientTUN, rig.relayTUN = lease, clientTUN, relayTUN
 	rig.app = appStack(t, ctx, clientTUN, lease)
 	return rig
 }
@@ -886,6 +870,43 @@ func TestRelayShutdownClosesLateDials(t *testing.T) {
 	}
 }
 
+// TestServiceSubnetChangeReconnects: a session's service subnet is fixed
+// for its lifetime, so when the relay's changes the relay reconnects the
+// session, which is announced the new one and reaches a service there,
+// with ordinary splitting off (so only the announcement routes it).
+func TestServiceSubnetChangeReconnects(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rig := startServiceRig(t, ctx, rigOptions{split: SplitOff}) // 10.78.0.0/24, nothing allocated
+	rig.apply(t, func(st *accounts.State) (string, error) {
+		if _, err := accounts.SetServiceSubnet(st, "10.79.0.0/24"); err != nil {
+			return "", err
+		}
+		if _, err := accounts.AddService(st, "ops/moved", &accounts.ServiceRequest{Port: 7, Provider: "relay",
+			Target: "tcp:" + rig.echo.String()}, time.Now()); err != nil {
+			return "", err
+		}
+		return accounts.GrantService(st, "ops/moved", "ops/laptop", nil, time.Now())
+	})
+	dst := netip.AddrPortFrom(rig.st.Services[len(rig.st.Services)-1].Addr, 7)
+	if !netip.MustParsePrefix("10.79.0.0/24").Contains(dst.Addr()) {
+		t.Fatalf("service at %v", dst)
+	}
+	eventually(t, "the service in the new subnet reached", func() error {
+		dctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		conn, _, err := rig.dial(t, dctx, dst)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return echoes(conn)
+	})
+	if !strings.Contains(rig.logs.String(), "session reconnected: the service subnet changed") {
+		t.Error("the relay did not reconnect the session")
+	}
+}
+
 // TestServiceDialCompletionChecksGate: a dial completing while the
 // writer does not serve (a change unresolved, so the applied state may
 // be stale) is not bridged, while established connections go on.
@@ -1012,42 +1033,31 @@ func TestSplitOrdinary(t *testing.T) {
 func TestServiceSubnetLeavesOrdinaryRaw(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	loop := netip.MustParseAddrPort("127.0.0.1:0")
-	relayKey, _ := crypto.GenerateStaticKey(nil)
-	clientKey, _ := crypto.GenerateStaticKey(nil)
-	gw, err := gateway.New(gateway.Config{Network: netip.MustParsePrefix("10.77.0.1/24"), TunMTU: 1280,
-		Tokens: [][]byte{[]byte("secret")}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	relayConn, _ := udp.Listen(loop, udp.Options{})
-	defer relayConn.Close()
-	relayTUN := newMemTUN()
-	defer relayTUN.Close()
-	go RunRelay(ctx, RelayConfig{Session: session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}}, Conn: relayConn,
-		TUN: relayTUN, Gateway: gw})
-	clientConn, _ := udp.Listen(loop, udp.Options{})
-	defer clientConn.Close()
-	clientTUN := newMemTUN()
-	defer clientTUN.Close()
-	established := make(chan wire.AuthResult, 1)
-	go RunClient(ctx, ClientConfig{
-		Session: session.ClientConfig{Static: clientKey, RelayPublic: relayKey.Public, Credential: []byte("secret")},
-		Relay:   relayConn.LocalAddr(), Carriers: []Carrier{{Name: "lo", Conn: clientConn}}, TUN: clientTUN,
-		OnEstablished: func(r wire.AuthResult) error { established <- r; return nil },
-		SplitTCP:      SplitOff, ServiceSubnet: netip.MustParsePrefix("10.78.0.0/24"),
-	})
-	var lease netip.Addr
-	select {
-	case r := <-established:
-		lease = netip.AddrFrom4(r.IPv4)
-	case <-ctx.Done():
-		t.Fatal("session not established")
-	}
-	syn := ipv4(lease, netip.MustParseAddr("198.51.100.7"), 60, 0)
+	rig := startServiceRig(t, ctx, rigOptions{names: []string{"a"}, split: SplitOff})
+	syn := ipv4(rig.lease, netip.MustParseAddr("198.51.100.7"), 60, 0)
 	syn[9], syn[20+13] = 6, 0x02
-	clientTUN.in <- [][]byte{syn}
-	if p := recv(t, relayTUN.out); !bytes.Equal(p, syn) {
+	rig.clientTUN.in <- [][]byte{syn}
+	if p := recv(t, rig.relayTUN.out); !bytes.Equal(p, syn) {
 		t.Errorf("relay received %x, want the raw SYN", p[:24])
+	}
+}
+
+// TestCheckServiceSubnet: a client routes an announced subnet only if it
+// is wholly private, apart from its tunnel network, and does not hold
+// the relay's address.
+func TestCheckServiceSubnet(t *testing.T) {
+	r := wire.AuthResult{IPv4: [4]byte{10, 77, 0, 2}, Prefix4: 16}
+	relay := netip.MustParseAddr("192.168.1.10")
+	for p, ok := range map[string]bool{
+		"10.78.0.0/16":    true,
+		"100.64.0.0/16":   true,
+		"198.51.100.0/24": false, // public
+		"10.77.4.0/24":    false, // inside the tunnel network
+		"10.0.0.0/8":      false, // holds the tunnel network
+		"192.168.1.0/24":  false, // holds the relay
+	} {
+		if err := checkServiceSubnet(netip.MustParsePrefix(p), r, relay); (err == nil) != ok {
+			t.Errorf("%s: %v", p, err)
+		}
 	}
 }

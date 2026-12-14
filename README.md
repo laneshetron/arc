@@ -379,10 +379,12 @@ relay or by a key-bound device, and reachable only by the devices and
 accounts it is granted to
 ([spec/service-publication.md](spec/service-publication.md)). The
 registry lives in the accounts store, so it needs `-accounts-store`.
-Clients reach relay-provided services by address: give the client the
-relay's service subnet, and its TCP connections there are carried as
-streams to the relay, which admits each one against the registry and
-connects it to the service's upstream. Raw IP to the subnet goes
+Clients reach relay-provided services by address: the relay announces
+its service subnet to each session, and the client routes it through the
+tunnel and carries its TCP connections there as streams to the relay,
+which admits each one against the registry and connects it to the
+service's upstream. The subnet must be private (10/8, 172.16/12,
+192.168/16 or 100.64/10); changing it reconnects the relay's sessions. Raw IP to the subnet goes
 nowhere. Device-provided services are not reachable yet.
 
 ```sh
@@ -395,8 +397,9 @@ arc-relay services list
 ```
 
 ```sh
-# Client: route the subnet; its TCP is always split, even with -split-tcp off.
-sudo bin/arc-client run ... -service-subnet 10.78.0.0/16
+# Client: nothing to configure. The announced subnet is routed and its TCP
+# is always split, even with -split-tcp off.
+sudo bin/arc-client run ...
 curl http://10.78.0.2/            # ops/mailbox's address, from services list
 ```
 

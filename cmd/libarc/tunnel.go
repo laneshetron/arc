@@ -48,7 +48,6 @@ type config struct {
 	Redundancy     string `json:"redundancy"`
 	FEC            string `json:"fec"`
 	SplitTCP       string `json:"split_tcp"`
-	ServiceSubnet  string `json:"service_subnet"`
 	StatusInterval int    `json:"status_interval"`
 
 	LogLevel         string `json:"log_level"`
@@ -99,14 +98,6 @@ func (c config) clientConfig() (client.Config, error) {
 	}
 	if cc.SplitTCP, err = client.ParseSplitTCP(c.SplitTCP); err != nil {
 		return cc, fmt.Errorf("split_tcp: %w", err)
-	}
-	if c.ServiceSubnet != "" {
-		if cc.ServiceSubnet, err = netip.ParsePrefix(c.ServiceSubnet); err != nil {
-			return cc, fmt.Errorf("service_subnet: %w", err)
-		}
-		if err := client.CheckServiceSubnet(cc.ServiceSubnet, cc.Relay.Addr()); err != nil {
-			return cc, fmt.Errorf("service_subnet: %w", err)
-		}
 	}
 	if c.StatusInterval < 0 {
 		return cc, errors.New("status_interval: negative")

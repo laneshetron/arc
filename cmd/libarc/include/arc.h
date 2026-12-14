@@ -27,10 +27,13 @@ extern "C" {
  *              session (a reconnect may lease another address):
  *              {"event":"network","address":"10.77.0.2","prefix":24,
  *               "mtu":1300,"dns":"10.77.0.53"}
- *              dns is "" when the relay offers no resolver. With
- *              service_subnet configured, it is repeated as
- *              "service_subnet":"10.78.0.0/16": route it through the
- *              tunnel too. Return 0 once
+ *              dns is "" when the relay offers no resolver. When the
+ *              relay announces a service subnet for the session, it is
+ *              given as "service_subnet":"10.78.0.0/16": route it
+ *              through the tunnel too, without replacing a route that
+ *              already covers it. Each event replaces the last, so
+ *              remove a previous session's subnet route when it is
+ *              absent or different. Return 0 once
  *              the settings are applied, or nonzero to end the tunnel; the
  *              tunnel waits for the return, and carries no traffic until
  *              then.
@@ -79,9 +82,6 @@ typedef int (*arc_event_fn)(void *context, const char *event_json);
  *   redundancy         "off" (default), "auto" or "always"
  *   fec                "auto" (default), "off" or "always"
  *   split_tcp          "off" (default), "auto" or "always"
- *   service_subnet     the relay's service subnet ("10.78.0.0/16"), from
- *                      its operator: TCP to it is always carried as
- *                      streams, and nothing else to it is sent
  *   status_interval    seconds between path status logs; 0 (default): off
  *   log_level          "debug", "info" (default), "warn" or "error"
  *   journal            path of a diagnostics journal to keep

@@ -39,10 +39,11 @@ type ClientOptions struct {
 	// at startup (DNS not up yet) delays the carrier instead of stopping
 	// the client.
 	Endpoints []netip.AddrPort
-	// Avoid, if valid, is a prefix routed into the tunnel (the service
-	// subnet): resolved endpoints in it are never dialed, and a lookup
-	// that yields only those fails.
-	Avoid netip.Prefix
+	// Avoid, if set, returns a prefix routed into the tunnel (the
+	// service subnet the relay announced), or the zero prefix: endpoints
+	// in it are never dialed, and an attempt with only those fails.
+	// It is read at each attempt, since the prefix may change.
+	Avoid func() netip.Prefix
 	// TLS verifies the relay's certificate (ServerName, RootCAs). The
 	// carrier requires TLS 1.3 and ALPN "arc/1", unless Camouflage is
 	// set: then the outer handshake is cover and the ARC session
@@ -508,21 +509,24 @@ func (c *Client) dialTLS(ctx context.Context) (net.Conn, *trackingConn, netip.Ad
 			lookup = net.DefaultResolver.LookupNetIP
 		}
 		eps, err := resolveEndpoints(ctx, c.opts.Addr, lookup)
-		if err == nil {
-			eps = avoid(eps, c.opts.Avoid)
-			if len(eps) == 0 {
-				err = fmt.Errorf("%s resolves only into %v, which is routed into the tunnel", c.opts.Addr, c.opts.Avoid)
-			}
-		}
 		if err != nil {
 			return nil, nil, netip.AddrPort{}, "", classifyConnect(err)
 		}
 		c.endpoints = eps
 	}
+	var routed netip.Prefix
+	if c.opts.Avoid != nil {
+		routed = c.opts.Avoid()
+	}
+	usable := avoid(c.endpoints, routed)
+	if len(usable) == 0 {
+		err := fmt.Errorf("%s resolves only into %v, which is routed into the tunnel", c.opts.Addr, routed)
+		return nil, nil, netip.AddrPort{}, "", classifyConnect(err)
+	}
 	// The TLS server name still comes from Addr (see handshakeTLS).
-	dest := c.endpoints[c.nextEndpoint%len(c.endpoints)]
+	dest := usable[c.nextEndpoint%len(usable)]
 	addr := dest.String()
-	c.nextEndpoint = (c.nextEndpoint + 1) % len(c.endpoints)
+	c.nextEndpoint = (c.nextEndpoint + 1) % len(usable)
 	tcp, err := (&net.Dialer{
 		Control:   sockopt.Control(c.opts.Sockopt),
 		KeepAlive: 15 * time.Second,

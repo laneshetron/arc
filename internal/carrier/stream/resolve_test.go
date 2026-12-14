@@ -121,17 +121,29 @@ func TestResolvesLaterWhenStartupLookupFailed(t *testing.T) {
 	}
 }
 
-// TestLaterLookupAvoidsPrefix: a lookup made when the carrier connects
-// (the startup one failed) never yields an endpoint in Avoid, the
-// service subnet routed into the tunnel.
+// TestLaterLookupAvoidsPrefix: no attempt dials an endpoint in Avoid,
+// the service subnet routed into the tunnel, whether it came from a
+// lookup made when the carrier connects (the startup one failed) or was
+// resolved before the subnet was announced.
 func TestLaterLookupAvoidsPrefix(t *testing.T) {
+	routed := netip.Prefix{}
 	c := &Client{ctx: context.Background(), opts: ClientOptions{Addr: "relay.invalid:443",
-		TLS: &tls.Config{ServerName: "relay.invalid"}, Queue: 1, Avoid: netip.MustParsePrefix("10.78.0.0/16")},
+		TLS: &tls.Config{ServerName: "relay.invalid"}, Queue: 1, Avoid: func() netip.Prefix { return routed }},
 		lookup: func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("10.78.0.9")}, nil
 		}}
+	routed = netip.MustParsePrefix("10.78.0.0/16")
 	if err := c.connect().err; err == nil || !strings.Contains(err.Error(), "routed into the tunnel") {
 		t.Fatalf("connect with only a tunnel-routed endpoint: %v", err)
+	}
+	// Endpoints given up front, the prefix announced later.
+	routed = netip.Prefix{}
+	c = &Client{ctx: context.Background(), opts: ClientOptions{Addr: "relay.invalid:443",
+		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443")},
+		TLS:       &tls.Config{ServerName: "relay.invalid"}, Queue: 1, Avoid: func() netip.Prefix { return routed }}}
+	routed = netip.MustParsePrefix("10.78.0.0/16")
+	if err := c.connect().err; err == nil || !strings.Contains(err.Error(), "routed into the tunnel") {
+		t.Fatalf("connect to a known endpoint since routed into the tunnel: %v", err)
 	}
 	if got := avoid([]netip.AddrPort{netip.MustParseAddrPort("10.78.0.9:443"), netip.MustParseAddrPort("198.51.100.9:443")},
 		netip.MustParsePrefix("10.78.0.0/16")); len(got) != 1 || got[0].Addr() != netip.MustParseAddr("198.51.100.9") {

@@ -719,3 +719,24 @@ func TestRegistryHeadroom(t *testing.T) {
 		t.Errorf("after removing ops: %d services, %d retired", len(st.Services), len(st.RetiredServices))
 	}
 }
+
+// TestServiceSubnetPrivate: a service subnet lies wholly within RFC 1918
+// or CGNAT space, since clients route it into the tunnel; a stored one
+// that does not is kept but disables services.
+func TestServiceSubnetPrivate(t *testing.T) {
+	for p, ok := range map[string]bool{
+		"10.78.0.0/16": true, "172.16.0.0/12": true, "172.31.255.0/24": true, "192.168.200.0/24": true,
+		"100.64.0.0/10": true, "100.127.0.0/16": true,
+		"198.51.100.0/24": false, "172.0.0.0/8": false, "100.0.0.0/8": false, "11.0.0.0/8": false, "192.0.0.0/8": false,
+	} {
+		st := &State{}
+		_, err := SetServiceSubnet(st, p)
+		if (err == nil) != ok {
+			t.Errorf("SetServiceSubnet(%s): %v", p, err)
+		}
+	}
+	st := &State{ServiceNet: ServiceSubnet{Prefix: netip.MustParsePrefix("198.51.100.0/24")}}
+	if err := st.ServiceStatus(); err == nil || !strings.Contains(err.Error(), "not within") {
+		t.Errorf("a public stored subnet: %v", err)
+	}
+}

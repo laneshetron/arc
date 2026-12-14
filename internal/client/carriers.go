@@ -42,10 +42,10 @@ type CarrierOptions struct {
 	TLSFragment              int
 	Front, FrontToken        string
 	RotateBytes              int64 // stream connections rotate after this many bytes received; 0: learn
-	// ServiceSubnet, routed into the tunnel, must hold no carrier
-	// endpoint: one there would route the carrier through itself.
-	// Stream endpoints resolving into it are not dialed.
-	ServiceSubnet netip.Prefix
+
+	// guard, set by Run, learns the stream endpoints resolved and keeps
+	// the service subnet routed into the tunnel from them.
+	guard *serviceGuard
 }
 
 // OpenCarriers opens a UDP carrier per interface, unless NoUDP, and a TLS
@@ -85,19 +85,8 @@ func OpenCarriers(ctx context.Context, log *slog.Logger, o CarrierOptions) ([]en
 			if ctx.Err() != nil {
 				return fail(ctx.Err())
 			}
-			if err == nil && o.ServiceSubnet.IsValid() {
-				var kept []netip.AddrPort
-				for _, ep := range eps {
-					if o.ServiceSubnet.Contains(ep.Addr().Unmap()) {
-						log.Warn("ignoring a stream endpoint in the service subnet", "relay", addr, "endpoint", ep, "service_subnet", o.ServiceSubnet)
-						continue
-					}
-					kept = append(kept, ep)
-				}
-				if len(kept) == 0 {
-					return fail(fmt.Errorf("%s resolves only into the service subnet %v", addr, o.ServiceSubnet))
-				}
-				eps = kept
+			if err == nil && o.guard != nil {
+				o.guard.add(eps)
 			}
 			resolved[addr] = resolution{eps, err}
 		}
@@ -184,7 +173,7 @@ func OpenCarriers(ctx context.Context, log *slog.Logger, o CarrierOptions) ([]en
 			}
 			name += "/" + sc.kind
 			conn := stream.Dial(stream.ClientOptions{
-				Addr: sc.addr, Endpoints: endpoints, TLS: tlsConfig, Peer: o.Relay, Avoid: o.ServiceSubnet,
+				Addr: sc.addr, Endpoints: endpoints, TLS: tlsConfig, Peer: o.Relay, Avoid: o.guard.routed,
 				Camouflage: camo, Front: sc.front, RotateBytes: o.RotateBytes,
 				Sockopt: sockopt.Options{Mark: sockOpts.Mark, Device: iface},
 				OnState: func(err error) {
