@@ -460,16 +460,28 @@ Validation:
   subnet outside them disables services until it changes.
 - The client checks the announcement again: a masked IPv4 private
   prefix, disjoint from the leased tunnel network, the relay's address
-  and every carrier endpoint, including those resolved later. Refusing
-  it leaves the session up without services and logs a warning; the
-  subnet's packets are then sent as ordinary traffic, which the relay
-  drops.
+  and every carrier endpoint. Stream endpoints are claimed under one
+  lock with the subnet's acceptance, each just before it is dialed,
+  including those resolved after startup: an endpoint claimed first
+  makes a subnet holding it refused, and one in an accepted subnet is
+  never dialed.
 - A route for the subnet is installed only if it would not replace or
-  shadow a route on another interface. On Linux, any overlapping
-  non-default route refuses it. On macOS, an existing route for the
-  exact prefix refuses it; more-specific routes are not detected yet.
-  A refused route leaves services unreachable rather than rerouting
-  local traffic.
+  shadow a route on another interface: any non-default route through
+  another interface that covers it, lies inside it or equals it refuses
+  it (Linux reads the kernel's table, macOS `netstat -rn`). Routes
+  through the tunnel itself, such as the full-tunnel halves, do not
+  count.
+- The subnet is in force only when all three agree: the carriers'
+  exclusions, the host route and the client's forced splitting. A
+  refusal by any of them withdraws it from the others for the session,
+  logs a warning and leaves the session up without services. Its
+  packets are then ordinary traffic (raw IP with splitting off, an
+  ordinary stream with it on), and the relay still denies raw IP there
+  and admits streams there only as services. libarc's host refuses with
+  `ARC_SERVICE_SUBNET_REFUSED`.
+- A host route the client installed stays recorded until its removal
+  succeeds, and is removed again on the next session's setup; a failure
+  to remove it ends the run rather than leave it unrecorded.
 
 Client:
 - There is no client option for the subnet: `arc-client -service-subnet`
@@ -550,9 +562,9 @@ ordinary and diagnostics streams.
   cap with ordinary streams can still crowd them out.
 
 Carrier endpoints: a TLS or front endpoint that resolves into the
-announced subnet is never dialed on a later lookup, since the subnet is
-routed into the tunnel; an announcement containing an endpoint already
-resolved is refused. An endpoint that resolves only there fails that
+accepted subnet is never dialed, since the subnet is routed into the
+tunnel; an announcement containing an endpoint already resolved or
+dialed is refused. An endpoint that resolves only there fails that
 connection attempt. Real-platform route validation must confirm this.
 
 Ordinary connections follow `-split-tcp` alone. A service subnet runs
@@ -561,8 +573,8 @@ else.
 
 Remaining for phase 2 (rollout gates):
 - the throughput and latency benchmark against plain tunneled TCP;
-- validating Apple and other platform routes, including detecting
-  more-specific routes on macOS, and sleep or reconnect.
+- validating Apple and other platform routes, route overlap detection
+  on real hosts, and sleep or reconnect.
 
 ### 5.3 DNS and discovery
 

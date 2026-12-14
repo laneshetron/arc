@@ -224,3 +224,33 @@ func TestEnrollFloodOneInvite(t *testing.T) {
 		t.Fatalf("flood key after the first redemption: %v", err)
 	}
 }
+
+// TestEnrollAnnouncesServiceSubnet: a session that authenticates by
+// enrolling is announced the service subnet as one authenticating with
+// a token is, both on the answer after the commit and on a repeat.
+func TestEnrollAnnouncesServiceSubnet(t *testing.T) {
+	f := newEnrollFixture(t)
+	err := f.w.Commit(context.Background(), func(st *accounts.State) error {
+		_, err := accounts.SetServiceSubnet(st, "10.78.0.0/24")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := netip.MustParsePrefix("10.78.0.0/24")
+	token, key := invite.NewToken(), bytes.Repeat([]byte{7}, 32)
+	cred := f.credential(token, "laptop")
+	a, err := f.enroll(cred, key)
+	if err != nil || a.Enrolled == nil || a.ServiceSubnet != want {
+		t.Fatalf("enrollment: announced %v, %v", a.ServiceSubnet, err)
+	}
+	if a, err := f.enroll(cred, key); err != nil || a.ServiceSubnet != want {
+		t.Errorf("repeated enrollment: announced %v, %v", a.ServiceSubnet, err)
+	}
+	if a, err := f.g.AuthorizeSession(token, key, nil); err != nil || a.ServiceSubnet != want {
+		t.Errorf("token: announced %v, %v", a.ServiceSubnet, err)
+	}
+	if r, err := f.g.AuthorizeSession(cred, key, &a.Result); err != nil || r.ServiceSubnet.IsValid() {
+		t.Errorf("refresh: %v, announced %v", err, r.ServiceSubnet)
+	}
+}

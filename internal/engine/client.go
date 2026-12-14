@@ -62,6 +62,11 @@ func InviteRequest(id [8]byte, answer func(session.InviteAnswer) error) *Request
 	}
 }
 
+// ErrServiceSubnetRefused, wrapped in OnEstablished's error, says the
+// host applied the network but did not route the session's service
+// subnet (see OnEstablished).
+var ErrServiceSubnetRefused = errors.New("the service subnet was not routed")
+
 // ClientConfig configures a client engine.
 type ClientConfig struct {
 	Session  session.ClientConfig
@@ -72,6 +77,10 @@ type ClientConfig struct {
 	// OnEstablished configures the local network (address, MTU, routes)
 	// each time a session becomes active. A reconnect may lease a
 	// different address.
+	//
+	// An error wrapping ErrServiceSubnetRefused is not a failure: the
+	// network is applied but the service subnet was not routed, so the
+	// session runs without services, as if OnServiceSubnet had refused it.
 	OnEstablished func(wire.AuthResult) error
 	// OnEnrolled, if set, is called with the relay's ENROLLED, after
 	// OnEstablished, for a session that enrolled with an invite. An
@@ -102,7 +111,9 @@ type ClientConfig struct {
 	// announced for the session (service-publication.md §5.1) once it
 	// passed the engine's own checks (checkServiceSubnet), or the zero
 	// prefix if there is none. An error refuses the subnet: the session
-	// then runs without services. While a session has a subnet, every
+	// then runs without services, and OnServiceSubnet is called again
+	// with the zero prefix, as it is when OnEstablished refuses the
+	// subnet (ErrServiceSubnetRefused). While a session has a subnet, every
 	// new TCP connection to it is split, whatever SplitTCP says, and
 	// nothing else to it leaves the client: packets that cannot be split
 	// (not TCP, a fragment, not part of a split connection) are dropped,
@@ -372,24 +383,40 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						serviceNet = netip.Prefix{}
 					}
 				}
+				// The subnet is in force only once every part of the client
+				// has taken it: OnServiceSubnet (the carriers' exclusions),
+				// then OnEstablished (the host's route). A refusal by either
+				// withdraws it from all of them, and this loop splits
+				// nothing for it.
+				refuse := func(reason error) error {
+					log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", reason)
+					serviceNet = netip.Prefix{}
+					if cfg.OnServiceSubnet != nil {
+						return cfg.OnServiceSubnet(serviceNet)
+					}
+					return nil
+				}
 				if cfg.OnServiceSubnet != nil {
 					if err := cfg.OnServiceSubnet(serviceNet); err != nil {
-						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
-						serviceNet = netip.Prefix{}
-						if err := cfg.OnServiceSubnet(serviceNet); err != nil {
+						if err := refuse(err); err != nil {
 							c.Close(time.Now())
 							return err
 						}
 					}
 				}
-				if serviceNet.IsValid() {
-					log.Info("service subnet", "service_subnet", serviceNet)
-				}
 				if cfg.OnEstablished != nil {
-					if err := cfg.OnEstablished(e.Config); err != nil {
+					if err := cfg.OnEstablished(e.Config); errors.Is(err, ErrServiceSubnetRefused) && serviceNet.IsValid() {
+						if err := refuse(err); err != nil {
+							c.Close(time.Now())
+							return err
+						}
+					} else if err != nil {
 						c.Close(time.Now())
 						return err
 					}
+				}
+				if serviceNet.IsValid() {
+					log.Info("service subnet", "service_subnet", serviceNet)
 				}
 				if cfg.Request != nil && !requestDone {
 					if err := sendRequest(time.Now()); err != nil {
