@@ -77,9 +77,14 @@ $I ip route del 192.168.10.0/24
 "$BIN/arc-relay" genkey >"$WORK/relay.key"
 echo bench-token >"$WORK/tokens"
 cp "$WORK/tokens" "$WORK/token"
-$R "$BIN/arc-relay" run -listen 192.168.10.2:4433 -key-file "$WORK/relay.key" \
-  -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-  -network 10.77.0.1/16 >"$WORK/relay.log" 2>&1 &
+cat >"$WORK/relay.yaml" <<EOF
+listen: 192.168.10.2:4433
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tokens-file: $WORK/tokens
+network: 10.77.0.1/16
+EOF
+$R "$BIN/arc-relay" run -config "$WORK/relay.yaml" >"$WORK/relay.log" 2>&1 &
 PIDS+=($!)
 wait_until 10 $R ip addr show arc0
 $C "$BIN/arc-client" run -relay 192.168.10.2:4433 \

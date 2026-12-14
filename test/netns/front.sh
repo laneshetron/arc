@@ -43,11 +43,21 @@ echo "front-token" > "$WORK/token"
 "$BIN/arc-relay" gencert -hosts 192.168.10.2 -cert "$WORK/relay.crt" -key "$WORK/relay.tls.key"
 mkdir "$WORK/site"
 echo "<h1>Cover site</h1>" > "$WORK/site/index.html"
-$R "$BIN/arc-relay" run -listen 192.168.10.2:4433 -key-file "$WORK/relay.key" \
-  -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-  -front-listen "$FRONT" -front-site "$WORK/site" -tls-handshake-timeout 2s \
-  -tls-cert "$WORK/relay.crt" -tls-key "$WORK/relay.tls.key" \
-  -network 10.77.0.1/16 >>"$WORK/relay.log" 2>&1 &
+cat >"$WORK/relay.yaml" <<EOF
+listen: 192.168.10.2:4433
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tokens-file: $WORK/tokens
+network: 10.77.0.1/16
+front:
+  listen: $FRONT
+  site: $WORK/site
+tls:
+  cert: $WORK/relay.crt
+  key: $WORK/relay.tls.key
+  handshake-timeout: 2s
+EOF
+$R "$BIN/arc-relay" run -config "$WORK/relay.yaml" >>"$WORK/relay.log" 2>&1 &
 PIDS+=("$!")
 wait_for 10 "relay up" $R ip addr show arc0
 

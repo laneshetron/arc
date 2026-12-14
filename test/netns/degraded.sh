@@ -65,10 +65,19 @@ echo degraded-token >"$WORK/tokens"
 cp "$WORK/tokens" "$WORK/token"
 RELAY_PUB=$("$BIN/arc-relay" pubkey <"$WORK/relay.key")
 "$BIN/arc-relay" gencert -hosts 192.168.10.2 -cert "$WORK/relay.crt" -key "$WORK/relay.tls.key"
-$R "$BIN/arc-relay" run -listen 192.168.10.2:4433 -key-file "$WORK/relay.key" \
-  -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-  -tls-listen 192.168.10.2:8443 -tls-cert "$WORK/relay.crt" -tls-key "$WORK/relay.tls.key" \
-  -network 10.77.0.1/16 -status 1s >"$WORK/relay.log" 2>&1 &
+cat >"$WORK/relay.yaml" <<EOF
+listen: 192.168.10.2:4433
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tokens-file: $WORK/tokens
+network: 10.77.0.1/16
+status-interval: 1s
+tls:
+  listen: 192.168.10.2:8443
+  cert: $WORK/relay.crt
+  key: $WORK/relay.tls.key
+EOF
+$R "$BIN/arc-relay" run -config "$WORK/relay.yaml" >"$WORK/relay.log" 2>&1 &
 PIDS+=($!)
 wait_until 10 $R ip addr show arc0
 $C "$BIN/arc-client" run -relay 192.168.10.2:4433 -relay-key "$RELAY_PUB" \

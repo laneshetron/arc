@@ -53,11 +53,20 @@ RELAY_PUB=$("$BIN/arc-relay" pubkey < "$WORK/relay.key")
 echo "e2e-token" > "$WORK/tokens"
 echo "e2e-token" > "$WORK/token"
 "$BIN/arc-relay" gencert -hosts 192.168.10.2 -cert "$WORK/relay.crt" -key "$WORK/relay.tls.key"
+cat >"$WORK/relay.yaml" <<EOF
+listen: 192.168.10.2:4433
+key-file: $WORK/relay.key
+reset-secret-file: $WORK/reset.secret
+tokens-file: $WORK/tokens
+network: 10.77.0.1/16
+diagnostics-dir: $WORK/diagnostics
+tls:
+  listen: 192.168.10.2:8443
+  cert: $WORK/relay.crt
+  key: $WORK/relay.tls.key
+EOF
 start_relay() {
-  $R "$BIN/arc-relay" run -listen 192.168.10.2:4433 -key-file "$WORK/relay.key" \
-    -reset-secret-file "$WORK/reset.secret" -tokens-file "$WORK/tokens" \
-    -tls-listen 192.168.10.2:8443 -tls-cert "$WORK/relay.crt" -tls-key "$WORK/relay.tls.key" \
-    -network 10.77.0.1/16 -diagnostics-dir "$WORK/diagnostics" >>"$WORK/relay.log" 2>&1 &
+  $R "$BIN/arc-relay" run -config "$WORK/relay.yaml" >>"$WORK/relay.log" 2>&1 &
   RELAY_PID=$!
   PIDS+=("$RELAY_PID")
 }

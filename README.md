@@ -52,7 +52,8 @@ bin/arc-relay pubkey < relay.key          # give this to clients
 echo "lane some-token relay" > tokens      # NAME TOKEN [relay]: see Accounts below
 sudo sysctl -w net.ipv4.ip_forward=1
 sudo iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o eth0 -j MASQUERADE
-sudo bin/arc-relay run -listen 0.0.0.0:4433 -network 10.77.0.1/16
+printf 'listen: 0.0.0.0:4433\nnetwork: 10.77.0.1/16\n' > relay.yaml   # see Relay configuration
+sudo bin/arc-relay run -config relay.yaml
 
 # Client host
 echo "some-token" > token
@@ -64,7 +65,7 @@ sudo bin/arc-client run -relay RELAY_IP:4433 -relay-key RELAY_PUBLIC_KEY -full-t
 sudo bin/arc-client run -relay RELAY_IP:4433 -relay-key RELAY_PUBLIC_KEY -full-tunnel -dns 1.1.1.1 -bind wlan0 -bind wwan0
 
 # Where UDP may be blocked, also carry the session over TLS/TCP (used only
-# while no UDP path works); the relay runs with -tls-listen 0.0.0.0:443, and
+# while no UDP path works); the relay sets tls.listen: 0.0.0.0:443, and
 # `arc-relay gencert -hosts ...` makes a certificate for -tls-ca if needed
 sudo bin/arc-client run ... -tls RELAY_HOST:443
 
@@ -74,13 +75,13 @@ sudo bin/arc-client run ... -tls RELAY_HOST:443
 # -tls-fragment N, the ClientHello is sent in small TCP segments). With
 # -tls-cover, no -tls-ca is needed: ARC's own session authenticates the relay
 # underneath. Without it, the relay's certificate is verified as usual. The relay
-# runs -tls-camouflage to accept browser-alike carrier connections, and its
+# sets tls.camouflage: true to accept browser-alike carrier connections, and its
 # certificate should list the cover name: arc-relay gencert -hosts COVER_HOST
 sudo bin/arc-client run ... -tls RELAY_HOST:443 -tls-cover COVER_HOST -tls-fingerprint chrome
 
 # The relay can also present itself as an ordinary HTTPS site: with
-# -front-listen 0.0.0.0:443 (instead of -tls-listen), every visitor gets
-# cover content (from -front-site, or a minimal page), while the client's
+# front.listen: 0.0.0.0:443 (instead of tls.listen), every visitor gets
+# cover content (from front.site, or a minimal page), while the client's
 # carrier rides an authenticated HTTP upgrade through it, so an active
 # prober sees only a website. The certificate should be publicly valid for
 # the domain clients dial; the admission token is the client's ordinary
@@ -94,7 +95,7 @@ sudo bin/arc-client run ... -front cdn.example.com:443 -tls-fingerprint chrome
 # On links losing tens of percent, TCP over any tunnel stalls. Split TCP ends
 # TCP connections at the client and carries their bytes reliably to the
 # relay, which opens the real connection ("auto" splits new connections
-# while the link loses 10% or more; the relay declines with -no-split-tcp)
+# while the link loses 10% or more; the relay declines with split-tcp: off)
 sudo bin/arc-client run ... -split-tcp auto
 
 # When every link is lossy, send each packet on two links while the best one
@@ -103,7 +104,7 @@ sudo bin/arc-client run ... -bind wlan0 -bind wwan0 -redundancy auto
 ```
 
 Full-tunnel mode requires either an explicit trusted `-dns ADDRESS` or a
-resolver supplied by the authenticated relay (`arc-relay run -dns ADDRESS`).
+resolver supplied by the authenticated relay (its `dns: ADDRESS` setting).
 By default the client configures systemd-resolved with `resolvectl` and
 restores the interface's DNS settings on exit. It fails if that setup is
 unavailable. On hosts with another resolver manager, configure that manager
@@ -117,16 +118,16 @@ carrier sockets bypass it. Local-network access is available in split
 tunnel mode with explicit `-route` prefixes. Existing custom routing rules
 with higher priority remain the administrator's responsibility.
 
-The relay caps authenticated sessions (`-max-sessions 1024`) independently
-of pending Noise handshakes (`-max-pending 4096`),
-global Noise handshake work (`-handshakes-per-second 256`), per-source UDP-IP
-handshake work (`-handshakes-per-source 8`), and pending plus established
-TLS connections (`-max-tls-conns 4096`). TLS handshakes have a smaller
-separate budget (`-max-tls-handshakes 128`), a ten-second timeout
-(`-tls-handshake-timeout`; lossy networks, where TLS is the fallback, need
+The relay caps authenticated sessions (`limits.sessions`, 1024) independently
+of pending Noise handshakes (`limits.pending-handshakes`, 4096),
+global Noise handshake work (`limits.handshakes-per-second`, 256), per-source UDP-IP
+handshake work (`limits.handshakes-per-source`, 8), and pending plus established
+TLS connections (`tls.max-conns`, 4096). TLS handshakes have a smaller
+separate budget (`tls.max-handshakes`, 128), a ten-second timeout
+(`tls.handshake-timeout`; lossy networks, where TLS is the fallback, need
 several seconds), and
 at most four pending handshakes per actual TCP peer IP. Total TLS
-connections per peer IP are capped by `-max-tls-conns-per-source 64`.
+connections per peer IP are capped by `tls.max-conns-per-source` (64).
 Handshake limits use token buckets
 with a burst equal to the rate; tune the per-source rate for clients sharing
 a NAT. TLS carriers use distinct synthetic source addresses and share the
@@ -159,40 +160,84 @@ not provide expiring credentials.
 
 ### Relay configuration
 
-`arc-relay run` reads `/etc/arc/relay.yaml` if it exists, or the file
-named by `-config` (which must exist; `-config ''` reads none). Its keys
-are `run`'s flag names, and nested maps join with `-`, so settings group
-by prefix. A flag given on the command line overrides the file. An unknown
-key, a list for a single-valued setting, or a key set twice is an error
-naming its line. Relative paths are relative to the relay's working
-directory, as on the command line, so prefer absolute ones.
+`arc-relay run` takes its settings from a YAML file: `/etc/arc/relay.yaml`
+if it exists, or the file named by `-config` (which must exist; `-config ''`
+reads none). With no file, every setting has its default. `run`'s only
+other flags are `-cpuprofile` and `-memprofile`, for profiling a single run.
+An unknown key or a value of the wrong type is an error naming its line,
+and settings that cannot work together (such as `tls.listen` with
+`front.listen`) are refused before the relay starts. Relative paths are
+relative to the relay's working directory, so prefer absolute ones.
+
+Every setting, with its default:
 
 ```yaml
 # /etc/arc/relay.yaml
-listen: 0.0.0.0:4433
-network: 10.77.0.1/16
+listen: 0.0.0.0:4433              # UDP address
+key-file: relay.key               # static private key (arc-relay genkey)
+reset-secret-file: reset.secret   # stateless reset secret; created if missing, keep it across restarts
+network: 10.77.0.1/16             # relay tunnel address and client network
+mtu: 1280                         # tunnel MTU
+tun: arc0                         # TUN interface name
+dns: ""                           # IPv4 resolver offered to clients (none)
+deny: []                          # IPv4 prefixes no client may reach, e.g. the relay's VPC
+tokens-file: tokens               # accounts (see Accounts), unless accounts.store is set
+diagnostics-dir: ""               # keep clients' diagnostics uploads here (off)
+status-interval: 0s               # log each session's paths at this interval (off)
+offload: true                     # UDP GSO/GRO
+redundancy: true                  # honor clients' requests to duplicate downlink traffic
+fec: true                         # forward error correction for clients' traffic
+split-tcp: all                    # clients' TCP streams: all, services-only or off
+accounts:
+  store: ""                       # s3://BUCKET/KEY or file:PATH (off: tokens-file)
+  control: /run/arc-relay         # control socket and writer lock directory
+  holder: HOSTNAME                # this relay's name in the writer lease
+  lease: 15m                      # writer lease length
+  invite-key-file: ""             # lets devices mint invites; created if missing (off)
+tls:
+  listen: ""                      # TCP address for TLS/TCP carriers, e.g. 0.0.0.0:443 (off)
+  cert: relay.crt                 # certificate (PEM), also the front's
+  key: relay.tls.key
+  camouflage: false               # accept browser ALPN (h2, http/1.1) instead of arc/1
+  handshake-timeout: 10s          # also each front request's headers
+  max-conns: 4096                 # pending and established connections (with front: all)
+  max-handshakes: 128
+  max-conns-per-source: 64
+front:
+  listen: ""                      # fail-closed HTTPS front, e.g. 0.0.0.0:443 (off; exclusive with tls.listen)
+  site: ""                        # cover content directory (a minimal built-in page)
+limits:
+  sessions: 1024                  # authenticated sessions
+  pending-handshakes: 4096        # pending Noise handshakes
+  handshakes-per-second: 256      # global Noise handshake work rate and burst
+  handshakes-per-source: 8        # per-source-IP Noise handshake work rate and burst
+services:
+  max-streams-per-session: 128    # of a session's 256 streams
+  max-conns-per-service: 1024     # across the relay
+  max-conns: 4096                 # all services and sessions
+```
+
+A typical file sets only what differs:
+
+```yaml
 key-file: /etc/arc/relay.key
 reset-secret-file: /var/lib/arc/reset.secret
-deny:                       # repeatable flags take a list
-  - 172.31.0.0/16
+deny: [172.31.0.0/16]
 tls:
-  listen: 0.0.0.0:443       # -tls-listen
+  listen: 0.0.0.0:443
   cert: /etc/arc/relay.crt
   key: /etc/arc/relay.tls.key
 accounts:
   store: s3://example-bucket/arc/accounts
-  control: /run/arc-relay
-max-sessions: 1024
-max-service-total: 4096
 ```
 
 `arc-relay accounts` and `arc-relay services` read the same file for
-`accounts-control` and `accounts-store` (their `-control` and `-store`),
+`accounts.control` and `accounts.store` (their `-control` and `-store`),
 so they find the relay without repeating them.
 
 ### Accounts
 
-Each line of the relay's `-tokens-file` is a credential of an account:
+Each line of the relay's `tokens-file` is a credential of an account:
 
 ```
 lane    3f9c…   relay
@@ -206,10 +251,10 @@ interrupts every session.
 
 #### Changing accounts while the relay runs
 
-With `-accounts-store`, the relay keeps its accounts in a store instead,
+With `accounts.store` set, the relay keeps its accounts in a store instead,
 and changes them without restarting
 ([spec/self-service-accounts.md](spec/self-service-accounts.md)). An empty
-store is seeded from `-tokens-file` (each token becomes a device named
+store is seeded from `tokens-file` (each token becomes a device named
 `legacy-N`), and the store keeps only hashes of tokens. The store is one
 object, replaced whole by conditional writes:
 
@@ -236,25 +281,25 @@ arc-relay accounts remove alexei
 ```
 
 The commands talk to the running relay through its control socket
-(`-accounts-control`, default `/run/arc-relay`, root only). With the relay
-stopped, pass `-store` (the relay's `-accounts-store`) and they change the
-store themselves. Either way, a command succeeds only once the store has
+(`accounts.control`, default `/run/arc-relay`, root only). With the relay
+stopped, they change the store themselves (`accounts.store`, or `-store`). Either way, a command succeeds only once the store has
 the change. If the store does not confirm a write and cannot be read back,
 the command says the outcome is unknown (and `add-token` still prints the
 token, in case the device was added): run `list` to see.
 
 The store also holds a **writer lease**: the relay authenticates clients
-only while it holds it, renewing it every minute (`-accounts-lease`,
+only while it holds it, renewing it every minute (`accounts.lease`,
 default 15 minutes). A relay that cannot renew it, because the store is
 unreachable or another relay took it, stops after the lease runs out and
 closes its sessions; its clients are told the relay is full and keep
 retrying. A clean shutdown releases the lease. After a crash, the relay
-restarted with the same `-accounts-control` directory retakes it at once,
+restarted with the same `accounts.control` directory retakes it at once,
 proven its own by the lease token it keeps there; any other relay, even one
-with the same `-accounts-holder` name, waits for it to expire, or for
+with the same `accounts.holder` name, waits for it to expire, or for
 `arc-relay accounts takeover`, which you run only when the old relay is
 gone: on the waiting relay's host, that relay takes the lease at once
-(with no relay running, pass `-store`). `-front-listen` still needs `-tokens-file`.
+(with no relay running, it uses the store directly). `front.listen` still
+needs `tokens-file`, without `accounts.store`.
 
 Clients of one account can reach each other's tunnel addresses; clients of
 different accounts never can. (Split TCP never connects a stream to another
@@ -267,16 +312,16 @@ a line above it renames it, prefer named accounts. The relay logs each
 session's account. All accounts share the relay's exit address.
 
 No account reaches loopback, link-local (cloud metadata services among
-them), multicast or broadcast destinations. `-deny PREFIX` (repeatable)
+them), multicast or broadcast destinations. The `deny` list of prefixes
 closes networks private to the operator, such as the relay's VPC, to every
 account, by IP forwarding and split TCP alike. Split TCP connects from the
 relay host itself, so host firewall rules on forwarded traffic do not
-cover it; `-deny` does. The relay host's own addresses stay reachable for
+cover it; `deny` does. The relay host's own addresses stay reachable for
 `relay` accounts even inside a denied network.
 
 An address that reaches the host without being on one of its interfaces,
 such as a cloud provider's public IP mapped by NAT, is not a host address;
-if the host serves anything private on it, list it with `-deny`. Where no
+if the host serves anything private on it, list it in `deny`. Where no
 account needs the host's other addresses, a host firewall rule such as
 `iptables -A INPUT -i arc0 ! -d 10.77.0.1 -j DROP` adds a second line of
 defense for IP forwarding (not for split TCP, which only the relay's own
@@ -284,7 +329,7 @@ checks cover).
 
 #### Enrolling devices with invites
 
-With `-accounts-store`, a device can enroll itself: the operator prints a
+With `accounts.store`, a device can enroll itself: the operator prints a
 single-use invite for an account, and its holder redeems it with
 `arc-client enroll`, over ARC itself, on the carriers the invite names
 ([spec/self-service-accounts.md](spec/self-service-accounts.md) §3.3–3.4).
@@ -300,8 +345,8 @@ sudo arc-client run -profile ~/.config/arc/relay -full-tunnel
 ```
 
 A TLS invite's device poses as a browser (the cover name, and the
-fingerprint if given), so a relay inviting with `-tls-port` runs with
-`-tls-camouflage`. An invite without a UDP port makes a profile with
+fingerprint if given), so a relay inviting with `-tls-port` sets
+`tls.camouflage: true`. An invite without a UDP port makes a profile with
 `no-udp=true`: the device opens only its TLS carrier. Invites are for
 IPv4 addresses only, as clients reach relays over IPv4.
 
@@ -319,11 +364,17 @@ logs a warning for the first. `run -profile` fills in `-relay`,
 on the command line win. The store keeps only the invite's hash.
 
 An enrolled device can invite another device to its own account, without
-the operator, when the relay runs with `-invite-key-file`
+the operator, when the relay sets `accounts.invite-key-file`
 ([spec/self-service-accounts.md](spec/self-service-accounts.md) §3.6):
 
+```yaml
+# relay.yaml
+accounts:
+  store: s3://...
+  invite-key-file: /etc/arc/invite.key
+```
+
 ```sh
-sudo arc-relay run ... -accounts-store s3://... -invite-key-file /etc/arc/invite.key
 arc-client invite -profile ~/.config/arc/relay        # prints arc1:..., valid 24 hours
 ```
 
@@ -378,7 +429,7 @@ address and TCP port in a service subnet, provided by an upstream on the
 relay or by a key-bound device, and reachable only by the devices and
 accounts it is granted to
 ([spec/service-publication.md](spec/service-publication.md)). The
-registry lives in the accounts store, so it needs `-accounts-store`.
+registry lives in the accounts store, so it needs `accounts.store`.
 Clients reach relay-provided services by address: the relay announces
 its service subnet to each session, and the client routes it through the
 tunnel and carries its TCP connections there as streams to the relay,
@@ -404,11 +455,11 @@ curl http://10.78.0.2/            # ops/mailbox's address, from services list
 ```
 
 A relay may accept service streams only, leaving clients' other TCP to
-raw IP: `arc-relay run ... -split-tcp-services-only`. Revoking a grant,
+raw IP: `split-tcp: services-only`. Revoking a grant,
 the consumer or the provider, or changing the service, resets its open
-connections. A session holds at most `-max-service-streams` (128) service
-connections, a service at most `-max-service-conns` (1024) and the relay
-at most `-max-service-total` (4096); opens past them are reset. An expired
+connections. A session holds at most `services.max-streams-per-session` (128)
+service connections, a service at most `services.max-conns-per-service`
+(1024) and the relay at most `services.max-conns` (4096); opens past them are reset. An expired
 grant or service closes its connections within about 5 s.
 
 A service is named by a DNS label (lowercase letters, digits, inner
@@ -430,11 +481,11 @@ provider.
 
 When someone else runs a client on a network that interferes with ARC,
 the relay's operator can receive that client's diagnostics without asking
-for them. The relay accepts uploads with `-diagnostics-dir DIR`; the
+for them. The relay accepts uploads when it sets `diagnostics-dir`; the
 client opts in with `-share-diagnostics`:
 
 ```sh
-sudo bin/arc-relay run ... -diagnostics-dir /var/lib/arc/diagnostics
+echo 'diagnostics-dir: /var/lib/arc/diagnostics' >> /etc/arc/relay.yaml
 sudo bin/arc-client run ... -share-diagnostics
 ```
 
@@ -502,7 +553,7 @@ sudo test/netns/e2e.sh bin                                   # Linux
 docker build -f test/netns/Dockerfile -t arc-e2e . && docker run --rm --privileged arc-e2e   # macOS
 ```
 
-`test/netns/accounts.sh` checks account isolation, the relay host's addresses and `-deny` with
+`test/netns/accounts.sh` checks account isolation, the relay host's addresses and `deny` with
 two clients and split TCP (`docker run --rm --privileged arc-e2e accounts`).
 `test/netns/degraded.sh` runs plain routing, ARC, and WireGuard under netem loss, delay, jitter, and
 bandwidth limits, and measures ARC's failover across two links, whether it moves traffic off a lossy

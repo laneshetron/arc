@@ -985,17 +985,17 @@ A signed address and a pinned key tell the client whom to authenticate;
 they do not provision the device there. This is the operational hole in
 rotation, and it has two independent halves:
 
-- **The accounts store is the authority.** A relay with `-accounts-store`
+- **The accounts store is the authority.** A relay with `accounts.store`
   authenticates only while it holds the store's **writer lease**
   (`accounts.Writer.Serving`), so a standby listed in a beacon is
   reachable and trusted yet refuses credentials until the current holder's
   lease expires or it takes over (`arc-relay accounts takeover`). A
   beacon that lists a standby without saying so is a beacon that points
   at a refusing relay.
-- **The front is not store-backed.** `-front-listen` requires
-  `-tokens-file` and admits by **plaintext token** (the `Authorization:
-  Bearer` header), which an `-accounts-store` deployment does not keep —
-  `main.go` refuses the combination outright. So a device holding only an
+- **The front is not store-backed.** `front.listen` requires
+  `tokens-file` and admits by **plaintext token** (the `Authorization:
+  Bearer` header), which an `accounts.store` deployment does not keep —
+  the relay's configuration check refuses the combination outright. So a device holding only an
   enrolled token can use a beacon-listed **`-tls`** endpoint and cannot
   use a beacon-listed **front**, unless the operator provisions a matching
   plaintext token for it.
@@ -1011,7 +1011,7 @@ them as such:
 - Rotation requires that **every listed relay either serve the same store
   or be the acknowledged holder of its lease**. A deployment rotating
   between two hosts sharing one S3 store satisfies this; one rotating to a
-  host with its own `-tokens-file` does not, and the beacon cannot express
+  host with its own `tokens-file` does not, and the beacon cannot express
   the difference — so the operator must list only relays that are actually
   serving.
 - **Rotation uses two beacon names, not two relays in one record.** That is
