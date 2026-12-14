@@ -242,7 +242,7 @@ this device may revoke itself. The operator can undo it for 7 days.`)
 					return true, nil
 				}
 				if a.Status != 0 {
-					return false, revokeRefusal(me, time.Now())
+					return false, revokeRefusal(me, target, time.Now())
 				}
 				return false, errAnswered
 			},
@@ -265,7 +265,12 @@ this device may revoke itself. The operator can undo it for 7 days.`)
 
 // revokeRefusal explains a refused revocation, by what this device, me,
 // can tell of itself.
-func revokeRefusal(me *wire.DeviceInfo, now time.Time) error {
+func revokeRefusal(me, target *wire.DeviceInfo, now time.Time) error {
+	if me != nil && target == me {
+		// A device may always revoke itself, so the cooling-off is not
+		// the reason; the relay does not say what is.
+		return errors.New("the relay refused to revoke this device")
+	}
 	if me != nil {
 		if age := now.Sub(time.Unix(int64(me.Created), 0)); age < accounts.CoolingOff {
 			return fmt.Errorf("the relay refused: a device may revoke others only once enrolled for %d hours, and this one has been for %s",

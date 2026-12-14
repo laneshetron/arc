@@ -58,6 +58,9 @@ func (g *Gateway) revokeDevice(addr netip.Addr, s *session.RelaySession, req wir
 	refuse := wire.RevokeResult{Status: wire.CodeUnauthorized}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.closingLocked(addr, s) {
+		return wire.RevokeResult{}, false
+	}
 	d, ok := g.managerLocked(addr, s)
 	if !ok {
 		return refuse, true
@@ -107,6 +110,20 @@ func (g *Gateway) revokeDevice(addr netip.Addr, s *session.RelaySession, req wir
 // request (the client is told UNAUTHORIZED), rather than one to retry.
 func revokeRefused(err error) bool {
 	return errors.Is(err, accounts.ErrNoManage) || errors.Is(err, accounts.ErrCoolingOff) || errors.Is(err, accounts.ErrNoDevice)
+}
+
+// closingLocked reports whether the session leasing addr is s and is
+// being closed: its lease is revoked, or its device is gone from the
+// applied state. A request of such a session is left unanswered, as the
+// session's CLOSE answers it: a device that revoked itself repeats its
+// request until CLOSE(REVOKED) comes, and a refusal reaching it first
+// would tell it its revocation failed.
+func (g *Gateway) closingLocked(addr netip.Addr, s *session.RelaySession) bool {
+	l, ok := g.leased[addr]
+	if !ok || l.session != s {
+		return false
+	}
+	return l.revoked || (g.st != nil && g.st.DeviceByID(l.device) == nil)
 }
 
 // managerLocked returns the device of the session leasing addr, if it
