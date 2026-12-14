@@ -481,9 +481,12 @@ Validation:
   tunnel) are dropped, neither split nor sent raw, whatever the
   ordinary splitting, and a split connection accepted for an earlier
   session is aborted. Other destinations are unaffected. libarc's host
-  refuses with `ARC_SERVICE_SUBNET_REFUSED`. (A subnet failing the
-  client's own checks above is no valid announcement: its traffic is
-  ordinary, and the relay's denial still applies.)
+  refuses with `ARC_SERVICE_SUBNET_REFUSED`. A subnet holding the
+  relay's address, a conflict with the client's own configuration, is
+  refused the same way. (A subnet that is not private or overlaps the
+  leased network is no valid announcement: its traffic is ordinary,
+  since dropping it could cut the tunnel itself, and the relay's denial
+  still applies.)
 - Carrier exclusions cover both the session's subnet and the one the
   host still routes from an earlier session, until the host confirms
   the new route or the removal.

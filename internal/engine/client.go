@@ -327,11 +327,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 
 	// serviceNet is the active session's service subnet, if it has one
 	// and every part of the client accepted it. refusedNet is the subnet
-	// the relay announced for the session when the host or the carriers
-	// refused it: services are off, and nothing to it leaves the client,
-	// neither split nor raw. (A subnet failing checkServiceSubnet is no
-	// valid announcement, and is neither: its traffic is ordinary, and
-	// the relay's own denial applies.)
+	// the relay announced for the session when the host, the carriers or
+	// a conflict with the client's configuration refused it: services are
+	// off, and nothing to it leaves the client, neither split nor raw.
+	// (An invalid announcement is neither: see checkServiceSubnet.)
 	var serviceNet, refusedNet netip.Prefix
 	// Split TCP: the userspace stack, created with the first session
 	// that needs it.
@@ -384,8 +383,11 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				}
 				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
 				if serviceNet.IsValid() {
-					if err := checkServiceSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
+					if refused, err := checkSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
 						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
+						if refused {
+							refusedNet = serviceNet
+						}
 						serviceNet = netip.Prefix{}
 					}
 				}
@@ -849,20 +851,31 @@ func splitOrdinary(mode SplitMode, primaryLoss float64) bool {
 // the client routes it into the tunnel: wholly private (RFC 1918 or
 // CGNAT space), apart from the session's tunnel network, and not holding
 // the relay's address, which would route the session through itself.
-func checkServiceSubnet(p netip.Prefix, r wire.AuthResult, relay netip.Addr) error {
+//
+// A subnet that is valid as an announcement but conflicts with the
+// client's own configuration (it holds the relay's address) is refused
+// space (refused true): services are off, and traffic to it is dropped,
+// as when the host refuses its route. One that is no valid announcement
+// (not private, or overlapping the tunnel network, where dropping would
+// cut the tunnel itself) is not: its traffic stays ordinary, and the
+// relay's own denial applies.
+func checkServiceSubnet(p netip.Prefix, r wire.AuthResult, relay netip.Addr) (refused bool, err error) {
 	network := netip.PrefixFrom(netip.AddrFrom4(r.IPv4), int(r.Prefix4)).Masked()
 	switch {
 	case !p.Addr().Is4() || p != p.Masked():
-		return fmt.Errorf("%v is not an IPv4 prefix without host bits", p)
+		return false, fmt.Errorf("%v is not an IPv4 prefix without host bits", p)
 	case accounts.PrivateServiceSubnet(p) != nil:
-		return accounts.PrivateServiceSubnet(p)
+		return false, accounts.PrivateServiceSubnet(p)
 	case p.Overlaps(network):
-		return fmt.Errorf("%v overlaps the tunnel network %v", p, network)
+		return false, fmt.Errorf("%v overlaps the tunnel network %v", p, network)
 	case p.Contains(relay.Unmap()):
-		return fmt.Errorf("%v contains the relay's address %v", p, relay)
+		return true, fmt.Errorf("%v contains the relay's address %v", p, relay)
 	}
-	return nil
+	return false, nil
 }
+
+// checkSubnet is checkServiceSubnet; tests replace it.
+var checkSubnet = checkServiceSubnet
 
 // always splits every new connection.
 func always(time.Time) bool { return true }
