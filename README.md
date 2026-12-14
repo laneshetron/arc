@@ -185,7 +185,7 @@ network: 10.77.0.1/16             # relay tunnel address and client network
 mtu: 1280                         # tunnel MTU
 tun: arc0                         # TUN interface name
 dns: ""                           # IPv4 resolver offered to clients, and the private resolver's upstream (none)
-private-dns: true                 # the private resolver, at the tunnel network's last host
+private-dns: true                 # the private resolver, at the tunnel network's last host (needs accounts.store)
 deny: []                          # IPv4 prefixes no client may reach, e.g. the relay's VPC
 tokens-file: tokens               # accounts (see Accounts), unless accounts.store is set
 diagnostics-dir: ""               # keep clients' diagnostics uploads here (off)

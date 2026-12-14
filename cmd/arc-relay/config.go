@@ -38,7 +38,8 @@ type Config struct {
 	TUN             string `yaml:"tun"` // TUN interface name
 	DNS             string `yaml:"dns"` // IPv4 resolver offered to clients, and the private resolver's upstream
 	// PrivateDNS runs the private resolver (service-publication.md §5.3)
-	// in the tunnel network; unset is on. Not dns, the upstream.
+	// in the tunnel network, with accounts.store, whose devices it names;
+	// unset is on. Not dns, the upstream.
 	PrivateDNS     *bool          `yaml:"private-dns"`
 	Deny           []netip.Prefix `yaml:"deny"` // IPv4 prefixes no client may reach
 	TokensFile     string         `yaml:"tokens-file"`

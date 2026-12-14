@@ -403,7 +403,7 @@ flags:`)
 		Attempts: attempts, ServicesOnly: cfg.SplitTCP == "services-only",
 		MaxServiceStreams: cfg.Services.MaxStreamsPerSession, MaxServiceConns: cfg.Services.MaxConnsPerService,
 		MaxServiceTotal: cfg.Services.MaxConns,
-		PrivateDNS:      cfg.privateDNS(),
+		PrivateDNS:      cfg.privateDNS() && cfg.Accounts.Store != "",
 	}
 	if gwCfg.DNS.IsValid() {
 		rcfg.DNSUpstream = netip.AddrPortFrom(gwCfg.DNS, 53)
