@@ -248,6 +248,20 @@ func TestServiceRouteOverlap(t *testing.T) {
 	}
 }
 
+// TestServiceRouteUnreadableTable: a routing table that cannot be read
+// fully refuses the subnet rather than risk shadowing a route in it.
+func TestServiceRouteUnreadableTable(t *testing.T) {
+	calls := fakeCommands(t, nil)
+	fakeRouteTable(t, "Routing tables\n\nInternet:\n") // no header: truncated
+	d := &Device{name: "utun7"}
+	if err := d.SetServiceRoute(netip.MustParsePrefix("172.21.0.0/16")); err == nil || !strings.Contains(err.Error(), "unreadable") {
+		t.Fatalf("unreadable table: %v", err)
+	}
+	if len(*calls) != 0 || d.service.IsValid() {
+		t.Fatalf("routed anyway: %v, tracking %v", *calls, d.service)
+	}
+}
+
 // TestServiceRouteRemovalFails: a route that could not be removed stays
 // recorded and is removed on the next call, including one for a session
 // with no subnet; a route already gone counts as removed.
