@@ -66,7 +66,7 @@ func RevokeByDevice(st *State, by, request, target ID, descendants bool, now tim
 		return nil, ErrCoolingOff
 	}
 	for _, x := range gone {
-		st.revoke(x, now, by, request)
+		st.revoke(x, now, by, request, ReservedRevoked)
 	}
 	return gone, nil
 }
@@ -101,14 +101,18 @@ func Restore(st *State, target string, now time.Time) (string, error) {
 	t, d := st.restorable(a.ID, name, now)
 	switch {
 	case t == nil:
-		return "", fmt.Errorf("account %s has no device %s revoked by a device in the last %v (operator revocations are final)", account, name, TombstoneLife)
-	case st.device(a.ID, name) != nil:
-		return "", fmt.Errorf("account %s has another device named %s now; revoke or rename it first", account, name)
+		return "", fmt.Errorf("account %s has no device %s revoked by a device in the last %v (operator revocations are final, as are those whose address or name was reclaimed)", account, name, TombstoneLife)
+	case st.nameTaken(a, name, d.ID):
+		return "", fmt.Errorf("account %s has another device named %s now, or the name is reserved", account, name)
 	case len(st.DevicesOf(a.ID)) >= a.MaxDevices:
 		return "", fmt.Errorf("account %s is at its device cap (%d)", account, a.MaxDevices)
+	}
+	// Its own address and host name come back with it (persistent-addressing.md §6.3).
+	if err := st.restoreEndpoint(a, d); err != nil {
+		return "", err
 	}
 	// The tombstone stays, spent, to answer the revoking request's repeats.
 	t.Rest, t.Restored = "", now.UTC().Truncate(time.Second)
 	st.Devices = append(st.Devices, d)
-	return fmt.Sprintf("restored %s/%s\n", account, name), st.Validate()
+	return fmt.Sprintf("restored %s/%s\n", account, name), st.validateGrowth()
 }

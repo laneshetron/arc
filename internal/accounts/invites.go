@@ -129,7 +129,7 @@ func MintInvite(st *State, key []byte, device, request ID, now time.Time) (i *In
 	i = &Invite{ID: id, Account: a.ID, SecretHash: sha256.Sum256(secret[:]), Front: FrontVerifier(secret[:]),
 		Expires: now.Add(MintedInviteTTL).UTC().Truncate(time.Second), By: device, Request: request, Gen: gen}
 	st.Invites = append(st.Invites, i)
-	return i, secret, true, st.Validate()
+	return i, secret, true, st.validateGrowth()
 }
 
 // InviteByID returns the invite, or nil.
@@ -167,7 +167,7 @@ func AddInvite(st *State, account string, ttl time.Duration, now time.Time) (*In
 	i := &Invite{ID: NewID(), Account: a.ID, SecretHash: sha256.Sum256(secret[:]), Front: FrontVerifier(secret[:]),
 		Expires: now.Add(ttl).UTC().Truncate(time.Second)}
 	st.Invites = append(st.Invites, i)
-	return i, secret, st.Validate()
+	return i, secret, st.validateGrowth()
 }
 
 // CheckInvite finds the invite id whose secret is secret, comparing the
@@ -227,8 +227,11 @@ func Redeem(st *State, id ID, secret, token, key []byte, name string, now time.T
 			return nil, errors.New("accounts: token already registered")
 		}
 	}
-	d := &Device{ID: NewID(), Account: a.ID, Name: uniqueName(st, a.ID, name), TokenHash: h, Front: FrontVerifier(token),
+	d := &Device{ID: NewID(), Account: a.ID, Name: uniqueName(st, a, name), TokenHash: h, Front: FrontVerifier(token),
 		Key: bytes.Clone(key), Via: i.ID, Created: now.UTC().Truncate(time.Second)}
+	if err := st.assign(d); err != nil {
+		return nil, err
+	}
 	if !i.By.IsZero() {
 		// The minter's lineage, then the minter (§3.1). Its revocation
 		// cancelled its unredeemed invites, so it is here.
@@ -243,12 +246,14 @@ func Redeem(st *State, id ID, secret, token, key []byte, name string, now time.T
 	}
 	st.Devices = append(st.Devices, d)
 	i.Redeemed = d.ID
-	return d, st.Validate()
+	return d, st.validateGrowth()
 }
 
 // uniqueName makes a device name for the account from the client's
-// proposal: valid, and unique, with -2, -3, … appended on a clash.
-func uniqueName(st *State, account ID, name string) string {
+// proposal: valid, and unique, with -2, -3, … appended on a clash. A
+// name clashes with another device's whose host name is the same, and
+// with a reserved host name (persistent-addressing.md §8).
+func uniqueName(st *State, a *Account, name string) string {
 	if !ValidName(name) {
 		name = "device"
 	}
@@ -258,7 +263,7 @@ func uniqueName(st *State, account ID, name string) string {
 			suffix := fmt.Sprintf("-%d", n)
 			try = name[:min(len(name), MaxNameLen-len(suffix))] + suffix
 		}
-		if st.device(account, try) == nil {
+		if !st.nameTaken(a, try, ID{}) {
 			return try
 		}
 	}

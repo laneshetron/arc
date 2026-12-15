@@ -698,12 +698,13 @@ func TestStateSizeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func(old int) { maxStateSize = old }(maxStateSize)
-	// The limit: what adding y makes, with a little room for the lease's
-	// expiry to serialize differently.
+	// The limit: what adding y makes, with the slack an addition keeps
+	// for the header (room.go) and a little room for the lease's expiry
+	// to serialize differently.
 	next := w.State().Clone()
 	AddAccount(next, "y", false, 0)
 	next.Generation++
-	maxStateSize = len(next.Marshal()) + 16
+	maxStateSize = len(next.Marshal()) + slack + 16
 	if err := add("y"); err != nil {
 		t.Fatalf("at the limit: %v", err)
 	}
@@ -793,7 +794,7 @@ func TestInviteTemplate(t *testing.T) {
 // TestLaterFormatRefused: a file of a later format version is refused,
 // never read as a tokens file.
 func TestLaterFormatRefused(t *testing.T) {
-	for _, v := range []string{"3", "4"} {
+	for _, v := range []string{"3", "5"} {
 		if _, err := Parse([]byte("# arc-accounts "+v+" generation=1 lease=-\n"), t0); err == nil {
 			t.Errorf("parsed a version-%s file", v)
 		}

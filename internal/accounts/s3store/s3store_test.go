@@ -255,3 +255,11 @@ func TestObjectSizeLimit(t *testing.T) {
 		t.Fatalf("over the limit: %v", err)
 	}
 }
+
+// TestLimitAboveWriter: the backend takes any state the writer commits,
+// including one a revocation grew into the room the writer keeps for it.
+func TestLimitAboveWriter(t *testing.T) {
+	if maxObject < accounts.MaxStateSize {
+		t.Errorf("objects are limited to %d bytes, under the writer's %d", maxObject, accounts.MaxStateSize)
+	}
+}

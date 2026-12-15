@@ -919,7 +919,8 @@ func mintRefusal(err error) wire.ErrorCode {
 		return wire.CodeUnauthorized
 	case errors.Is(err, accounts.ErrInviteExpired), errors.Is(err, accounts.ErrInviteKeyChanged):
 		return wire.CodeInviteExpired
-	case errors.Is(err, accounts.ErrDeviceCap), errors.Is(err, accounts.ErrInviteCap), errors.Is(err, accounts.ErrLineageFull):
+	case errors.Is(err, accounts.ErrDeviceCap), errors.Is(err, accounts.ErrInviteCap), errors.Is(err, accounts.ErrLineageFull),
+		errors.Is(err, accounts.ErrStoreFull):
 		return wire.CodeCapacity
 	}
 	return 0

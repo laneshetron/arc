@@ -107,8 +107,10 @@ Alternatives considered:
 ## 4. Network binding and renumbering
 
 An address means something only within a network. The store header
-records the tunnel network its addresses belong to:
-`network=10.77.0.0/16`.
+records the tunnel network its addresses belong to, as the relay's
+`network` setting gives it: the relay's own address and the prefix,
+`network=10.77.0.1/16`. A relay whose setting differs in either refuses
+the store, so every relay serving it excludes the same relay address.
 
 - **First upgrade.** The relay that upgrades a store (§5) writes its
   configured network there.
@@ -119,7 +121,8 @@ records the tunnel network its addresses belong to:
 - **Never assigned.** The network address, the broadcast address, the
   relay's own address and the resolver (the network's last host) are
   never assigned, as today.
-- **Capacity.** A /24 has 252 device addresses and a /16 has 65,532.
+- **Capacity.** A /24 has 252 device addresses and a /16 has 65,532. A
+  /30, which has no resolver address (private-dns.md), has one.
 
 ### 4.1 Renumbering
 
@@ -250,7 +253,7 @@ descendants, rotation, or account removal.
   or nothing.
 - **Capacity.** A /16 holds 65,532 devices including reservations, which
   suits most deployments. `accounts list` reports active, reserved and
-  available addresses.
+  available addresses. The store's size limits it sooner (§6.5).
 
 ### 6.2 Separate from credential tombstones
 
@@ -296,15 +299,41 @@ arc-relay accounts reclaim -name desktop.alexei [-confirm]
 - **What `-confirm` does.**
   - It removes that half of the reservation, and the whole record once
     both halves are gone.
-  - It appends an audit record to the store, `reclaimed WHAT id=… by=HOLDER
-    at=…`, which is kept.
-  - The writer logs it.
+  - It appends an audit record to the store, `reclaimed ID addr=…|host=…
+    by=HOLDER at=…`. The store keeps the newest 256; the writer logs
+    every one.
+  - It makes the device's revocation final, if it was restorable, in the
+    same commit. Its tombstone stays, so the revoking request's repeats
+    are still answered, but a device whose endpoint was released is never
+    restored, whether one half or both were reclaimed.
 - **Ownership is explicit.** A reclaimed address or name becomes
   available like any other. Handing it to a particular device is
   deliberately a separate step: reclaim it, then enroll or restore.
 - **It is an operator command.** It runs through the control socket or
   offline, like `revoke`. Devices can't reclaim, even with
   `FeatureDevices`.
+
+### 6.5 Room in the store
+
+The writer refuses to commit a store larger than its limit (1 MiB; the
+S3 backend's is 4 MiB). Reservations are permanent, so the store's
+history is no longer bounded by the device caps and `TombstoneLife`, and
+a revocation that grew the store past the limit would fail. Revocation
+must never fail for lack of room, so:
+
+- **Revocation's cost is bounded.** Revoking a device adds at most a
+  tombstone's fields (its record moves into the tombstone) and a
+  reservation's line: about 400 bytes.
+- **Additions keep room for it.** Every change that adds to the store
+  (enrollment, `add-token`, restore, an invite, an account, a
+  reclamation, the upgrade) is refused with `ErrStoreFull` unless the
+  store, after the change, can still grow by that bound for every
+  enrolled device, with slack for the header.
+- **Removals spend it.** Revocation, rotation and account removal are
+  never refused for room; they use what was kept for them.
+- **Capacity is reported.** The effective capacity is the smaller of the
+  network's free addresses and the devices the remaining room admits.
+  Reclaiming reservations frees room.
 
 ## 7. Sessions: one owner per address
 

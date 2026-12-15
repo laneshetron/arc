@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,8 +29,13 @@ const (
 	TombstoneLife     = 7 * 24 * time.Hour
 )
 
-// The format's header.
-const header = "# arc-accounts 2"
+// The format's headers: version 2 has no tunnel network; version 4 binds
+// the store to one (persistent-addressing.md §4). Version 3 was an
+// unreleased format and is refused.
+const (
+	header  = "# arc-accounts 2"
+	header4 = "# arc-accounts 4"
+)
 
 // An ID is a record's immutable random identifier.
 type ID [8]byte
@@ -75,11 +81,12 @@ type Device struct {
 	ID        ID
 	Account   ID
 	Name      string
-	TokenHash [32]byte // SHA-256 of the token's text
-	Front     [16]byte // front admission verifier (§3.5)
-	Key       []byte   // Noise static public key it is bound to; nil for a legacy device
-	Lineage   []ID     // oldest first, ending with its minter
-	Via       ID       // the invite it enrolled with, for audit
+	TokenHash [32]byte   // SHA-256 of the token's text
+	Front     [16]byte   // front admission verifier (§3.5)
+	Key       []byte     // Noise static public key it is bound to; nil for a legacy device
+	Lineage   []ID       // oldest first, ending with its minter
+	Via       ID         // the invite it enrolled with, for audit
+	Addr      netip.Addr // its tunnel address; invalid in a store with no network
 	Created   time.Time
 }
 
@@ -89,6 +96,9 @@ func (d *Device) record() string {
 	fmt.Fprintf(&b, "device %v %v %s token=%x front=%x", d.ID, d.Account, d.Name, d.TokenHash, d.Front)
 	if d.Key != nil {
 		fmt.Fprintf(&b, " key=%x", d.Key)
+	}
+	if d.Addr.IsValid() {
+		fmt.Fprintf(&b, " addr=%v", d.Addr)
 	}
 	fmt.Fprintf(&b, " lineage=%s", joinIDs(d.Lineage))
 	if !d.Via.IsZero() {
@@ -152,15 +162,21 @@ func (l Lease) Held(t time.Time) bool { return l.Holder != "" && t.Before(l.Expi
 type State struct {
 	Generation uint64
 	Lease      Lease
-	Accounts   []*Account
-	Devices    []*Device
-	Invites    []*Invite
-	Revoked    []*Tombstone
+	// Network is the tunnel network the store's addresses belong to: the
+	// relay's address and prefix. A store with none (version 2) has no
+	// addresses or reservations.
+	Network   netip.Prefix
+	Accounts  []*Account
+	Devices   []*Device
+	Invites   []*Invite
+	Revoked   []*Tombstone
+	Reserved  []*Reservation
+	Reclaimed []*Reclamation
 }
 
 // Clone returns a deep copy, for a transaction to change.
 func (s *State) Clone() *State {
-	c := &State{Generation: s.Generation, Lease: s.Lease}
+	c := &State{Generation: s.Generation, Lease: s.Lease, Network: s.Network}
 	for _, a := range s.Accounts {
 		x := *a
 		c.Accounts = append(c.Accounts, &x)
@@ -178,6 +194,14 @@ func (s *State) Clone() *State {
 	for _, t := range s.Revoked {
 		x := *t
 		c.Revoked = append(c.Revoked, &x)
+	}
+	for _, r := range s.Reserved {
+		x := *r
+		c.Reserved = append(c.Reserved, &x)
+	}
+	for _, r := range s.Reclaimed {
+		x := *r
+		c.Reclaimed = append(c.Reclaimed, &x)
 	}
 	return c
 }
@@ -333,7 +357,7 @@ func (s *State) Validate() error {
 			return fmt.Errorf("invite %v: minting device and request not both set", i.ID)
 		}
 	}
-	return nil
+	return s.validateAddresses(ids)
 }
 
 // Prune drops tombstones and invites past their retention at now.
@@ -342,14 +366,19 @@ func (s *State) Prune(now time.Time) {
 	s.Invites = slices.DeleteFunc(s.Invites, func(i *Invite) bool { return !now.Before(i.Expires.Add(TombstoneLife)) })
 }
 
-// Marshal encodes s in the version-2 format.
+// Marshal encodes s: in the version-4 format if it has a network, else
+// in the version-2 format.
 func (s *State) Marshal() []byte {
 	var b bytes.Buffer
 	lease := "-"
 	if s.Lease.Holder != "" {
 		lease = s.Lease.Holder + "," + s.Lease.Token + "," + stamp(s.Lease.Expires)
 	}
-	fmt.Fprintf(&b, "%s generation=%d lease=%s\n", header, s.Generation, lease)
+	if s.Network.IsValid() {
+		fmt.Fprintf(&b, "%s generation=%d network=%v lease=%s\n", header4, s.Generation, s.Network, lease)
+	} else {
+		fmt.Fprintf(&b, "%s generation=%d lease=%s\n", header, s.Generation, lease)
+	}
 	for _, a := range s.Accounts {
 		fmt.Fprintf(&b, "account %v %s", a.ID, a.Name)
 		if a.RelayAccess {
@@ -372,33 +401,74 @@ func (s *State) Marshal() []byte {
 		b.WriteByte('\n')
 	}
 	for _, t := range s.Revoked {
-		fmt.Fprintf(&b, "revoked %v until=%s", t.ID, stamp(t.Until))
-		if t.TokenHash != ([32]byte{}) {
-			fmt.Fprintf(&b, " token=%x", t.TokenHash)
-		}
-		if !t.By.IsZero() {
-			fmt.Fprintf(&b, " by=%v", t.By)
-		}
-		if !t.Request.IsZero() {
-			fmt.Fprintf(&b, " req=%v", t.Request)
-		}
-		if !t.Restored.IsZero() {
-			fmt.Fprintf(&b, " restored=%s", stamp(t.Restored))
-		}
-		if t.Rest != "" {
-			fmt.Fprintf(&b, " record=%s", t.Rest)
-		}
+		b.WriteString(t.line())
+		b.WriteByte('\n')
+	}
+	for _, r := range s.Reserved {
+		b.WriteString(r.line())
+		b.WriteByte('\n')
+	}
+	for _, r := range s.Reclaimed {
+		b.WriteString(r.line())
 		b.WriteByte('\n')
 	}
 	return b.Bytes()
 }
 
-// Parse decodes an accounts file: the version-2 format, or today's
-// tokens file (NAME TOKEN [relay], or a bare TOKEN), which it migrates
-// (§3.1) as of now, at generation 0 with no lease.
+func (t *Tombstone) line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "revoked %v until=%s", t.ID, stamp(t.Until))
+	if t.TokenHash != ([32]byte{}) {
+		fmt.Fprintf(&b, " token=%x", t.TokenHash)
+	}
+	if !t.By.IsZero() {
+		fmt.Fprintf(&b, " by=%v", t.By)
+	}
+	if !t.Request.IsZero() {
+		fmt.Fprintf(&b, " req=%v", t.Request)
+	}
+	if !t.Restored.IsZero() {
+		fmt.Fprintf(&b, " restored=%s", stamp(t.Restored))
+	}
+	if t.Rest != "" {
+		fmt.Fprintf(&b, " record=%s", t.Rest)
+	}
+	return b.String()
+}
+
+func (r *Reservation) line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "reserved %v account=%v", r.ID, r.Account)
+	if r.Addr.IsValid() {
+		fmt.Fprintf(&b, " addr=%v", r.Addr)
+	}
+	if r.Host != "" {
+		fmt.Fprintf(&b, " host=%s", r.Host)
+	}
+	fmt.Fprintf(&b, " since=%s why=%s", stamp(r.Since), r.Why)
+	return b.String()
+}
+
+func (r *Reclamation) line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "reclaimed %v", r.ID)
+	if r.Addr.IsValid() {
+		fmt.Fprintf(&b, " addr=%v", r.Addr)
+	}
+	if r.Host != "" {
+		fmt.Fprintf(&b, " host=%s", r.Host)
+	}
+	fmt.Fprintf(&b, " by=%s at=%s", r.By, stamp(r.At))
+	return b.String()
+}
+
+// Parse decodes an accounts file: the version-2 or version-4 format, or
+// today's tokens file (NAME TOKEN [relay], or a bare TOKEN), which it
+// migrates (§3.1) as of now, at generation 0 with no lease.
 func Parse(data []byte, now time.Time) (*State, error) {
 	first, _, _ := bytes.Cut(data, []byte("\n"))
-	if !hasHeader(first, header) {
+	v4 := hasHeader(first, header4)
+	if !v4 && !hasHeader(first, header) {
 		if bytes.HasPrefix(first, []byte("# arc-accounts ")) {
 			// A later format: never read it as a tokens file.
 			return nil, fmt.Errorf("accounts: unsupported format %q", first)
@@ -413,7 +483,7 @@ func Parse(data []byte, now time.Time) (*State, error) {
 		n++
 		line := strings.TrimSpace(sc.Text())
 		if n == 1 {
-			if err := s.parseHeader(line); err != nil {
+			if err := s.parseHeader(line, v4); err != nil {
 				return nil, fmt.Errorf("accounts line 1: %w", err)
 			}
 			continue
@@ -441,8 +511,12 @@ func hasHeader(line []byte, h string) bool {
 	return ok && (len(rest) == 0 || rest[0] == ' ')
 }
 
-func (s *State) parseHeader(line string) error {
-	line = strings.TrimPrefix(line, header)
+func (s *State) parseHeader(line string, v4 bool) error {
+	if v4 {
+		line = strings.TrimPrefix(line, header4)
+	} else {
+		line = strings.TrimPrefix(line, header)
+	}
 	for _, f := range strings.Fields(line) {
 		k, v, _ := strings.Cut(f, "=")
 		switch k {
@@ -465,9 +539,18 @@ func (s *State) parseHeader(line string) error {
 				return err
 			}
 			s.Lease = Lease{Holder: parts[0], Token: parts[1], Expires: t}
+		case "network":
+			p, err := netip.ParsePrefix(v)
+			if !v4 || err != nil {
+				return fmt.Errorf("bad network %q", v)
+			}
+			s.Network = p
 		default:
 			return fmt.Errorf("unknown header field %q", k)
 		}
+	}
+	if v4 && !s.Network.IsValid() {
+		return errors.New("no network")
 	}
 	return nil
 }
@@ -550,6 +633,9 @@ func (s *State) parseRecord(line string) error {
 				d.Lineage = append(d.Lineage, id(x))
 			}
 		}
+		if v, ok := opts["addr"]; ok && err == nil {
+			d.Addr, err = parseAddr(v)
+		}
 		if err == nil {
 			d.Created, err = parseStamp(opts["created"])
 		}
@@ -592,6 +678,33 @@ func (s *State) parseRecord(line string) error {
 			err = errors.New("req= without by=")
 		}
 		s.Revoked = append(s.Revoked, t)
+	case "reserved":
+		if len(pos) != 1 {
+			return errors.New("want reserved ID account=ID [addr=A] [host=H] since=T why=W")
+		}
+		r := &Reservation{ID: id(pos[0]), Account: id(opts["account"]), Host: opts["host"], Why: opts["why"]}
+		if v, ok := opts["addr"]; ok && err == nil {
+			r.Addr, err = parseAddr(v)
+		}
+		if err == nil {
+			r.Since, err = parseStamp(opts["since"])
+		}
+		s.Reserved = append(s.Reserved, r)
+	case "reclaimed":
+		if len(pos) != 1 {
+			return errors.New("want reclaimed ID addr=A|host=H by=HOLDER at=T")
+		}
+		r := &Reclamation{ID: id(pos[0]), Host: opts["host"], By: opts["by"]}
+		if v, ok := opts["addr"]; ok && err == nil {
+			r.Addr, err = parseAddr(v)
+		}
+		if err == nil && r.Addr.IsValid() == (r.Host != "") {
+			err = errors.New("want one of addr= and host=")
+		}
+		if err == nil {
+			r.At, err = parseStamp(opts["at"])
+		}
+		s.Reclaimed = append(s.Reclaimed, r)
 	default:
 		return fmt.Errorf("unknown record %q", kind)
 	}
@@ -671,6 +784,14 @@ func migrate(data []byte, now time.Time) (*State, error) {
 		return nil, fmt.Errorf("tokens: %w", err)
 	}
 	return s, nil
+}
+
+func parseAddr(v string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(v)
+	if err != nil || !a.Is4() {
+		return netip.Addr{}, fmt.Errorf("bad address %q", v)
+	}
+	return a, nil
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
