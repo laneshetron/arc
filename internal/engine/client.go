@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"sync/atomic"
 	"time"
 
 	"github.com/laneshetron/arc/internal/accounts"
@@ -334,14 +333,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 	// off, and nothing to it leaves the client, neither split nor raw.
 	// (An invalid announcement is neither: see checkServiceSubnet.)
 	var serviceNet, refusedNet netip.Prefix
-	// privateDNS says the active session's relay answers DNS at its
-	// service subnet's first host (FeaturePrivateDNS): the one raw IP
-	// the subnet takes, UDP to port 53 there.
-	var privateDNS bool
 	// tunnelResolver is the relay's private resolver in the session's
-	// tunnel network (FeatureTunnelDNS), which replaces the service
-	// subnet's: UDP to port 53 there goes as raw IP, and TCP to port 53
-	// there is split, the one TCP in the tunnel network that is.
+	// tunnel network (FeatureTunnelDNS): UDP to port 53 there goes as
+	// raw IP, and TCP to port 53 there is split, the one TCP in the
+	// tunnel network that is.
 	var tunnelResolver netip.Addr
 	// tunnelNet is the session's tunnel network. Its TCP is never split
 	// (but DNS to tunnelResolver): the relay connects no stream to
@@ -399,14 +394,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				}
 				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
 				tunnelNet = netip.PrefixFrom(addr, int(e.Config.Prefix4)).Masked()
-				if mask := testHookClientIgnores.Load(); mask != nil {
-					e.Config.Features &^= *mask // a client from before those features
-				}
 				tunnelResolver = netip.Addr{}
 				if e.Config.Features&wire.FeatureTunnelDNS != 0 {
 					tunnelResolver = wire.TunnelResolver(e.Config.IPv4, e.Config.Prefix4)
 				}
-				privateDNS = e.Config.Features&wire.FeaturePrivateDNS != 0 && !tunnelResolver.IsValid()
 				if serviceNet.IsValid() {
 					if refused, err := checkSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
 						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
@@ -524,7 +515,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						delete(flows, f)
 					}
 				}
-				serviceNet, refusedNet, privateDNS, tunnelResolver = netip.Prefix{}, netip.Prefix{}, false, netip.Addr{}
+				serviceNet, refusedNet, tunnelResolver = netip.Prefix{}, netip.Prefix{}, netip.Addr{}
 				uploadAt, upload, requestAt = time.Time{}, nil, time.Time{}
 				if errors.Is(e.Err, session.ErrAuthFailed) {
 					return e.Err
@@ -596,7 +587,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			for _, p := range pkts {
 				if dstIn(p, refusedNet) {
 					// Services are off: dropped, neither split nor raw.
-				} else if isResolverQuery(p, tunnelResolver) || (privateDNS && serviceNet.IsValid() && isResolverQuery(p, serviceNet.Addr().Next())) {
+				} else if isResolverQuery(p, tunnelResolver) {
 					c.SendIP(now, p) // the private resolver: UDP as raw IP
 				} else if dstIn(p, serviceNet) {
 					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
@@ -604,8 +595,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 					}
 				} else if isResolverTCP(p, tunnelResolver) {
 					// DNS over TCP to the private resolver: a stream, or
-					// nothing (it answers no raw TCP).
-					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
+					// nothing (it answers no raw TCP). FeatureTunnelDNS
+					// allows that stream even where the relay's streams
+					// are off.
+					if split != nil && c.ResolverStreamsSupported() && splitPacket(now, p, flows, always) {
 						split.Inject(p)
 					}
 				} else if split != nil && !dstIn(p, tunnelNet) && splitPacket(now, p, flows, wantSplit) {
@@ -912,10 +905,6 @@ var checkSubnet = checkServiceSubnet
 
 // always splits every new connection.
 func always(time.Time) bool { return true }
-
-// testHookClientIgnores, if set, holds feature bits the client ignores,
-// as a client from before them would.
-var testHookClientIgnores atomic.Pointer[uint64]
 
 // dstIn reports whether an IP packet from the TUN is for subnet (the
 // service subnet, say), by its destination alone: any protocol, any

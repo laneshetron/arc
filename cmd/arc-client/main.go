@@ -325,10 +325,8 @@ func run(args []string, console io.Writer) error {
 		// service names, and, where the relay has a resolver, every other
 		// name too: a full tunnel then uses it alone, unless -dns names
 		// another. Otherwise it serves the service zone alone (split DNS).
-		// A refused service subnet takes only a resolver in it away.
-		inSubnet := n.ResolverNet.IsValid() && n.ResolverNet == n.ServiceSubnet
 		private := n.Resolver
-		if (refused != nil && inSubnet) || !*serviceDNS {
+		if !*serviceDNS {
 			private = netip.Addr{}
 		}
 		if *fullTunnel && !trustedDNS.IsValid() && private.IsValid() && n.DNS.IsValid() && !n.DNS.IsUnspecified() {
@@ -336,9 +334,6 @@ func run(args []string, console io.Writer) error {
 		}
 		// The route a private resolver depends on, as routed now.
 		routed := n.ResolverNet
-		if refused != nil && inSubnet {
-			routed = netip.Prefix{}
-		}
 		zone := private.IsValid() && resolver != private
 		if *fullTunnel && *dnsMode == tun.DNSManager {
 			// A private resolver this session no longer uses (refused, or

@@ -110,9 +110,8 @@ type RelayConfig struct {
 	Diagnostics bool
 
 	// PrivateDNS advertises FeatureTunnelDNS to sessions whose
-	// Authorization names a Resolver, and FeaturePrivateDNS to sessions
-	// announced a service subnet: the caller answers their DNS at those
-	// addresses (IsResolver), UDP from PollIP and TCP as StreamOpened.
+	// Authorization names a Resolver: the caller answers their DNS there
+	// (IsResolver), UDP from PollIP and TCP as StreamOpened.
 	PrivateDNS bool
 }
 
@@ -796,9 +795,6 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	}
 	if !r.cfg.NoStreams && auth.ServiceSubnet.IsValid() {
 		result.Features |= wire.FeatureServices
-		if r.cfg.PrivateDNS {
-			result.Features |= wire.FeaturePrivateDNS
-		}
 		s.serviceNet = auth.ServiceSubnet
 	}
 	if r.cfg.PrivateDNS && auth.Resolver.IsValid() &&
@@ -806,9 +802,13 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 		result.Features |= wire.FeatureTunnelDNS
 		s.tunnelResolver = auth.Resolver
 	}
-	if !r.cfg.NoStreams || r.cfg.Diagnostics {
+	if !r.cfg.NoStreams || r.cfg.Diagnostics || s.tunnelResolver.IsValid() {
 		s.conn.streams.init(false)
 		s.conn.streams.connect, s.conn.streams.diagnostics = !r.cfg.NoStreams, r.cfg.Diagnostics
+		if s.tunnelResolver.IsValid() {
+			// DNS over TCP to the resolver, even with streams off.
+			s.conn.streams.resolver = netip.AddrPortFrom(s.tunnelResolver, 53)
+		}
 	}
 	s.result = result
 	s.state = StateActive
@@ -986,19 +986,11 @@ func (s *RelaySession) queueResult() {
 // fixed for its lifetime, or the zero prefix if none was.
 func (s *RelaySession) ServiceSubnet() netip.Prefix { return s.serviceNet }
 
-// IsResolver reports whether a is an address at which the private
+// IsResolver reports whether a is the address at which the private
 // resolver answers the session (service-publication.md §5.3): its tunnel
-// network's resolver, if it was given FeatureTunnelDNS, and the first
-// host of its service subnet, if it was given FeaturePrivateDNS (for
-// clients from before FeatureTunnelDNS, which do not know it).
+// network's resolver, if it was given FeatureTunnelDNS.
 func (s *RelaySession) IsResolver(a netip.Addr) bool {
-	if !a.IsValid() {
-		return false
-	}
-	if a == s.tunnelResolver {
-		return true
-	}
-	return s.result.Features&wire.FeaturePrivateDNS != 0 && s.serviceNet.IsValid() && a == s.serviceNet.Addr().Next()
+	return a.IsValid() && a == s.tunnelResolver
 }
 
 // Enrolled returns the device the session's enrollment credential

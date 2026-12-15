@@ -69,12 +69,9 @@ type Network struct {
 	// §5.3), if the relay offers one: it answers names under PrivateZone
 	// for this device, and others as the relay's resolver (DNS) would, if
 	// the relay has one. It is in the tunnel network
-	// (wire.FeatureTunnelDNS), or, from a relay without that, the first
-	// host of ServiceSubnet. The zero address if not offered.
+	// (wire.FeatureTunnelDNS). The zero address if not offered.
 	Resolver netip.Addr
-	// ResolverNet is the route Resolver depends on: the tunnel network,
-	// or ServiceSubnet. A refused service subnet takes only a resolver in
-	// it away.
+	// ResolverNet is the route Resolver depends on: the tunnel network.
 	ResolverNet netip.Prefix
 }
 
@@ -120,11 +117,8 @@ func Run(ctx context.Context, cfg Config, dev engine.PacketDevice) error {
 	ecfg.OnEstablished = func(r wire.AuthResult) error {
 		n := networkOf(r)
 		n.ServiceSubnet = guard.routed()
-		switch {
-		case r.Features&wire.FeatureTunnelDNS != 0:
+		if r.Features&wire.FeatureTunnelDNS != 0 {
 			n.Resolver, n.ResolverNet = wire.TunnelResolver(r.IPv4, r.Prefix4), n.Addr.Masked()
-		case n.ServiceSubnet.IsValid() && r.Features&wire.FeaturePrivateDNS != 0:
-			n.Resolver, n.ResolverNet = n.ServiceSubnet.Addr().Next(), n.ServiceSubnet
 		}
 		if cfg.OnNetwork == nil {
 			guard.settle(n.ServiceSubnet)

@@ -21,8 +21,8 @@ import (
 )
 
 // The private resolver (service-publication.md §5.3). A session given
-// FeaturePrivateDNS sends DNS to the first host of its service subnet,
-// over UDP as raw IP and over TCP as a stream. The relay answers names
+// FeatureTunnelDNS sends DNS to its tunnel network's last host
+// (wire.TunnelResolver), over UDP as raw IP and over TCP as a stream. The relay answers names
 // under wire.PrivateZone itself, for the session's device alone, and
 // forwards other names to its upstream resolver. The session is the
 // asker's identity: nothing in a query, nor its source address, says who

@@ -520,10 +520,14 @@ curl http://mailbox.ops.arc.internal/   # or its address, from services list
 ```
 
 The relay answers DNS at the tunnel network's last host (`10.77.255.254`
-in a /16, port 53, UDP and TCP; never leased), for each session alone,
-with or without a service subnet (older clients use the subnet's first
-host, `.1`, which it also answers)
-([spec/service-publication.md](spec/service-publication.md) §5.3). A
+in a /16, port 53, UDP and TCP), for each session alone, with or without
+a service subnet
+([spec/service-publication.md](spec/service-publication.md) §5.3). That
+address is never leased, even with `private-dns: false`, so the
+addresses clients may hold do not change with the setting. DNS over TCP
+works even with `split-tcp: off`: the resolver's port 53 is the one
+stream such a relay accepts, for answers too large for one UDP packet
+in the tunnel. A
 service is `NAME.ACCOUNT.arc.internal`, and resolves only for a device
 granted it; an unknown name and one the device may not use get the same
 empty answer. A device is `DEVICE.ACCOUNT.arc.internal` too (its name
@@ -541,10 +545,10 @@ The client routes `arc.internal` to the resolver through the host's
 resolver manager (systemd-resolved, or macOS's), in split and full
 tunnels alike, so browsers and other applications resolve service names
 with no configuration; `-service-dns=false` opts out. A full tunnel whose
-relay offers a resolver uses `.1` as its only one, since it answers every
+relay offers a resolver uses it as its only one, since it answers every
 name. On Linux, a full tunnel with `-dns` cannot also route the zone (a
 link has one resolver list), so services are reached by address there.
-The resolver stays installed only while the service subnet is routed:
+The resolver stays installed only while the tunnel network is routed:
 it is withdrawn when the relay stops offering one, and a client that
 cannot remove a stale one stops rather than run with it. The macOS
 resolver has not yet been validated on a real host.

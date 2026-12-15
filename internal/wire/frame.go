@@ -178,18 +178,13 @@ const (
 	// services there (service-publication.md §5.1). Set only with
 	// FeatureStreams.
 	FeatureServices uint64 = 1 << 6
-	// FeaturePrivateDNS: the relay answers DNS, over UDP and TCP port 53,
-	// at the first host of the service subnet it announced: names under
-	// PrivateZone for the session's device, others forwarded to its
-	// upstream resolver (service-publication.md §5.3). Set only with
-	// FeatureServices.
-	FeaturePrivateDNS uint64 = 1 << 7
+	// 1 << 7 is retired (an unreleased resolver in the service subnet):
+	// never sent, ignored, never reassigned.
 	// FeatureTunnelDNS: the relay answers DNS, over UDP and TCP port 53,
 	// at TunnelResolver of the session's tunnel network: names under
 	// PrivateZone for the session's account, others forwarded to its
 	// upstream resolver. It needs no service subnet; DNS over TCP needs
-	// FeatureStreams. A client given both this and FeaturePrivateDNS uses
-	// this one.
+	// FeatureStreams.
 	FeatureTunnelDNS uint64 = 1 << 8
 )
 

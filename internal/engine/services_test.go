@@ -401,9 +401,6 @@ type rigOptions struct {
 	// relayCtx, if set, runs the relay (else the rig's context), so a
 	// test can stop it alone; the rig's relayDone closes once it returns.
 	relayCtx context.Context
-	// legacyDNS runs the client as from before FeatureTunnelDNS: it uses
-	// the service subnet's resolver.
-	legacyDNS bool
 	// noSubnet leaves the account without a service subnet.
 	noSubnet bool
 }
@@ -475,7 +472,6 @@ type serviceRig struct {
 	clientTUN, relayTUN *memTUN
 	// relayDone is closed once RunRelay has returned.
 	relayDone chan struct{}
-	legacyDNS bool // rigOptions.legacyDNS
 }
 
 // syncBuffer is a goroutine-safe log sink.
@@ -539,7 +535,7 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	relayTUN := newMemTUN()
 	t.Cleanup(relayTUN.Close)
 	rc := o.relay
-	rc.Session = session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}}
+	rc.Session.Static, rc.Session.ResetSecret = relayKey, [32]byte{1}
 	rc.Conn, rc.TUN, rc.Gateway = relayConn, relayTUN, rig.gw
 	rc.Logger = slog.New(slog.NewTextHandler(rig.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	if o.held != nil {
@@ -554,12 +550,6 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	relayCtx := ctx
 	if o.relayCtx != nil {
 		relayCtx = o.relayCtx
-	}
-	if o.legacyDNS {
-		mask := wire.FeatureTunnelDNS
-		testHookClientIgnores.Store(&mask)
-		t.Cleanup(func() { testHookClientIgnores.Store(nil) })
-		rig.legacyDNS = true
 	}
 	go func() { RunRelay(relayCtx, rc); close(rig.relayDone) }()
 	clientConn, _ := udp.Listen(loop, udp.Options{})
