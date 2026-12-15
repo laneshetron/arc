@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/bufpool"
 	"github.com/laneshetron/arc/internal/diag"
 	"github.com/laneshetron/arc/internal/session"
@@ -63,11 +62,6 @@ func InviteRequest(id [8]byte, answer func(session.InviteAnswer) error) *Request
 	}
 }
 
-// ErrServiceSubnetRefused, wrapped in OnEstablished's error, says the
-// host applied the network but did not route the session's service
-// subnet (see OnEstablished).
-var ErrServiceSubnetRefused = errors.New("the service subnet was not routed")
-
 // ClientConfig configures a client engine.
 type ClientConfig struct {
 	Session  session.ClientConfig
@@ -78,10 +72,6 @@ type ClientConfig struct {
 	// OnEstablished configures the local network (address, MTU, routes)
 	// each time a session becomes active. A reconnect may lease a
 	// different address.
-	//
-	// An error wrapping ErrServiceSubnetRefused is not a failure: the
-	// network is applied but the service subnet was not routed, so the
-	// session runs without services, as if OnServiceSubnet had refused it.
 	OnEstablished func(wire.AuthResult) error
 	// OnEnrolled, if set, is called with the relay's ENROLLED, after
 	// OnEstablished, for a session that enrolled with an invite. An
@@ -107,19 +97,6 @@ type ClientConfig struct {
 	// locally and carries as streams (spec §11.3), if the relay supports
 	// them.
 	SplitTCP SplitMode
-	// OnServiceSubnet, if set, is called each time a session becomes
-	// active, before OnEstablished, with the service subnet the relay
-	// announced for the session (service-publication.md §5.1) once it
-	// passed the engine's own checks (checkServiceSubnet), or the zero
-	// prefix if there is none. An error refuses the subnet: the session
-	// then runs without services, and OnServiceSubnet is called again
-	// with the zero prefix, as it is when OnEstablished refuses the
-	// subnet (ErrServiceSubnetRefused). While a session has a subnet, every
-	// new TCP connection to it is split, whatever SplitTCP says, and
-	// nothing else to it leaves the client: packets that cannot be split
-	// (not TCP, a fragment, not part of a split connection) are dropped,
-	// never sent as raw IP.
-	OnServiceSubnet func(netip.Prefix) error
 
 	// Diagnostics, if set, is uploaded to the relay's operator (spec
 	// §11.4) when the relay accepts diagnostics: DiagnosticsDelay after
@@ -326,17 +303,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 		snapshots = t.C
 	}
 
-	// serviceNet is the active session's service subnet, if it has one
-	// and every part of the client accepted it. refusedNet is the subnet
-	// the relay announced for the session when the host, the carriers or
-	// a conflict with the client's configuration refused it: services are
-	// off, and nothing to it leaves the client, neither split nor raw.
-	// (An invalid announcement is neither: see checkServiceSubnet.)
-	var serviceNet, refusedNet netip.Prefix
 	// tunnelResolver is the relay's private resolver in the session's
-	// tunnel network (FeatureTunnelDNS): UDP to port 53 there goes as
-	// raw IP, and TCP to port 53 there is split, the one TCP in the
-	// tunnel network that is.
+	// tunnel network (FeatureTunnelDNS): UDP to port 53 there goes as raw
+	// IP, and TCP to port 53 there is split, the one TCP in the tunnel
+	// network that is, whatever SplitTCP says.
 	var tunnelResolver netip.Addr
 	// tunnelNet is the session's tunnel network. Its TCP is never split
 	// (but DNS to tunnelResolver): the relay connects no stream to
@@ -360,9 +330,9 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			split.Close()
 		}
 	}()
-	// wantSplit selects ordinary connections (outside the service
-	// subnet) by SplitTCP alone: the stack may run for services with
-	// SplitTCP off, and then splits nothing else.
+	// wantSplit selects ordinary connections by SplitTCP alone: the
+	// stack may run for the resolver with SplitTCP off, and then splits
+	// nothing else.
 	wantSplit := func(now time.Time) bool {
 		if split == nil || !c.StreamsSupported() {
 			return false
@@ -392,62 +362,15 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				if cfg.Diagnostics != nil && c.DiagnosticsSupported() {
 					uploadAt = time.Now().Add(cfg.DiagnosticsDelay)
 				}
-				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
 				tunnelNet = netip.PrefixFrom(addr, int(e.Config.Prefix4)).Masked()
 				tunnelResolver = netip.Addr{}
 				if e.Config.Features&wire.FeatureTunnelDNS != 0 {
 					tunnelResolver = wire.TunnelResolver(e.Config.IPv4, e.Config.Prefix4)
 				}
-				if serviceNet.IsValid() {
-					if refused, err := checkSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
-						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
-						if refused {
-							refusedNet = serviceNet
-						}
-						serviceNet = netip.Prefix{}
-					}
-				}
-				// The subnet is in force only once every part of the client
-				// has taken it: OnServiceSubnet (the carriers' exclusions),
-				// then OnEstablished (the host's route). A refusal by either
-				// withdraws it from all of them, and this loop splits
-				// nothing for it.
-				refuse := func(reason error) error {
-					log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", reason)
-					serviceNet, refusedNet = netip.Prefix{}, serviceNet
-					if cfg.OnServiceSubnet != nil {
-						return cfg.OnServiceSubnet(serviceNet)
-					}
-					return nil
-				}
-				if cfg.OnServiceSubnet != nil {
-					if err := cfg.OnServiceSubnet(serviceNet); err != nil {
-						if err := refuse(err); err != nil {
-							c.Close(time.Now())
-							return err
-						}
-					}
-				}
 				if cfg.OnEstablished != nil {
-					if err := cfg.OnEstablished(e.Config); errors.Is(err, ErrServiceSubnetRefused) && serviceNet.IsValid() {
-						if err := refuse(err); err != nil {
-							c.Close(time.Now())
-							return err
-						}
-					} else if err != nil {
+					if err := cfg.OnEstablished(e.Config); err != nil {
 						c.Close(time.Now())
 						return err
-					}
-				}
-				if serviceNet.IsValid() {
-					log.Info("service subnet", "service_subnet", serviceNet)
-				}
-				// A flow left from an earlier session (an ordinary one, to
-				// an address now in this session's service space) is not
-				// carried into it.
-				for f := range flows {
-					if serviceNet.Contains(f.Dst.Addr()) || refusedNet.Contains(f.Dst.Addr()) {
-						delete(flows, f)
 					}
 				}
 				if cfg.Request != nil && !requestDone {
@@ -455,7 +378,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						return err
 					}
 				}
-				if (cfg.SplitTCP != SplitOff || serviceNet.IsValid() || tunnelResolver.IsValid()) && split == nil {
+				if (cfg.SplitTCP != SplitOff || tunnelResolver.IsValid()) && split == nil {
 					if split, err = splittcp.New(uint32(e.Config.TunMTU)); err != nil {
 						return err
 					}
@@ -508,14 +431,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				for _, b := range bridges {
 					b.finish(true) // the session's streams are gone
 				}
-				// The next session is announced its subnet afresh: no
-				// flow to this one's carries over.
-				for f := range flows {
-					if serviceNet.Contains(f.Dst.Addr()) {
-						delete(flows, f)
-					}
-				}
-				serviceNet, refusedNet, tunnelResolver = netip.Prefix{}, netip.Prefix{}, netip.Addr{}
+				tunnelResolver = netip.Addr{}
 				uploadAt, upload, requestAt = time.Time{}, nil, time.Time{}
 				if errors.Is(e.Err, session.ErrAuthFailed) {
 					return e.Err
@@ -585,14 +501,8 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 		case pkts := <-tunCh:
 			now := time.Now()
 			for _, p := range pkts {
-				if dstIn(p, refusedNet) {
-					// Services are off: dropped, neither split nor raw.
-				} else if isResolverQuery(p, tunnelResolver) {
+				if isResolverQuery(p, tunnelResolver) {
 					c.SendIP(now, p) // the private resolver: UDP as raw IP
-				} else if dstIn(p, serviceNet) {
-					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
-						split.Inject(p)
-					}
 				} else if isResolverTCP(p, tunnelResolver) {
 					// DNS over TCP to the private resolver: a stream, or
 					// nothing (it answers no raw TCP). FeatureTunnelDNS
@@ -622,10 +532,6 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			}
 		case conn := <-accepts:
 			now := time.Now()
-			if refusedNet.Contains(conn.Dst.Addr()) {
-				conn.Abort() // accepted for an earlier session; services are off now
-				break
-			}
 			id, err := c.OpenStream(now, conn.Dst)
 			if err != nil {
 				conn.Abort()
@@ -873,41 +779,11 @@ func splitOrdinary(mode SplitMode, primaryLoss float64) bool {
 	return false
 }
 
-// checkServiceSubnet checks the service subnet a relay announced before
-// the client routes it into the tunnel: wholly private (RFC 1918 or
-// CGNAT space), apart from the session's tunnel network, and not holding
-// the relay's address, which would route the session through itself.
-//
-// A subnet that is valid as an announcement but conflicts with the
-// client's own configuration (it holds the relay's address) is refused
-// space (refused true): services are off, and traffic to it is dropped,
-// as when the host refuses its route. One that is no valid announcement
-// (not private, or overlapping the tunnel network, where dropping would
-// cut the tunnel itself) is not: its traffic stays ordinary, and the
-// relay's own denial applies.
-func checkServiceSubnet(p netip.Prefix, r wire.AuthResult, relay netip.Addr) (refused bool, err error) {
-	network := netip.PrefixFrom(netip.AddrFrom4(r.IPv4), int(r.Prefix4)).Masked()
-	switch {
-	case !p.Addr().Is4() || p != p.Masked():
-		return false, fmt.Errorf("%v is not an IPv4 prefix without host bits", p)
-	case accounts.PrivateServiceSubnet(p) != nil:
-		return false, accounts.PrivateServiceSubnet(p)
-	case p.Overlaps(network):
-		return false, fmt.Errorf("%v overlaps the tunnel network %v", p, network)
-	case p.Contains(relay.Unmap()):
-		return true, fmt.Errorf("%v contains the relay's address %v", p, relay)
-	}
-	return false, nil
-}
-
-// checkSubnet is checkServiceSubnet; tests replace it.
-var checkSubnet = checkServiceSubnet
-
 // always splits every new connection.
 func always(time.Time) bool { return true }
 
 // dstIn reports whether an IP packet from the TUN is for subnet (the
-// service subnet, say), by its destination alone: any protocol, any
+// tunnel network, say), by its destination alone: any protocol, any
 // fragment.
 func dstIn(p []byte, subnet netip.Prefix) bool {
 	return subnet.IsValid() && len(p) >= 20 && p[0]>>4 == 4 && subnet.Contains(netip.AddrFrom4([4]byte(p[16:20])))

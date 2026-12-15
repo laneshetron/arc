@@ -73,64 +73,6 @@ func (d *Device) AddRoute(prefix netip.Prefix) error {
 	return d.route("add", "-inet", "-net", prefix.Masked().String(), "-interface", d.name)
 }
 
-// routeTable returns the host's IPv4 routes as netstat lists them. Tests
-// replace it.
-var routeTable = func() ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "netstat", "-rn", "-f", "inet").Output()
-	if err != nil {
-		return nil, fmt.Errorf("netstat -rn -f inet: %w", err)
-	}
-	return out, nil
-}
-
-// SetServiceRoute routes the relay's service subnet through the
-// interface in place of the one routed before, or routes none for the
-// zero prefix. Unlike AddRoute it never replaces or shadows a route of
-// the host's: a prefix overlapping a non-default route through another
-// interface (one covering it, inside it or equal to it, such as a LAN or
-// another VPN) is refused, and left unrouted. The previous subnet's
-// route stays recorded until it is gone, so a failed removal is retried
-// on the next call.
-func (d *Device) SetServiceRoute(p netip.Prefix) error {
-	if p == d.service {
-		return nil
-	}
-	if d.service.IsValid() {
-		err := command("", "route", "-n", "delete", "-inet", "-net", d.service.String(), "-interface", d.name)
-		if err != nil && !strings.Contains(err.Error(), "not in table") {
-			return fmt.Errorf("removing the service subnet route %v: %w", d.service, err)
-		}
-		d.service = netip.Prefix{}
-	}
-	if !p.IsValid() {
-		return nil
-	}
-	if !p.Addr().Is4() {
-		return errors.New("tun: only IPv4 routes are supported")
-	}
-	out, err := routeTable()
-	if err != nil {
-		return err
-	}
-	routes, err := parseNetstatRoutes(out)
-	if err != nil {
-		return fmt.Errorf("not routing the service subnet %v: the routing table is unreadable: %w", p, err)
-	}
-	if r, ok := overlappingRoute(routes, p, d.name); ok {
-		return fmt.Errorf("the service subnet %v overlaps the route to %v via %s", p, r.Dst, r.Iface)
-	}
-	if err := command("", "route", "-n", "add", "-inet", "-net", p.Masked().String(), "-interface", d.name); err != nil {
-		if strings.Contains(err.Error(), "File exists") {
-			return fmt.Errorf("the service subnet %v is already routed; not replacing that route", p)
-		}
-		return err
-	}
-	d.service = p
-	return nil
-}
-
 // route runs route(8); an add that finds the prefix already routed
 // changes that route instead.
 func (d *Device) route(op string, args ...string) error {

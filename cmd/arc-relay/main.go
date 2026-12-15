@@ -92,8 +92,6 @@ func main() {
 		err = checkConfig(os.Args[2:])
 	case "accounts":
 		err = accountsCmd(os.Args[2:])
-	case "services":
-		err = servicesCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -104,7 +102,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [-config FILE] | check-config [-config FILE] | accounts [flags] COMMAND | services [flags] COMMAND")
+	fmt.Fprintln(os.Stderr, "usage: arc-relay genkey | pubkey | gencert [flags] | run [-config FILE] | check-config [-config FILE] | accounts [flags] COMMAND")
 	os.Exit(2)
 }
 
@@ -211,9 +209,6 @@ flags:`)
 	defer stopProfiles()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if cfg.Services.DNS != nil && cfg.PrivateDNS == nil {
-		log.Warn("services.dns is deprecated: set private-dns instead", "config", configFile)
-	}
 	listenAddr, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil {
 		return err
@@ -291,37 +286,13 @@ flags:`)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if writer != nil {
-		// The service subnet stays apart from the tunnel network, the
-		// host's addresses and denied networks (service-publication.md
-		// §3.3).
-		avoid := gw.ServiceAvoid()
-		ctl := accounts.Control{Dir: cfg.Accounts.Control, RelayKey: static.Public, Avoid: avoid}
+		ctl := accounts.Control{Dir: cfg.Accounts.Control, RelayKey: static.Public}
 		unlock, err := ctl.Lock()
 		if err != nil {
 			return fmt.Errorf("accounts.control %s: %w", cfg.Accounts.Control, err)
 		}
 		defer unlock()
-		var servicesErr string
-		writer.OnState = func(st *accounts.State) {
-			gw.Apply(st)
-			// A subnet set while this relay was not running was not
-			// checked against its networks: the gateway then admits no
-			// service connection until it or they change.
-			msg := ""
-			if st.ServiceNet.Prefix.IsValid() {
-				if err := gw.ServiceStatus(); err != nil {
-					msg = err.Error()
-				}
-			}
-			if msg != servicesErr {
-				if msg != "" {
-					log.Error("accounts: services disabled", "err", msg)
-				} else if servicesErr != "" {
-					log.Info("accounts: services enabled")
-				}
-				servicesErr = msg
-			}
-		}
+		writer.OnState = gw.Apply
 		writer.OnLost = gw.Suspend
 		writer.TokenFile = ctl.TokenFile()
 		done := make(chan struct{})
@@ -400,10 +371,7 @@ flags:`)
 			HandshakesPerSecond: cfg.Limits.HandshakesPerSecond, HandshakesPerSource: cfg.Limits.HandshakesPerSource,
 		},
 		Conn: conn, Streams: streams, TUN: dev, Gateway: gw, Logger: log, StatusInterval: cfg.StatusInterval,
-		Attempts: attempts, ServicesOnly: cfg.SplitTCP == "services-only",
-		MaxServiceStreams: cfg.Services.MaxStreamsPerSession, MaxServiceConns: cfg.Services.MaxConnsPerService,
-		MaxServiceTotal: cfg.Services.MaxConns,
-		PrivateDNS:      cfg.privateDNS() && cfg.Accounts.Store != "",
+		Attempts: attempts, PrivateDNS: cfg.privateDNS() && cfg.Accounts.Store != "",
 	}
 	if gwCfg.DNS.IsValid() {
 		rcfg.DNSUpstream = netip.AddrPortFrom(gwCfg.DNS, 53)

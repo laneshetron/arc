@@ -38,7 +38,7 @@ func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
 	}
 	if err := command(dnsScript(d.name, d.addr.Addr(), addr), "scutil"); err != nil {
 		// Whatever the service held is removed, not restored: it may be
-		// an earlier service subnet's resolver.
+		// an earlier tunnel network's private resolver.
 		err = fmt.Errorf("tun: configure DNS: %w", err)
 		if rerr := cleanup(); rerr != nil {
 			d.dns.cleanup = cleanup
@@ -95,7 +95,7 @@ func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, erro
 	}
 	if err := command(zoneScript(zone, addr), "scutil"); err != nil {
 		// Whatever the key held is removed, not kept: an earlier
-		// resolver is an earlier service subnet's.
+		// resolver is an earlier tunnel network's.
 		err = fmt.Errorf("tun: configure the %s zone: %w", zone, err)
 		if rerr := cleanup(); rerr != nil {
 			d.zone.cleanup = cleanup

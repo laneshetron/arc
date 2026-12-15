@@ -789,3 +789,13 @@ func TestInviteTemplate(t *testing.T) {
 		}
 	}
 }
+
+// TestLaterFormatRefused: a file of a later format version is refused,
+// never read as a tokens file.
+func TestLaterFormatRefused(t *testing.T) {
+	for _, v := range []string{"3", "4"} {
+		if _, err := Parse([]byte("# arc-accounts "+v+" generation=1 lease=-\n"), t0); err == nil {
+			t.Errorf("parsed a version-%s file", v)
+		}
+	}
+}

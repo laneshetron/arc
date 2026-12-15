@@ -34,15 +34,10 @@ type Authorizer func(credential, clientStatic []byte, prior *wire.AuthResult) (A
 type Authorization struct {
 	Result   wire.AuthResult
 	Enrolled *wire.Enrolled
-	// ServiceSubnet, if valid, is the relay's service subnet, announced
-	// with SERVICE_SUBNET when the session can open streams
-	// (service-publication.md §5.1). It is fixed for the session's
-	// lifetime: a refresh does not change it.
-	ServiceSubnet netip.Prefix
 	// Resolver, if valid, is the private resolver's address in the
 	// session's tunnel network (wire.TunnelResolver), offered with
 	// FeatureTunnelDNS when the relay runs one. Fixed for the session's
-	// lifetime, like ServiceSubnet.
+	// lifetime: a refresh does not change it.
 	Resolver netip.Addr
 }
 
@@ -227,7 +222,6 @@ type RelaySession struct {
 	credential   []byte
 	result       wire.AuthResult
 	enrolled     *wire.Enrolled // what ENROLLED said, for a duplicate AUTH
-	serviceNet   netip.Prefix   // what SERVICE_SUBNET said, if sent
 	// tunnelResolver is the resolver's address in the tunnel network,
 	// if the session was given FeatureTunnelDNS.
 	tunnelResolver netip.Addr
@@ -777,7 +771,7 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	}
 	s.credential = bytes.Clone(credential)
 	if s.state == StateActive {
-		s.queueResult() // refresh: the lease and service subnet are unchanged
+		s.queueResult() // refresh: the lease and resolver are unchanged
 		return true
 	}
 	s.enrolled = auth.Enrolled
@@ -792,10 +786,6 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	}
 	if r.cfg.Diagnostics {
 		result.Features |= wire.FeatureDiagnostics
-	}
-	if !r.cfg.NoStreams && auth.ServiceSubnet.IsValid() {
-		result.Features |= wire.FeatureServices
-		s.serviceNet = auth.ServiceSubnet
 	}
 	if r.cfg.PrivateDNS && auth.Resolver.IsValid() &&
 		auth.Resolver == wire.TunnelResolver(result.IPv4, result.Prefix4) {
@@ -969,25 +959,17 @@ func (s *RelaySession) onRevokeRequest(f wire.RevokeRequest) {
 }
 
 // queueResult queues the session's answer to AUTH: AUTH_RESULT, then
-// ENROLLED and SERVICE_SUBNET if the session has them. The frames may
-// arrive apart, and in any order; the client waits for SERVICE_SUBNET
-// when AUTH_RESULT advertises FeatureServices.
+// ENROLLED if the session has it. The frames may arrive apart, and in
+// any order.
 func (s *RelaySession) queueResult() {
 	s.conn.queue(s.result)
 	if s.enrolled != nil {
 		s.conn.queue(*s.enrolled)
 	}
-	if s.serviceNet.IsValid() {
-		s.conn.queue(wire.ServiceSubnet{Prefix: s.serviceNet})
-	}
 }
 
-// ServiceSubnet returns the service subnet the session was announced,
-// fixed for its lifetime, or the zero prefix if none was.
-func (s *RelaySession) ServiceSubnet() netip.Prefix { return s.serviceNet }
-
 // IsResolver reports whether a is the address at which the private
-// resolver answers the session (service-publication.md §5.3): its tunnel
+// resolver answers the session (private-dns.md): its tunnel
 // network's resolver, if it was given FeatureTunnelDNS.
 func (s *RelaySession) IsResolver(a netip.Addr) bool {
 	return a.IsValid() && a == s.tunnelResolver

@@ -164,21 +164,15 @@ func (e *emitter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// serviceSubnetRefused is arc.h's ARC_SERVICE_SUBNET_REFUSED.
-const serviceSubnetRefused = 2
-
 type networkEvent struct {
 	Event   string `json:"event"`
 	Address string `json:"address"`
 	Prefix  int    `json:"prefix"`
 	MTU     int    `json:"mtu"`
 	DNS     string `json:"dns"`
-	// ServiceSubnet, if set, is to be routed through the tunnel too
-	// (service-publication.md §5.1).
-	ServiceSubnet string `json:"service_subnet,omitempty"`
 	// PrivateResolver, if set, answers names under PrivateZone, and with
-	// DNS set every other name too (service-publication.md §5.3): in the
-	// tunnel network, or from an older relay in ServiceSubnet.
+	// DNS set every other name too (private-dns.md): in the
+	// tunnel network.
 	PrivateResolver string `json:"private_resolver,omitempty"`
 	PrivateZone     string `json:"private_zone,omitempty"`
 }
@@ -272,16 +266,10 @@ func (t *tunnel) run(ctx context.Context, cfg config, cc client.Config, level sl
 		if !n.DNS.IsUnspecified() {
 			ev.DNS = n.DNS.String()
 		}
-		if n.ServiceSubnet.IsValid() {
-			ev.ServiceSubnet = n.ServiceSubnet.String()
-		}
 		if n.Resolver.IsValid() {
 			ev.PrivateResolver, ev.PrivateZone = n.Resolver.String(), client.PrivateZone
 		}
-		switch rc := events.emitJSON(ev); {
-		case rc == serviceSubnetRefused && ev.ServiceSubnet != "":
-			return fmt.Errorf("%w by the app", client.ErrServiceSubnetRefused)
-		case rc != 0:
+		if rc := events.emitJSON(ev); rc != 0 {
 			return fmt.Errorf("the app failed to apply the network settings (code %d)", rc)
 		}
 		return nil

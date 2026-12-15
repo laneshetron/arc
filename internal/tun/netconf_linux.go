@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -47,60 +46,6 @@ func (d *Device) AddRoute(prefix netip.Prefix) error {
 		return err
 	}
 	return netlink.RouteReplace(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: prefixNet(prefix)})
-}
-
-// SetServiceRoute routes the relay's service subnet through the
-// interface in place of the one routed before, or routes none for the
-// zero prefix. Unlike AddRoute it never replaces a route of the host's:
-// a prefix overlapping a route through another interface, such as a LAN
-// or another VPN, is refused, and the subnet left unrouted.
-func (d *Device) SetServiceRoute(p netip.Prefix) error {
-	if p == d.service {
-		return nil
-	}
-	link, err := netlink.LinkByName(d.name)
-	if err != nil {
-		return err
-	}
-	if d.service.IsValid() {
-		err := netlink.RouteDel(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: prefixNet(d.service)})
-		if err != nil && !errors.Is(err, unix.ESRCH) {
-			return fmt.Errorf("removing the service subnet route %v: %w", d.service, err)
-		}
-		d.service = netip.Prefix{}
-	}
-	if !p.IsValid() {
-		return nil
-	}
-	if !p.Addr().Is4() {
-		return errors.New("tun: only IPv4 routes are supported")
-	}
-	routes, err := netlink.RouteList(nil, unix.AF_INET)
-	if err != nil {
-		return err
-	}
-	for _, r := range routes {
-		if r.Dst == nil || r.LinkIndex == link.Attrs().Index {
-			continue // the default route, or ours
-		}
-		ones, _ := r.Dst.Mask.Size()
-		dst, ok := netip.AddrFromSlice(r.Dst.IP.To4())
-		if !ok || ones == 0 {
-			continue
-		}
-		if q := netip.PrefixFrom(dst, ones); q.Overlaps(p) {
-			name := strconv.Itoa(r.LinkIndex)
-			if l, err := netlink.LinkByIndex(r.LinkIndex); err == nil {
-				name = l.Attrs().Name
-			}
-			return fmt.Errorf("the service subnet %v overlaps the route to %v via %s", p, q, name)
-		}
-	}
-	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: prefixNet(p)}); err != nil {
-		return fmt.Errorf("service subnet route %v: %w", p, err)
-	}
-	d.service = p
-	return nil
 }
 
 // FullTunnel sends all traffic through the interface except packets

@@ -4,3 +4,6 @@ __pycache__/
 .venv/
 /dist/
 /bin/
+/arc-client
+/arc-relay
+/libarc

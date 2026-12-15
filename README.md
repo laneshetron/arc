@@ -152,8 +152,8 @@ connection attempt until one succeeds. Restart the client to refresh endpoints a
 the operator changes the relay's DNS records. Managed DNS reconnects with
 the same resolver are no-ops; resolver changes update the link in place
 and restore the previous resolver on failure. `-dns` and `-dns-mode` are
-rejected in split-tunnel mode; configure that mode's DNS externally (service
-names under `arc.internal` are routed to the relay either way: see Services).
+rejected in split-tunnel mode; configure that mode's DNS externally (device
+names under `arc.internal` are routed to the relay either way: see Device names).
 
 These bounds do not replace operator firewall policy. Static bearer tokens
 still require operator rotation/restart for revocation; this pre-alpha does
@@ -193,7 +193,7 @@ status-interval: 0s               # log each session's paths at this interval (o
 offload: true                     # UDP GSO/GRO
 redundancy: true                  # honor clients' requests to duplicate downlink traffic
 fec: true                         # forward error correction for clients' traffic
-split-tcp: all                    # clients' TCP streams: all, services-only or off
+split-tcp: all                    # clients' TCP streams: all or off
 accounts:
   store: ""                       # s3://BUCKET/KEY or file:PATH (off: tokens-file)
   control: /run/arc-relay         # control socket and writer lock directory
@@ -217,10 +217,6 @@ limits:
   pending-handshakes: 4096        # pending Noise handshakes
   handshakes-per-second: 256      # global Noise handshake work rate and burst
   handshakes-per-source: 8        # per-source-IP Noise handshake work rate and burst
-services:
-  max-streams-per-session: 128    # of a session's 256 streams
-  max-conns-per-service: 1024     # across the relay
-  max-conns: 4096                 # all services and sessions
 ```
 
 A typical file sets only what differs:
@@ -237,9 +233,9 @@ accounts:
   store: s3://example-bucket/arc/accounts
 ```
 
-`arc-relay accounts` and `arc-relay services` read the same file for
-`accounts.control` and `accounts.store` (their `-control` and `-store`),
-so they find the relay without repeating them. The two name one
+`arc-relay accounts` reads the same file for
+`accounts.control` and `accounts.store` (its `-control` and `-store`),
+so it finds the relay without repeating them. The two name one
 deployment, so the file supplies them only together: a `-store` or
 `-control` that differs from the file's needs the other flag too, and a
 command never reaches one relay's control socket with another's store.
@@ -255,8 +251,8 @@ dropping the leading `-` and nesting the grouped ones:
 arc-relay run -listen 0.0.0.0:4433 -key-file /etc/arc/relay.key \
   -tls-listen 0.0.0.0:443 -tls-cert /etc/arc/relay.crt -tls-camouflage \
   -accounts-store s3://bucket/arc -accounts-control /run/arc-relay \
-  -max-sessions 2048 -max-service-total 8192 \
-  -deny 172.31.0.0/16 -deny 10.0.0.0/8 -no-fec -split-tcp-services-only
+  -max-sessions 2048 \
+  -deny 172.31.0.0/16 -deny 10.0.0.0/8 -no-fec -no-split-tcp
 # after
 arc-relay run -config /etc/arc/relay.yaml
 ```
@@ -266,7 +262,7 @@ listen: 0.0.0.0:4433
 key-file: /etc/arc/relay.key
 deny: [172.31.0.0/16, 10.0.0.0/8]   # was repeated -deny
 fec: false                          # was -no-fec
-split-tcp: services-only            # was -split-tcp-services-only
+split-tcp: off                      # was -no-split-tcp
 tls:
   listen: 0.0.0.0:443               # was -tls-listen, and so on for -tls-*
   cert: /etc/arc/relay.crt
@@ -276,8 +272,6 @@ accounts:
   control: /run/arc-relay
 limits:
   sessions: 2048                    # was -max-sessions
-services:
-  max-conns: 8192                   # was -max-service-total
 ```
 
 The renamed settings:
@@ -285,13 +279,12 @@ The renamed settings:
 | Flag | Key |
 |---|---|
 | `-no-offload`, `-no-redundancy`, `-no-fec` | `offload: false`, `redundancy: false`, `fec: false` |
-| `-no-split-tcp`, `-split-tcp-services-only` | `split-tcp: off`, `split-tcp: services-only` |
+| `-no-split-tcp` | `split-tcp: off` |
 | `-invite-key-file` | `accounts.invite-key-file` |
 | `-tls-*`, `-front-*`, `-accounts-*` | the rest of the name under `tls`, `front`, `accounts` |
 | `-status` | `status-interval` |
 | `-max-sessions`, `-max-pending` | `limits.sessions`, `limits.pending-handshakes` |
 | `-handshakes-per-second`, `-handshakes-per-source` | `limits.handshakes-per-second`, `limits.handshakes-per-source` |
-| `-max-service-streams`, `-max-service-conns`, `-max-service-total` | `services.max-streams-per-session`, `services.max-conns-per-service`, `services.max-conns` |
 | `-max-tls-conns`, `-max-tls-handshakes`, `-max-tls-conns-per-source` | `tls.max-conns`, `tls.max-handshakes`, `tls.max-conns-per-source` |
 
 The other flags (`-listen`, `-network`, `-dns`, `-deny`, `-tokens-file`,
@@ -487,99 +480,39 @@ arc-relay accounts revoke -descendants alexei/laptop
 Operator revocations are final, and `rotate` makes earlier revocations by
 devices final too.
 
-### Services
+### Device names
 
-A relay keeps a registry of named services: each a stable virtual
-address and TCP port in a service subnet, provided by an upstream on the
-relay or by a key-bound device, and reachable only by the devices and
-accounts it is granted to
-([spec/service-publication.md](spec/service-publication.md)). The
-registry lives in the accounts store, so it needs `accounts.store`.
-Clients reach relay-provided services by address: the relay announces
-its service subnet to each session, and the client routes it through the
-tunnel and carries its TCP connections there as streams to the relay,
-which admits each one against the registry and connects it to the
-service's upstream. The subnet must be private (10/8, 172.16/12,
-192.168/16 or 100.64/10); changing it reconnects the relay's sessions. Raw IP to the subnet goes
-nowhere, but for DNS to its resolver. Device-provided services are not reachable yet.
-
-```sh
-arc-relay services subnet 10.78.0.0/16        # once; .1 is kept for the resolver
-arc-relay services add ops/mailbox -port 443 -provider relay -upstream unix:/run/mailbox.sock
-arc-relay services add alexei/ssh -port 22 -provider alexei/desktop   # the device maps label "ssh"
-arc-relay services grant alexei/ssh ops/laptop -ttl 72h   # a key-bound device
-arc-relay services grant ops/mailbox alexei               # every key-bound device of an account
-arc-relay services list
-```
-
-```sh
-# Client: nothing to configure. The announced subnet is routed and its TCP
-# is always split, even with -split-tcp off; service names resolve.
-sudo bin/arc-client run ...
-curl http://mailbox.ops.arc.internal/   # or its address, from services list
-```
-
-The relay answers DNS at the tunnel network's last host (`10.77.255.254`
-in a /16, port 53, UDP and TCP), for each session alone, with or without
-a service subnet
-([spec/service-publication.md](spec/service-publication.md) §5.3). That
-address is never leased, even with `private-dns: false`, so the
-addresses clients may hold do not change with the setting. DNS over TCP
-works even with `split-tcp: off`: the resolver's port 53 is the one
-stream such a relay accepts, for answers too large for one UDP packet
-in the tunnel. A
-service is `NAME.ACCOUNT.arc.internal`, and resolves only for a device
-granted it; an unknown name and one the device may not use get the same
-empty answer. A device is `DEVICE.ACCOUNT.arc.internal` too (its name
-lowercased), resolving to its tunnel address for the other devices of
-its account, which reach it there by IP already: `ssh
-desktop.alexei.arc.internal` with sshd running on the desktop. A
-service's name takes precedence, and a name two enrolled devices share
-(`Desktop` and `desktop`) resolves to neither, even while one is
-offline. Other names go to the relay's `dns` resolver, if set, else
-are refused. The relay caches nothing, so a revoked grant stops resolving
-at once, and every connection is still checked. `private-dns: false`
-turns the resolver off.
+With `accounts.store`, the relay answers DNS at the tunnel network's
+last host (`10.77.255.254` in a /16, port 53, UDP and TCP), for each
+session alone ([spec/private-dns.md](spec/private-dns.md)). That address is never leased, even with `private-dns:
+false`, so the addresses clients may hold do not change with the
+setting. DNS over TCP works even with `split-tcp: off`: the resolver's
+port 53 is the one stream such a relay accepts, for answers too large
+for one UDP packet in the tunnel. A connected device is
+`DEVICE.ACCOUNT.arc.internal` (its name lowercased), resolving to its
+tunnel address for the other devices of its account, which reach it
+there by IP already: `ssh desktop.alexei.arc.internal` with sshd running
+on the desktop. A device that is not connected, a name two enrolled
+devices share (`Desktop` and `desktop`, even while one is offline),
+another account's device and an unknown name all get the same empty
+answer. Other names go to the relay's `dns` resolver, if set, else
+are refused. The relay caches nothing. `private-dns: false` turns the
+resolver off.
 
 The client routes `arc.internal` to the resolver through the host's
 resolver manager (systemd-resolved, or macOS's), in split and full
-tunnels alike, so browsers and other applications resolve service names
-with no configuration; `-service-dns=false` opts out. A full tunnel whose
+tunnels alike, so browsers and other applications resolve device names
+with no configuration; `-private-dns=false` opts out. A full tunnel whose
 relay offers a resolver uses it as its only one, since it answers every
 name. On Linux, a full tunnel with `-dns` cannot also route the zone (a
-link has one resolver list), so services are reached by address there.
+link has one resolver list), so devices are reached by address there.
 The resolver stays installed only while the tunnel network is routed:
 it is withdrawn when the relay stops offering one, and a client that
 cannot remove a stale one stops rather than run with it. The macOS
 resolver has not yet been validated on a real host.
 Browsers that send DNS over HTTPS strictly (bypassing the system
-resolver) do not see service names. A name gives only the address: a
-service on a port other than 80 or 443 still needs its port in the URL,
-and no public certificate authority issues certificates for
-`arc.internal`.
-
-A relay may accept service streams only, leaving clients' other TCP to
-raw IP: `split-tcp: services-only`. Revoking a grant,
-the consumer or the provider, or changing the service, resets its open
-connections. A session holds at most `services.max-streams-per-session` (128)
-service connections, a service at most `services.max-conns-per-service`
-(1024) and the relay at most `services.max-conns` (4096); opens past them are reset. An expired
-grant or service closes its connections within about 5 s.
-
-A service is named by a DNS label (lowercase letters, digits, inner
-`-`), and its canonical name is `NAME.ACCOUNT` in lowercase. The account
-must have a DNS-style name. Addresses are allocated in order and never
-reused. A removed service's canonical name is never registered again, so
-a stale address or name cannot reach another service. `list` shows what
-is left of each resource. Registry changes stop 64 KiB short of the
-store's size limit, which keeps room for revocations. If the subnet
-overlaps the relay's tunnel network, denied networks or host addresses,
-which a subnet set offline with `-store` can, the relay disables
-services and logs why, and `list` shows it as `DISABLED`. To recover,
-change the relay's networks. Revoking a device removes its grants and detaches the
-services it provides; restoring it brings neither back, and
-`arc-relay services provider ACCOUNT/NAME -provider ...` re-approves a
-provider.
+resolver) do not see device names, and no public certificate authority
+issues certificates for `arc.internal`.
 
 ### Diagnostics
 
@@ -659,12 +592,12 @@ docker build -f test/netns/Dockerfile -t arc-e2e . && docker run --rm --privileg
 
 `test/netns/accounts.sh` checks account isolation, the relay host's addresses and `deny` with
 two clients and split TCP (`docker run --rm --privileged arc-e2e accounts`).
-`test/netns/dns.sh` checks the private resolver: a granted service's name over UDP and TCP, the
-same empty answer for an ungranted and an unknown name, forwarding, and connecting by the resolved
-address; then, with its own systemd-resolved in the client's namespaces, that applications resolve
-service names through the host's DNS beside its own resolver, and that the client withdraws,
-restores and removes the zone, stopping when it cannot remove a stale one (needs `dig`, `curl`,
-`python3`, `dbus-daemon` and systemd-resolved installed).
+`test/netns/dns.sh` checks the private resolver: a connected device's name over UDP and TCP, the
+same empty answer for a device that is not connected and an unknown name, and forwarding; then,
+with its own systemd-resolved in the client's namespaces, that applications resolve device names
+through the host's DNS beside its own resolver, and that the client withdraws, restores and
+removes the zone, stopping when it cannot remove a stale one (needs `dig`, `python3`,
+`dbus-daemon` and systemd-resolved installed).
 `test/netns/degraded.sh` runs plain routing, ARC, and WireGuard under netem loss, delay, jitter, and
 bandwidth limits, and measures ARC's failover across two links, whether it moves traffic off a lossy
 link, and what redundancy does when both links are lossy (`docker run --rm --privileged arc-e2e degraded`).

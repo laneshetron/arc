@@ -24,7 +24,7 @@ func configureDNS(run func(...string) error, iface string, addr netip.Addr) (fun
 
 // ErrDNSUnremoved, wrapped in a ConfigureZone error, says the change
 // failed and the zone's earlier resolver could not be removed either: it
-// may still be installed, though its service route may be gone.
+// may still be installed, though the route to it may be gone.
 var ErrDNSUnremoved = errors.New("tun: the earlier DNS settings could not be removed")
 
 type dnsState struct {
@@ -37,8 +37,8 @@ type dnsState struct {
 // per-link settings in place. A failed update between resolvers for
 // every name restores the old one without first exposing the other
 // links' resolver configuration. A failed update to or from a zone
-// removes the link's settings instead: a zone's resolver is a service
-// subnet's, valid only while its route is, and the route may have just
+// removes the link's settings instead: a zone's resolver is the tunnel
+// network's, valid only while its route is, and the route may have just
 // changed. If that removal fails too, the error wraps ErrDNSUnremoved,
 // and the function to retry it is returned with the error.
 // With a zone, the link resolves that zone alone (a routing domain

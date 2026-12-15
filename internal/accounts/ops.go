@@ -28,10 +28,7 @@ func AddAccount(st *State, name string, relay bool, maxDevices int) (string, err
 	return fmt.Sprintf("added account %s (%v)\n", name, a.ID), st.Validate()
 }
 
-// RemoveAccount deletes an account, its devices and its invites, the
-// services it owns (retiring their names), and every grant to it or its
-// devices; services its devices provided for other accounts are
-// detached.
+// RemoveAccount deletes an account, its devices and its invites.
 func RemoveAccount(st *State, name string, now time.Time) (string, error) {
 	a := st.AccountByName(name)
 	if a == nil {
@@ -40,10 +37,8 @@ func RemoveAccount(st *State, name string, now time.Time) (string, error) {
 	n := 0
 	for _, d := range st.DevicesOf(a.ID) {
 		st.tombstone(d, now, ID{}, ID{})
-		st.dropDeviceServices(d.ID)
 		n++
 	}
-	st.dropAccountServices(a, now)
 	st.Devices = slices.DeleteFunc(st.Devices, func(d *Device) bool { return d.Account == a.ID })
 	st.Invites = slices.DeleteFunc(st.Invites, func(i *Invite) bool { return i.Account == a.ID })
 	st.Accounts = slices.DeleteFunc(st.Accounts, func(x *Account) bool { return x == a })
@@ -115,13 +110,10 @@ func Revoke(st *State, target string, now time.Time, descendants bool) (string, 
 }
 
 // revoke removes a device, cancels its unredeemed invites, and leaves a
-// tombstone. Its service grants and provider registrations go with it
-// (service-publication.md §3.4), so Restore revives neither. A
-// revocation by a device (by, for its request) keeps the record, for
-// Restore.
+// tombstone. A revocation by a device (by, for its request) keeps the
+// record, for Restore.
 func (st *State) revoke(d *Device, now time.Time, by, request ID) {
 	st.tombstone(d, now, by, request)
-	st.dropDeviceServices(d.ID)
 	st.Devices = slices.DeleteFunc(st.Devices, func(x *Device) bool { return x == d })
 	st.Invites = slices.DeleteFunc(st.Invites, func(i *Invite) bool { return i.By == d.ID && i.Redeemed.IsZero() })
 }

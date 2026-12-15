@@ -15,15 +15,15 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
-	"github.com/laneshetron/arc/internal/accounts"
 	"github.com/laneshetron/arc/internal/session"
 	"github.com/laneshetron/arc/internal/wire"
 )
 
-// The private resolver (service-publication.md §5.3). A session given
-// FeatureTunnelDNS sends DNS to its tunnel network's last host
-// (wire.TunnelResolver), over UDP as raw IP and over TCP as a stream. The relay answers names
-// under wire.PrivateZone itself, for the session's device alone, and
+// The private resolver (private-dns.md). A session given
+// FeatureTunnelDNS sends DNS to wire.TunnelResolver of its tunnel
+// network, over UDP as raw IP and over TCP as a stream. The relay
+// answers names under wire.PrivateZone itself, for the session's
+// account alone, and
 // forwards other names to its upstream resolver. The session is the
 // asker's identity: nothing in a query, nor its source address, says who
 // asks, and answers go back only on the session that asked.
@@ -60,7 +60,6 @@ type resolverGateway interface {
 	// AllowResolver reports whether s may use its resolver now: its
 	// lease live and bound to it (Gateway.AllowResolver).
 	AllowResolver(s *session.RelaySession) bool
-	ResolveService(s *session.RelaySession, canonical string) (*accounts.Service, error)
 	// ResolveDevice returns the tunnel addresses of the device of s's
 	// account with host name name, if any (Gateway.ResolveDevice).
 	ResolveDevice(s *session.RelaySession, name string) []netip.Addr
@@ -322,20 +321,15 @@ func (r *resolver) answer(s *session.RelaySession, q []byte) (resp []byte, forwa
 		}
 		return r.message(h, qs, dnsmessage.RCodeSuccess, true, nil, false), false
 	}
-	// A name in the zone is a service's or a device's of the asker's
-	// account. Every other name, and a service the device may not use,
-	// whether no such service exists or the device has no grant, has the
+	// A name in the zone is a device's of the asker's account. Every
+	// other name, and a device offline or of another account, has the
 	// same answer: the name exists, with no records. (Not NXDOMAIN: a
 	// name such as ACCOUNT.arc.internal has names below it, and an
 	// account's name may have several labels.)
 	var addrs []netip.Addr
 	if question.Type == dnsmessage.TypeA || question.Type == dnsmessage.TypeALL {
 		host := strings.TrimSuffix(name, "."+zone)
-		if x, err := r.gw.ResolveService(s, host); err == nil {
-			addrs = []netip.Addr{x.Addr}
-		} else {
-			addrs = r.gw.ResolveDevice(s, host)
-		}
+		addrs = r.gw.ResolveDevice(s, host)
 	}
 	return r.message(h, qs, dnsmessage.RCodeSuccess, true, addrs, false), false
 }

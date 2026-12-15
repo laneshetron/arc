@@ -13,7 +13,6 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/laneshetron/arc/internal/accounts"
@@ -149,15 +148,6 @@ type Gateway struct {
 	revokedTokens map[[32]byte]time.Time    // revoked devices' token hashes, until their tombstones end
 	committing    int                       // commits for devices' requests not yet done
 	seen          map[accounts.ID]time.Time // when each device's last session ended
-	servicesErr   error                     // why st's services admit nothing, if they don't
-
-	// serviceNet is the applied state's service subnet, read per packet
-	// without the lock: raw IP to it is refused (service-publication.md
-	// §5.2).
-	serviceNet atomic.Pointer[netip.Prefix]
-	// services is kicked whenever a state is applied, so the relay
-	// rechecks its service connections.
-	services chan struct{}
 }
 
 // A pending is a device's request (an invite, a revocation) waiting for
@@ -207,7 +197,7 @@ func New(cfg Config) (*Gateway, error) {
 		}
 	}
 	g := &Gateway{cfg: cfg, accounts: map[accounts.ID]*Account{}, creds: map[[32]byte]credential{}, enrolling: map[enrollKey]*enrollment{}, minting: map[accounts.ID]*pending{}, revoking: map[accounts.ID]*pending{}, seen: map[accounts.ID]time.Time{},
-		next: cfg.Network.Masked().Addr().Next(), leased: map[netip.Addr]lease{}, kick: make(chan struct{}, 1), services: make(chan struct{}, 1)}
+		next: cfg.Network.Masked().Addr().Next(), leased: map[netip.Addr]lease{}, kick: make(chan struct{}, 1)}
 	for i := range accts {
 		a := &accts[i]
 		var id accounts.ID
@@ -296,13 +286,6 @@ func (g *Gateway) Apply(st *accounts.State) {
 	g.logRevokedLocked(st)
 	g.creds, g.static, g.st = creds, nil, st
 	g.shared = sharedNames(creds)
-	g.servicesErr = st.ServiceStatus(g.ServiceAvoid()...)
-	subnet := st.ServiceNet.Prefix
-	g.serviceNet.Store(&subnet)
-	select {
-	case g.services <- struct{}{}:
-	default:
-	}
 	g.revokedTokens = map[[32]byte]time.Time{}
 	for _, t := range st.Revoked {
 		if t.TokenHash != ([32]byte{}) && t.Restored.IsZero() {
@@ -418,10 +401,9 @@ func (g *Gateway) AuthorizeSession(credential, clientStatic []byte, prior *wire.
 	} else {
 		a.Result, err = g.authorizeLocked(credential, clientStatic, prior)
 	}
-	// A new session, however it authenticated, is announced the subnet
-	// under the same lock; a refresh keeps the one it was announced.
+	// A new session, however it authenticated, is offered the resolver;
+	// a refresh keeps what it was offered.
 	if err == nil && a.Result.Status == 0 && prior == nil {
-		a.ServiceSubnet = g.announcedLocked()
 		a.Resolver = g.Resolver()
 	}
 	return a, err
@@ -438,26 +420,6 @@ func (g *Gateway) Resolver() netip.Addr {
 		return netip.Addr{}
 	}
 	return a
-}
-
-// announcedLocked is the service subnet a new session is announced: the
-// applied state's, if its services may be used, else none.
-func (g *Gateway) announcedLocked() netip.Prefix {
-	if g.st == nil || g.servicesErr != nil {
-		return netip.Prefix{}
-	}
-	return g.ServiceSubnet()
-}
-
-// AnnouncedServiceSubnet is the service subnet a session authenticating
-// now is announced (session.Authorization.ServiceSubnet): the applied
-// state's while its services may be used, else the zero prefix. A
-// session keeps the prefix it was announced, so the relay reconnects
-// sessions announced another.
-func (g *Gateway) AnnouncedServiceSubnet() netip.Prefix {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.announcedLocked()
 }
 
 func (g *Gateway) authorizeLocked(token, clientStatic []byte, prior *wire.AuthResult) (wire.AuthResult, error) {
@@ -613,16 +575,7 @@ func (g *Gateway) Lookup(pkt []byte) *session.RelaySession {
 // lease (§11), so the policy follows the session's lease, not the packet:
 // see allowForward.
 func (g *Gateway) AllowForward(s *session.RelaySession, pkt []byte) bool {
-	return g.allowForwardFor(netip.AddrFrom4(s.Config().IPv4), s.ServiceSubnet(), pkt)
-}
-
-// allowForwardFor is AllowForward for the session leasing from that was
-// announced the service subnet announced: that subnet is refused too,
-// even once the relay's has changed.
-func (g *Gateway) allowForwardFor(from netip.Addr, announced netip.Prefix, pkt []byte) bool {
-	if len(pkt) >= 20 && pkt[0]>>4 == 4 && announced.Contains(netip.AddrFrom4([4]byte(pkt[16:20]))) {
-		return false
-	}
+	from := netip.AddrFrom4(s.Config().IPv4)
 	return !g.isRevoked(from) && g.allowForward(from, pkt)
 }
 
@@ -643,12 +596,7 @@ func (g *Gateway) allowForward(from netip.Addr, pkt []byte) bool {
 		return false
 	}
 	dst := netip.AddrFrom4([4]byte(pkt[16:20]))
-	switch {
-	case g.IsService(dst):
-		// The whole service subnet, whatever the protocol, fragment or
-		// service state: services are reached by streams only.
-		return false
-	case g.cfg.Network.Contains(dst):
+	if g.cfg.Network.Contains(dst) {
 		return g.allowTunnel(from, dst)
 	}
 	return g.allowDst(from, dst)
@@ -659,19 +607,14 @@ func (g *Gateway) allowForward(from netip.Addr, pkt []byte) bool {
 // terminates streams at the relay, so a stream to another client is
 // refused even within an account.
 func (g *Gateway) AllowDial(s *session.RelaySession, dst netip.AddrPort) bool {
-	return g.allowDialFor(netip.AddrFrom4(s.Config().IPv4), s.ServiceSubnet(), dst)
-}
-
-// allowDialFor is AllowDial for the session leasing from that was
-// announced the service subnet announced, refused like the relay's.
-func (g *Gateway) allowDialFor(from netip.Addr, announced netip.Prefix, dst netip.AddrPort) bool {
-	return !g.isServiceFor(announced, dst.Addr()) && !g.isRevoked(from) && g.allowDial(from, dst)
+	from := netip.AddrFrom4(s.Config().IPv4)
+	return !g.isRevoked(from) && g.allowDial(from, dst)
 }
 
 func (g *Gateway) allowDial(from netip.Addr, dst netip.AddrPort) bool {
 	a := dst.Addr()
 	switch {
-	case !a.Is4() || dst.Port() == 0, g.IsService(a):
+	case !a.Is4() || dst.Port() == 0:
 		return false
 	case g.cfg.Network.Contains(a):
 		return a == g.cfg.Network.Addr() && g.allowTunnel(from, a)
@@ -842,103 +785,13 @@ func (g *Gateway) MintInvite(s *session.RelaySession, req wire.InviteRequest) (w
 	return g.mint(netip.AddrFrom4(s.Config().IPv4), s, req)
 }
 
-// ServiceAvoid is what the service subnet must stay apart from
-// (service-publication.md §3.3): the tunnel network, denied networks and
-// the host's own addresses.
-func (g *Gateway) ServiceAvoid() []netip.Prefix {
-	avoid := append([]netip.Prefix{g.cfg.Network.Masked()}, g.cfg.Deny...)
-	for _, a := range g.cfg.HostAddrs {
-		avoid = append(avoid, netip.PrefixFrom(a, a.BitLen()))
-	}
-	return avoid
-}
-
-// ServiceSubnet is the applied state's service subnet, or the zero
-// prefix if it has none.
-func (g *Gateway) ServiceSubnet() netip.Prefix {
-	if p := g.serviceNet.Load(); p != nil {
-		return *p
-	}
-	return netip.Prefix{}
-}
-
-// IsService reports whether dst is in the service subnet: not reachable
-// by raw IP or an ordinary stream, only by a service stream
-// (AuthorizeService).
-func (g *Gateway) IsService(dst netip.Addr) bool {
-	p := g.ServiceSubnet()
-	return p.IsValid() && p.Contains(dst)
-}
-
-// IsServiceFor reports whether dst is service space for session s: in
-// the service subnet, or in the one s was announced, should the two
-// differ (until the relay reconnects s). Such a destination is reached
-// only by a service stream, never by raw IP or ordinary egress.
-func (g *Gateway) IsServiceFor(s *session.RelaySession, dst netip.Addr) bool {
-	return g.isServiceFor(s.ServiceSubnet(), dst)
-}
-
-func (g *Gateway) isServiceFor(announced netip.Prefix, dst netip.Addr) bool {
-	return g.IsService(dst) || announced.Contains(dst)
-}
-
-// ServicesChanged is signaled each time a state is applied, after which
-// the relay rechecks its service connections (AuthorizeService). It
-// holds at most one signal.
-func (g *Gateway) ServicesChanged() <-chan struct{} { return g.services }
-
-// ServiceStatus reports whether the applied state's services may be
-// used: nil if they may, else why not (no state, no subnet, or a subnet
-// that overlaps ServiceAvoid, as one set while this relay was not
-// running may).
-func (g *Gateway) ServiceStatus() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.st == nil {
-		return errors.New("no accounts state")
-	}
-	return g.servicesErr
-}
-
-// AuthorizeService decides whether the session s may open a private
-// connection to dst (service-publication.md §4): by s's device's grants
-// in the applied state, failing closed while the gate (Config.Gate) is
-// closed or ServiceStatus fails. Every refusal is accounts.ErrNoService.
-func (g *Gateway) AuthorizeService(s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
-	return g.authorizeService(netip.AddrFrom4(s.Config().IPv4), s, dst)
-}
-
-// RecheckService is AuthorizeService for a connection already admitted,
-// by the applied state alone: it does not consult the gate. As with
-// sessions, a relay whose writer stops serving keeps what it admitted
-// until the state it then applies says otherwise (Apply signals
-// ServicesChanged), while refusing new connections.
-func (g *Gateway) RecheckService(s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.serviceLocked(netip.AddrFrom4(s.Config().IPv4), s, dst)
-}
-
-func (g *Gateway) authorizeService(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
-	// One lock from the gate to the decision, as in AuthorizeSession: a
-	// writer that stops serving (its lease lost, or a change it made
-	// unresolved, so the applied state may be stale) admits nothing.
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.cfg.Gate != nil && !g.cfg.Gate() {
-		return nil, &accounts.ServiceDenied{Reason: "the relay is not serving accounts (lease lost or a change unresolved)"}
-	}
-	return g.serviceLocked(addr, s, dst)
-}
-
 // AllowResolver reports whether session s may use the private resolver
-// now (service-publication.md §5.3): its lease live, unrevoked, and bound
+// now (private-dns.md): its lease live, unrevoked, and bound
 // to s. The resolver's upstream is the relay's own infrastructure, so no
 // destination policy applies, but a session that lost its lease, or was
 // never bound, asks it nothing. Like AllowForward, it does not consult
 // the gate: while the writer stops serving, admitted sessions keep their
-// resolver for names outside the zone, and the zone's names fail closed
-// (ResolveService).
+// resolver.
 func (g *Gateway) AllowResolver(s *session.RelaySession) bool {
 	a := netip.AddrFrom4(s.Config().IPv4)
 	g.mu.Lock()
@@ -947,33 +800,13 @@ func (g *Gateway) AllowResolver(s *session.RelaySession) bool {
 	return ok && l.session == s && !l.revoked
 }
 
-// ResolveService resolves a canonical service name for session s, for
-// the private resolver (service-publication.md §5.3): as AuthorizeService
-// decides, by s's device's grants in the applied state and failing closed
-// while the gate is closed, so a name resolves only where a connection
-// would be admitted. Every refusal is accounts.ErrNoService.
-func (g *Gateway) ResolveService(s *session.RelaySession, canonical string) (*accounts.Service, error) {
-	addr := netip.AddrFrom4(s.Config().IPv4)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.cfg.Gate != nil && !g.cfg.Gate() {
-		return nil, &accounts.ServiceDenied{Reason: "the relay is not serving accounts (lease lost or a change unresolved)"}
-	}
-	l, err := g.serviceLeaseLocked(addr, s)
-	if err != nil {
-		return nil, err
-	}
-	return g.st.ResolveService(l.device, canonical, g.now())
-}
-
 // ResolveDevice resolves a device's host name (accounts.DeviceHostName)
-// for session s, for the private resolver (service-publication.md §5.3):
+// for session s, for the private resolver (private-dns.md):
 // the tunnel addresses of that device's live sessions, if it is in s's
 // account, which may reach them by IP already (allowTunnel). A name is
-// a device's only if it is no service's, live or retired, and only one
-// device enrolled in the account has it, connected or not: a name two
-// devices share resolves to neither, whichever are online. Otherwise
-// there is no address. Like
+// a device's only if one device enrolled in the account has it,
+// connected or not: a name two devices share resolves to neither,
+// whichever are online. Otherwise there is no address. Like
 // AllowForward, it does not consult the gate.
 func (g *Gateway) ResolveDevice(s *session.RelaySession, name string) []netip.Addr {
 	return g.resolveDevice(netip.AddrFrom4(s.Config().IPv4), s, name)
@@ -984,7 +817,7 @@ func (g *Gateway) resolveDevice(addr netip.Addr, s *session.RelaySession, name s
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	from, ok := g.leased[addr]
-	if !ok || from.session != s || from.revoked || (g.st != nil && g.st.NameTaken(name)) || g.shared[from.account][name] {
+	if !ok || from.session != s || from.revoked || g.shared[from.account][name] {
 		return nil
 	}
 	var addrs []netip.Addr
@@ -1004,31 +837,6 @@ func (g *Gateway) resolveDevice(addr netip.Addr, s *session.RelaySession, name s
 	}
 	slices.SortFunc(addrs, netip.Addr.Compare)
 	return addrs
-}
-
-func (g *Gateway) serviceLocked(addr netip.Addr, s *session.RelaySession, dst netip.AddrPort) (*accounts.Service, error) {
-	l, err := g.serviceLeaseLocked(addr, s)
-	if err != nil {
-		return nil, err
-	}
-	return g.st.AuthorizeService(l.device, dst, g.now())
-}
-
-// serviceLeaseLocked is the lease of s, at addr, if services may be used
-// on it: live, held by a device, with services enabled.
-func (g *Gateway) serviceLeaseLocked(addr netip.Addr, s *session.RelaySession) (lease, error) {
-	l, ok := g.leased[addr]
-	switch {
-	case !ok || l.session != s || l.revoked:
-		return lease{}, &accounts.ServiceDenied{Reason: "no live lease"}
-	case l.device.IsZero():
-		return lease{}, &accounts.ServiceDenied{Reason: "a static credential has no device"}
-	case g.st == nil:
-		return lease{}, &accounts.ServiceDenied{Reason: "no accounts state"}
-	case g.servicesErr != nil:
-		return lease{}, &accounts.ServiceDenied{Reason: g.servicesErr.Error()}
-	}
-	return l, nil
 }
 
 // mint is MintInvite for the session s leasing addr.

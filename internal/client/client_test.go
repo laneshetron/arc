@@ -264,15 +264,12 @@ func TestRunCanceledBeforeStartSendsNothing(t *testing.T) {
 	}
 }
 
-// TestRunReportsServiceSubnet: the service subnet the relay announces
-// reaches OnNetwork to be routed; a relay with none announces none.
-func TestRunReportsServiceSubnet(t *testing.T) {
-	for _, tc := range []struct {
-		subnet string
-		refuse bool // OnNetwork leaves the subnet unrouted
-	}{{"10.78.0.0/24", false}, {"", false}, {"10.78.0.0/24", true}} {
-		subnet := tc.subnet
-		t.Run(fmt.Sprintf("%s refuse=%v", subnet, tc.refuse), func(t *testing.T) {
+// TestRunReportsResolver: the private resolver the relay offers reaches
+// OnNetwork, at the tunnel network's last host; a relay without one
+// offers none.
+func TestRunReportsResolver(t *testing.T) {
+	for _, privateDNS := range []bool{true, false} {
+		t.Run(fmt.Sprint(privateDNS), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			quiet := slog.New(slog.DiscardHandler)
@@ -287,11 +284,6 @@ func TestRunReportsServiceSubnet(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if subnet != "" {
-				if _, err := accounts.SetServiceSubnet(st, subnet); err != nil {
-					t.Fatal(err)
-				}
-			}
 			gw.Apply(st)
 			relayConn, err := udp.Listen(netip.MustParseAddrPort("127.0.0.1:0"), udp.Options{})
 			if err != nil {
@@ -302,6 +294,7 @@ func TestRunReportsServiceSubnet(t *testing.T) {
 			defer close(relayDev.closed)
 			go engine.RunRelay(ctx, engine.RelayConfig{
 				Session: session.RelayConfig{Static: relayKey}, Conn: relayConn, TUN: relayDev, Gateway: gw, Logger: quiet,
+				PrivateDNS: privateDNS,
 			})
 			clientKey, _ := crypto.GenerateStaticKey(nil)
 			var pin [32]byte
@@ -315,31 +308,18 @@ func TestRunReportsServiceSubnet(t *testing.T) {
 					Relay: relayConn.LocalAddr(), RelayKey: pin, Token: []byte(token), Static: clientKey, Logger: quiet,
 					OnNetwork: func(n Network) error {
 						networks <- n
-						if tc.refuse && n.ServiceSubnet.IsValid() {
-							return fmt.Errorf("%w: overlaps a host route", ErrServiceSubnetRefused)
-						}
 						return nil
 					},
 				}, clientDev)
 			}()
 			select {
 			case n := <-networks:
-				want := netip.Prefix{}
-				if subnet != "" {
-					want = netip.MustParsePrefix(subnet)
+				want := netip.Addr{}
+				if privateDNS {
+					want = netip.MustParseAddr("10.77.0.254")
 				}
-				if n.ServiceSubnet != want {
-					t.Errorf("service subnet %v, want %v", n.ServiceSubnet, want)
-				}
-				if tc.refuse {
-					// Not a failure: the session stays up, unreconnected.
-					select {
-					case err := <-done:
-						t.Fatalf("Run ended on a refused route: %v", err)
-					case n := <-networks:
-						t.Fatalf("the session was set up again: %+v", n)
-					case <-time.After(time.Second):
-					}
+				if n.Resolver != want {
+					t.Errorf("resolver %v, want %v", n.Resolver, want)
 				}
 				cancel()
 				<-done

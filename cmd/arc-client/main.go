@@ -106,7 +106,7 @@ func run(args []string, console io.Writer) error {
 	shareDiagnostics := fs.Bool("share-diagnostics", false, "upload the journal to the relay's operator whenever a session is up, if the relay accepts diagnostics; it holds this client's log (carrier outcomes, path quality, addresses of the relay and of this host's links), not its traffic or token, which ARC does not log")
 	fullTunnel := fs.Bool("full-tunnel", false, "route all traffic through the tunnel")
 	dns := fs.String("dns", "", "trusted IPv4 DNS resolver (overrides the relay's resolver)")
-	serviceDNS := fs.Bool("service-dns", true, "resolve names under "+client.PrivateZone+" (devices and services) through the relay's private resolver, where it offers one")
+	privateDNS := fs.Bool("private-dns", true, "resolve device names under "+client.PrivateZone+" through the relay's private resolver, where it offers one")
 	dnsMode := fs.String("dns-mode", tun.DNSManager, "full-tunnel DNS setup: "+tun.DNSManager+" or manual (requires -dns and an externally configured resolver)")
 	var routes prefixList
 	fs.Var(&routes, "route", "route this prefix through the tunnel (repeatable)")
@@ -258,12 +258,12 @@ func run(args []string, console io.Writer) error {
 	defer dev.Close()
 	var cleanup func() error
 	// The tunnel's default resolver (a managed full tunnel) and the
-	// service zone's (split DNS), each kept by hostDNS.
+	// private zone's (split DNS), each kept by hostDNS.
 	defaults := &hostDNS{configure: dev.ConfigureDNS, restores: true}
 	zones := &hostDNS{configure: func(a netip.Addr) (func() error, error) { return dev.ConfigureZone(client.PrivateZone, a) }}
 	defer func() {
 		if err := zones.withdraw(); err != nil {
-			log.Warn("removing the service names' DNS", "err", err)
+			log.Warn("removing the device names' DNS", "err", err)
 		}
 		if err := defaults.withdraw(); err != nil {
 			log.Warn("restoring DNS", "err", err)
@@ -284,16 +284,19 @@ func run(args []string, console io.Writer) error {
 				return fmt.Errorf("full tunnel requires -dns ADDRESS or an authenticated relay resolver: %w", err)
 			}
 		}
-		// A private resolver that is not this session's, in either
-		// setting, is withdrawn before the route it depends on changes
-		// (hostDNS): the tunnel network's here, or the service subnet's
-		// below, whose call removes the old route first.
-		keep := n.Resolver
-		if !*serviceDNS {
-			keep = netip.Addr{}
+		// The private resolver is in the tunnel network, so routed while
+		// it is. One that is not this session's, in either setting, is
+		// withdrawn before the tunnel network changes (hostDNS).
+		private := n.Resolver
+		if !*privateDNS {
+			private = netip.Addr{}
+		}
+		var routed netip.Prefix
+		if private.IsValid() {
+			routed = n.Addr.Masked()
 		}
 		for _, h := range []*hostDNS{zones, defaults} {
-			if err := h.withdrawStale(n.ResolverNet, keep); err != nil {
+			if err := h.withdrawStale(routed, private); err != nil {
 				return err
 			}
 		}
@@ -305,40 +308,23 @@ func run(args []string, console io.Writer) error {
 				return fmt.Errorf("route %v: %w", p, err)
 			}
 		}
-		// The relay's service subnet replaces the previous session's, if
-		// any. One overlapping a route of the host's (a LAN, another VPN)
-		// is left unrouted rather than taking that route over, and the
-		// client then turns services off for the session (refused).
-		var refused error
-		if err := dev.SetServiceRoute(n.ServiceSubnet); err != nil {
-			if err := dev.SetServiceRoute(netip.Prefix{}); err != nil {
-				return err
-			}
-			refused = fmt.Errorf("%w: %v", client.ErrServiceSubnetRefused, err)
-		}
 		if *fullTunnel && cleanup == nil {
 			if cleanup, err = dev.FullTunnel(uint32(*mark), *table); err != nil {
 				return err
 			}
 		}
-		// The private resolver (service-publication.md §5.3) answers the
-		// service names, and, where the relay has a resolver, every other
+		// The private resolver (private-dns.md) answers the
+		// device names, and, where the relay has a resolver, every other
 		// name too: a full tunnel then uses it alone, unless -dns names
-		// another. Otherwise it serves the service zone alone (split DNS).
-		private := n.Resolver
-		if !*serviceDNS {
-			private = netip.Addr{}
-		}
+		// another. Otherwise it serves the private zone alone (split DNS).
 		if *fullTunnel && !trustedDNS.IsValid() && private.IsValid() && n.DNS.IsValid() && !n.DNS.IsUnspecified() {
 			resolver = private
 		}
-		// The route a private resolver depends on, as routed now.
-		routed := n.ResolverNet
 		zone := private.IsValid() && resolver != private
 		if *fullTunnel && *dnsMode == tun.DNSManager {
-			// A private resolver this session no longer uses (refused, or
-			// the relay no longer offers it) goes first: a failed change
-			// must not roll back to it.
+			// A private resolver this session no longer uses (the relay no
+			// longer offers it) goes first: a failed change must not roll
+			// back to it.
 			if err := defaults.withdrawStale(routed, resolver); err != nil {
 				return err
 			}
@@ -350,13 +336,13 @@ func run(args []string, console io.Writer) error {
 				return err
 			}
 			if zone && !tun.SplitZones {
-				log.Warn("service names are not resolved: the tunnel's one resolver is -dns's; connect to services by address", "dns", resolver)
+				log.Warn("device names are not resolved: the tunnel's one resolver is -dns's; connect to devices by address", "dns", resolver)
 				zone = false
 			}
 		} else if *fullTunnel {
 			log.Info("using externally configured DNS", "resolver", resolver)
 			if zone {
-				log.Info("the relay's private resolver answers service names; route "+client.PrivateZone+" to it", "resolver", private)
+				log.Info("the relay's private resolver answers device names; route "+client.PrivateZone+" to it", "resolver", private)
 				zone = false
 			}
 		} else if !private.IsValid() && !resolver.IsUnspecified() {
@@ -364,21 +350,21 @@ func run(args []string, console io.Writer) error {
 		}
 		if !zone {
 			if err := zones.withdraw(); err != nil {
-				return fmt.Errorf("service names' DNS: %w", err)
+				return fmt.Errorf("device names' DNS: %w", err)
 			}
-			return refused
+			return nil
 		}
 		switch err := zones.install(private, routed); {
 		case errors.Is(err, tun.ErrDNSUnremoved):
 			// A resolver may remain whose route is gone.
-			return fmt.Errorf("service names' DNS: %w", err)
+			return fmt.Errorf("device names' DNS: %w", err)
 		case err != nil:
-			// Nothing installed: services stay reachable by address.
-			log.Warn("service names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", err)
+			// Nothing installed: devices stay reachable by address.
+			log.Warn("device names are not resolved: configuring split DNS failed", "zone", client.PrivateZone, "err", err)
 		default:
-			log.Info("service names resolved by the relay", "zone", client.PrivateZone, "resolver", private)
+			log.Info("device names resolved by the relay", "zone", client.PrivateZone, "resolver", private)
 		}
-		return refused
+		return nil
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

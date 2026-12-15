@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,13 +28,8 @@ const (
 	TombstoneLife     = 7 * 24 * time.Hour
 )
 
-// The format's header. Version 3 adds the service registry
-// (services.go); a state without one is written as version 2, which
-// relays older than the registry still read.
-const (
-	header   = "# arc-accounts 2"
-	headerV3 = "# arc-accounts 3"
-)
+// The format's header.
+const header = "# arc-accounts 2"
 
 // An ID is a record's immutable random identifier.
 type ID [8]byte
@@ -162,17 +156,11 @@ type State struct {
 	Devices    []*Device
 	Invites    []*Invite
 	Revoked    []*Tombstone
-
-	// The service registry (service-publication.md §3).
-	ServiceNet      ServiceSubnet
-	Services        []*Service
-	Grants          []*Grant
-	RetiredServices []*Retired
 }
 
 // Clone returns a deep copy, for a transaction to change.
 func (s *State) Clone() *State {
-	c := &State{Generation: s.Generation, Lease: s.Lease, ServiceNet: s.ServiceNet}
+	c := &State{Generation: s.Generation, Lease: s.Lease}
 	for _, a := range s.Accounts {
 		x := *a
 		c.Accounts = append(c.Accounts, &x)
@@ -190,18 +178,6 @@ func (s *State) Clone() *State {
 	for _, t := range s.Revoked {
 		x := *t
 		c.Revoked = append(c.Revoked, &x)
-	}
-	for _, v := range s.Services {
-		x := *v
-		c.Services = append(c.Services, &x)
-	}
-	for _, g := range s.Grants {
-		x := *g
-		c.Grants = append(c.Grants, &x)
-	}
-	for _, r := range s.RetiredServices {
-		x := *r
-		c.RetiredServices = append(c.RetiredServices, &x)
 	}
 	return c
 }
@@ -357,36 +333,23 @@ func (s *State) Validate() error {
 			return fmt.Errorf("invite %v: minting device and request not both set", i.ID)
 		}
 	}
-	return s.validateServices(ids)
+	return nil
 }
 
-// Prune drops tombstones and invites past their retention at now, and
-// expired services and grants, and reports whether it dropped anything.
-func (s *State) Prune(now time.Time) bool {
-	n := len(s.Revoked) + len(s.Invites)
+// Prune drops tombstones and invites past their retention at now.
+func (s *State) Prune(now time.Time) {
 	s.Revoked = slices.DeleteFunc(s.Revoked, func(t *Tombstone) bool { return !now.Before(t.Until) })
 	s.Invites = slices.DeleteFunc(s.Invites, func(i *Invite) bool { return !now.Before(i.Expires.Add(TombstoneLife)) })
-	services := s.pruneServices(now)
-	return services || len(s.Revoked)+len(s.Invites) != n
 }
 
-// Marshal encodes s: in the version-2 format, or version 3 if it holds
-// a service registry.
+// Marshal encodes s in the version-2 format.
 func (s *State) Marshal() []byte {
 	var b bytes.Buffer
 	lease := "-"
 	if s.Lease.Holder != "" {
 		lease = s.Lease.Holder + "," + s.Lease.Token + "," + stamp(s.Lease.Expires)
 	}
-	if s.HasServices() {
-		fmt.Fprintf(&b, "%s generation=%d lease=%s", headerV3, s.Generation, lease)
-		if s.ServiceNet.Prefix.IsValid() {
-			fmt.Fprintf(&b, " service_net=%v service_next=%v", s.ServiceNet.Prefix, s.ServiceNet.Next)
-		}
-		b.WriteByte('\n')
-	} else {
-		fmt.Fprintf(&b, "%s generation=%d lease=%s\n", header, s.Generation, lease)
-	}
+	fmt.Fprintf(&b, "%s generation=%d lease=%s\n", header, s.Generation, lease)
 	for _, a := range s.Accounts {
 		fmt.Fprintf(&b, "account %v %s", a.ID, a.Name)
 		if a.RelayAccess {
@@ -427,27 +390,15 @@ func (s *State) Marshal() []byte {
 		}
 		b.WriteByte('\n')
 	}
-	for _, x := range s.Services {
-		b.WriteString(x.record())
-		b.WriteByte('\n')
-	}
-	for _, g := range s.Grants {
-		b.WriteString(g.record())
-		b.WriteByte('\n')
-	}
-	for _, r := range s.RetiredServices {
-		fmt.Fprintf(&b, "retired %s at=%s\n", r.Name, stamp(r.At))
-	}
 	return b.Bytes()
 }
 
-// Parse decodes an accounts file: the version-2 or 3 format, or today's
+// Parse decodes an accounts file: the version-2 format, or today's
 // tokens file (NAME TOKEN [relay], or a bare TOKEN), which it migrates
 // (§3.1) as of now, at generation 0 with no lease.
 func Parse(data []byte, now time.Time) (*State, error) {
 	first, _, _ := bytes.Cut(data, []byte("\n"))
-	v3 := hasHeader(first, headerV3)
-	if !v3 && !hasHeader(first, header) {
+	if !hasHeader(first, header) {
 		if bytes.HasPrefix(first, []byte("# arc-accounts ")) {
 			// A later format: never read it as a tokens file.
 			return nil, fmt.Errorf("accounts: unsupported format %q", first)
@@ -462,7 +413,7 @@ func Parse(data []byte, now time.Time) (*State, error) {
 		n++
 		line := strings.TrimSpace(sc.Text())
 		if n == 1 {
-			if err := s.parseHeader(line, v3); err != nil {
+			if err := s.parseHeader(line); err != nil {
 				return nil, fmt.Errorf("accounts line 1: %w", err)
 			}
 			continue
@@ -477,9 +428,6 @@ func Parse(data []byte, now time.Time) (*State, error) {
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	if !v3 && s.HasServices() {
-		return nil, errors.New("accounts: service records in a version-2 file")
-	}
 	if err := s.Validate(); err != nil {
 		return nil, fmt.Errorf("accounts: %w", err)
 	}
@@ -493,8 +441,8 @@ func hasHeader(line []byte, h string) bool {
 	return ok && (len(rest) == 0 || rest[0] == ' ')
 }
 
-func (s *State) parseHeader(line string, v3 bool) error {
-	line = strings.TrimPrefix(strings.TrimPrefix(line, headerV3), header)
+func (s *State) parseHeader(line string) error {
+	line = strings.TrimPrefix(line, header)
 	for _, f := range strings.Fields(line) {
 		k, v, _ := strings.Cut(f, "=")
 		switch k {
@@ -517,18 +465,6 @@ func (s *State) parseHeader(line string, v3 bool) error {
 				return err
 			}
 			s.Lease = Lease{Holder: parts[0], Token: parts[1], Expires: t}
-		case "service_net":
-			p, err := netip.ParsePrefix(v)
-			if !v3 || err != nil {
-				return fmt.Errorf("bad service_net %q", v)
-			}
-			s.ServiceNet.Prefix = p
-		case "service_next":
-			a, err := netip.ParseAddr(v)
-			if !v3 || err != nil {
-				return fmt.Errorf("bad service_next %q", v)
-			}
-			s.ServiceNet.Next = a
 		default:
 			return fmt.Errorf("unknown header field %q", k)
 		}
@@ -657,13 +593,7 @@ func (s *State) parseRecord(line string) error {
 		}
 		s.Revoked = append(s.Revoked, t)
 	default:
-		ok, e := s.parseServiceRecord(kind, pos, opts)
-		if !ok {
-			return fmt.Errorf("unknown record %q", kind)
-		}
-		if err == nil {
-			err = e
-		}
+		return fmt.Errorf("unknown record %q", kind)
 	}
 	if err == nil && len(flags) > 0 {
 		for k := range flags {
