@@ -132,9 +132,10 @@ type Gateway struct {
 	cfg Config
 
 	mu       sync.Mutex
-	accounts map[accounts.ID]*Account // one per account for the gateway's life, updated in place
-	creds    map[[32]byte]credential  // by token hash; replaced whole by Apply
-	static   [][]byte                 // Config's plaintext tokens, for the front
+	accounts map[accounts.ID]*Account     // one per account for the gateway's life, updated in place
+	creds    map[[32]byte]credential      // by token hash; replaced whole by Apply
+	shared   map[*Account]map[string]bool // host names two enrolled devices of an account share; with creds
+	static   [][]byte                     // Config's plaintext tokens, for the front
 	next     netip.Addr
 	leased   map[netip.Addr]lease
 	free     []netip.Addr
@@ -217,7 +218,37 @@ func New(cfg Config) (*Gateway, error) {
 			g.static = append(g.static, t)
 		}
 	}
+	g.shared = sharedNames(g.creds)
 	return g, nil
+}
+
+// sharedNames finds, for each account, the host names (DeviceHostName)
+// that more than one of its enrolled devices has: names no device owns,
+// whichever of them are connected.
+func sharedNames(creds map[[32]byte]credential) map[*Account]map[string]bool {
+	owner := map[*Account]map[string]accounts.ID{}
+	shared := map[*Account]map[string]bool{}
+	for _, c := range creds {
+		if c.account == nil {
+			continue
+		}
+		n, ok := accounts.DeviceHostName(c.account.Name, c.name)
+		if !ok {
+			continue
+		}
+		if owner[c.account] == nil {
+			owner[c.account] = map[string]accounts.ID{}
+		}
+		if d, ok := owner[c.account][n]; !ok {
+			owner[c.account][n] = c.device
+		} else if d != c.device {
+			if shared[c.account] == nil {
+				shared[c.account] = map[string]bool{}
+			}
+			shared[c.account][n] = true
+		}
+	}
+	return shared
 }
 
 func deviceID(account accounts.ID, i int) accounts.ID {
@@ -264,6 +295,7 @@ func (g *Gateway) Apply(st *accounts.State) {
 	g.logMintedLocked(st)
 	g.logRevokedLocked(st)
 	g.creds, g.static, g.st = creds, nil, st
+	g.shared = sharedNames(creds)
 	g.servicesErr = st.ServiceStatus(g.ServiceAvoid()...)
 	subnet := st.ServiceNet.Prefix
 	g.serviceNet.Store(&subnet)
@@ -939,7 +971,9 @@ func (g *Gateway) ResolveService(s *session.RelaySession, canonical string) (*ac
 // the tunnel addresses of that device's live sessions, if it is in s's
 // account, which may reach them by IP already (allowTunnel). A name is
 // a device's only if it is no service's, live or retired, and only one
-// device in the account has it; otherwise there is no address. Like
+// device enrolled in the account has it, connected or not: a name two
+// devices share resolves to neither, whichever are online. Otherwise
+// there is no address. Like
 // AllowForward, it does not consult the gate.
 func (g *Gateway) ResolveDevice(s *session.RelaySession, name string) []netip.Addr {
 	return g.resolveDevice(netip.AddrFrom4(s.Config().IPv4), s, name)
@@ -950,7 +984,7 @@ func (g *Gateway) resolveDevice(addr netip.Addr, s *session.RelaySession, name s
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	from, ok := g.leased[addr]
-	if !ok || from.session != s || from.revoked || (g.st != nil && g.st.NameTaken(name)) {
+	if !ok || from.session != s || from.revoked || (g.st != nil && g.st.NameTaken(name)) || g.shared[from.account][name] {
 		return nil
 	}
 	var addrs []netip.Addr
