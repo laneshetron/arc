@@ -324,16 +324,25 @@ must never fail for lack of room, so:
 - **Revocation's cost is bounded.** Revoking a device adds at most a
   tombstone's fields (its record moves into the tombstone) and a
   reservation's line: about 400 bytes.
-- **Additions keep room for it.** Every change that adds to the store
-  (enrollment, `add-token`, restore, an invite, an account, a
-  reclamation, the upgrade) is refused with `ErrStoreFull` unless the
-  store, after the change, can still grow by that bound for every
-  enrolled device, with slack for the header.
-- **Removals spend it.** Revocation, rotation and account removal are
-  never refused for room; they use what was kept for them.
+- **The store keeps room.** Besides its records, a store keeps room for:
+  - revoking every enrolled device, by that bound;
+  - its header, whose lease holder is at most 96 bytes;
+  - its reclamation history, at most 256 records.
+- **Additions must leave it.** Every commit is checked by the writer,
+  whatever change made it: one that leaves less room than the store
+  needs, and less than it had, is refused with `ErrStoreFull`. That
+  refuses enrollment, `add-token`, restore, invites, accounts and the
+  upgrade near the limit; the operations check it too, to refuse early.
+- **Removals spend it.** Revocation, rotation and account removal never
+  reduce the room, so they are never refused for it, even in a store
+  already short of room.
+- **Reclamation recovers it.** Reclaiming only shrinks the store, but
+  for its record, which has room of its own; so it is never refused for
+  room, and freeing reservations makes room to admit devices again.
+- **Renewals** change nothing but the header, and are never refused for
+  room.
 - **Capacity is reported.** The effective capacity is the smaller of the
   network's free addresses and the devices the remaining room admits.
-  Reclaiming reservations frees room.
 
 ## 7. Sessions: one owner per address
 

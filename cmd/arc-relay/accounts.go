@@ -47,7 +47,14 @@ func defaultHolder() string {
 	if err != nil || h == "" {
 		h = "relay"
 	}
-	return strings.NewReplacer(",", "_", " ", "_").Replace(h)
+	h = strings.Map(func(c rune) rune {
+		if c <= ' ' || c > '~' || c == ',' {
+			return '_'
+		}
+		return c
+	}, h)
+	// Room for the "cli-" an operator command adds (accounts.MaxHolderLen).
+	return h[:min(len(h), accounts.MaxHolderLen-len("cli-"))]
 }
 
 // accountsCmd runs an operator command: through a running relay's

@@ -353,15 +353,11 @@ func Reclaim(s *State, what, value, holder string, confirm bool, now time.Time) 
 	if n := len(s.Reclaimed) - MaxReclaimed; n > 0 {
 		s.Reclaimed = slices.Delete(s.Reclaimed, 0, n)
 	}
-	if err := s.Validate(); err != nil {
-		return "", err
-	}
-	return b.String(), s.CheckRoom()
+	// Reclaiming only shrinks the store but for its history, which has
+	// room of its own (room.go): it is never refused for room, so an
+	// operator can always free reservations, even in a full store.
+	return b.String(), s.Validate()
 }
-
-// MaxReclaimed is how many reclamation records the store keeps, the
-// newest; the writer's log has every one.
-const MaxReclaimed = 256
 
 // finalize makes device id's revocation final: its tombstone no longer
 // holds the record Restore needs. The tombstone stays, with the request
@@ -467,7 +463,7 @@ func (s *State) validateAddresses(ids map[ID]bool) error {
 			return fmt.Errorf("reclamation %v: address %v is not IPv4", r.ID, r.Addr)
 		case r.Host != "" && !validHost(r.Host):
 			return fmt.Errorf("reclamation %v: %q is not a canonical host name", r.ID, r.Host)
-		case !validHolder(r.By):
+		case !ValidHolder(r.By):
 			return fmt.Errorf("reclamation %v: bad holder %q", r.ID, r.By)
 		}
 	}
@@ -482,8 +478,8 @@ func validHost(h string) bool {
 	return ok && isHost && got == h
 }
 
-// validHolder reports whether h can name a lease holder in a record:
-// printable, with no spaces or commas.
-func validHolder(h string) bool {
-	return h != "" && !strings.ContainsFunc(h, func(c rune) bool { return c <= ' ' || c > '~' || c == ',' })
+// ValidHolder reports whether h can name a lease holder in a record:
+// printable, with no spaces or commas, at most MaxHolderLen bytes.
+func ValidHolder(h string) bool {
+	return h != "" && len(h) <= MaxHolderLen && !strings.ContainsFunc(h, func(c rune) bool { return c <= ' ' || c > '~' || c == ',' })
 }

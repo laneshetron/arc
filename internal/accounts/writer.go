@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -56,11 +57,16 @@ func (e *HeldError) Error() string {
 // concurrent use; Serving and State never wait for the store.
 type Writer struct {
 	Store  Store
-	Holder string        // this writer's name in the lease, for operators
-	Lease  time.Duration // default DefaultLease
-	Renew  time.Duration // default DefaultRenew
-	Margin time.Duration // subtracted from the lease for clock rate differences; default DefaultMargin
-	Log    *slog.Logger
+	Holder string // this writer's name in the lease, for operators; at most MaxHolderLen bytes, no spaces or commas
+	// Network, if set, is the relay's tunnel network: acquiring the
+	// lease binds the store to it (Upgrade, persistent-addressing.md
+	// §5.2) in the acquisition's own write, and refuses a store bound to
+	// another. Operator commands leave it unset.
+	Network netip.Prefix
+	Lease   time.Duration // default DefaultLease
+	Renew   time.Duration // default DefaultRenew
+	Margin  time.Duration // subtracted from the lease for clock rate differences; default DefaultMargin
+	Log     *slog.Logger
 	// TokenFile, if set, keeps the token of this writer's lease, so that
 	// a writer restarted on the same host can retake its own live lease
 	// instead of waiting for it to expire. It must be private to one
@@ -216,6 +222,9 @@ func (w *Writer) acquireLocked(ctx context.Context, force bool) error {
 		w.log().Info("accounts lease acquired", "holder", w.Holder, "generation", w.st.Generation)
 		return nil
 	}
+	if !ValidHolder(w.Holder) {
+		return fmt.Errorf("accounts: holder %q: want 1 to %d printable bytes with no spaces or commas", w.Holder, MaxHolderLen)
+	}
 	var st *State
 	switch {
 	case errors.Is(err, ErrNotFound):
@@ -236,6 +245,19 @@ func (w *Writer) acquireLocked(ctx context.Context, force bool) error {
 	if l := st.Lease; !force && l.Held(w.now()) && !w.ownLease(l) {
 		return &HeldError{Lease: l}
 	}
+	next := st.Clone()
+	if w.Network.IsValid() {
+		// Before anything is served: the acquisition commits the
+		// upgrade, or nothing.
+		upgraded, err := Upgrade(next, w.Network)
+		if err != nil {
+			return err
+		}
+		if upgraded {
+			active, _, available := next.AddressUse()
+			w.log().Info("accounts store bound to the tunnel network", "network", w.Network, "devices", active, "available", available)
+		}
+	}
 	var tok [16]byte
 	rand.Read(tok[:])
 	w.token = hex.EncodeToString(tok[:])
@@ -244,7 +266,7 @@ func (w *Writer) acquireLocked(ctx context.Context, force bool) error {
 	w.serveUntil.Store(0)
 	w.setState(st, version)
 	w.acquiring = true
-	err = w.putLocked(ctx, st.Clone(), true)
+	err = w.putLocked(ctx, next, true)
 	w.acquiring = false
 	if err != nil {
 		return err
@@ -319,6 +341,12 @@ func (w *Writer) putLocked(ctx context.Context, next *State, changed bool) error
 	next.Prune(sent)
 	if err := next.Validate(); err != nil {
 		return err
+	}
+	if changed {
+		// Every change, whatever made it, keeps room to revoke (room.go).
+		if err := CheckGrowth(w.st, next); err != nil {
+			return err
+		}
 	}
 	data := next.Marshal()
 	if len(data) > maxStateSize {
