@@ -20,7 +20,8 @@ func (d *Device) ConfigureDNS(addr netip.Addr) (func() error, error) {
 // settings: on one link, resolved has one list of servers. A failed
 // change removes the link's settings rather than restore the earlier
 // zone's; if that fails, the error wraps ErrDNSUnremoved and the
-// function to retry it is returned.
+// function to retry it is returned. Where resolved does not manage the
+// link, nothing is installed and the error does not wrap it.
 func (d *Device) ConfigureZone(zone string, addr netip.Addr) (func() error, error) {
 	return d.configureDNS(addr, zone)
 }
@@ -44,6 +45,16 @@ func (d *Device) configureDNS(addr netip.Addr, zone string) (func() error, error
 			return fmt.Errorf("resolvectl %v: %w: %s", args, err, out)
 		}
 		return nil
+	}
+	// With nothing of ours installed, first ask whether resolved manages
+	// this link at all (resolvectl without a running resolved, a system
+	// bus or the link in its namespace): if not, no setting can have been
+	// made, and the error says so plainly instead of claiming settings
+	// that could not be removed.
+	if d.dns.cleanup == nil {
+		if err := run("status", d.name); err != nil {
+			return nil, fmt.Errorf("tun: systemd-resolved does not manage %s (or use -dns-mode manual -dns ADDRESS): %w", d.name, err)
+		}
 	}
 	return d.dns.configure(run, d.name, addr, zone)
 }

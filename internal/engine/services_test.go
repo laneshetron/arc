@@ -401,6 +401,8 @@ type rigOptions struct {
 	// relayCtx, if set, runs the relay (else the rig's context), so a
 	// test can stop it alone; the rig's relayDone closes once it returns.
 	relayCtx context.Context
+	// noSubnet leaves the account without a service subnet.
+	noSubnet bool
 }
 
 // heldDialer holds the next service dial until released, reporting
@@ -507,8 +509,10 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 		t.Fatal(err)
 	}
 	st.Devices[0].Key = clientKey.Public
-	if _, err := accounts.SetServiceSubnet(st, "10.78.0.0/24"); err != nil {
-		t.Fatal(err)
+	if !o.noSubnet {
+		if _, err := accounts.SetServiceSubnet(st, "10.78.0.0/24"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	rig := &serviceRig{logs: &syncBuffer{}, relayDone: make(chan struct{}), echo: netip.MustParseAddrPort(echo.Addr().String())}
 	for _, name := range o.names {
@@ -531,7 +535,7 @@ func startServiceRig(t *testing.T, ctx context.Context, o rigOptions) *serviceRi
 	relayTUN := newMemTUN()
 	t.Cleanup(relayTUN.Close)
 	rc := o.relay
-	rc.Session = session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}}
+	rc.Session.Static, rc.Session.ResetSecret = relayKey, [32]byte{1}
 	rc.Conn, rc.TUN, rc.Gateway = relayConn, relayTUN, rig.gw
 	rc.Logger = slog.New(slog.NewTextHandler(rig.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	if o.held != nil {

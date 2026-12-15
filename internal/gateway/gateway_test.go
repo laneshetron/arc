@@ -17,7 +17,7 @@ func newGateway(t *testing.T, network string) *Gateway {
 }
 
 func TestLeasesSkipReservedAddresses(t *testing.T) {
-	g := newGateway(t, "10.9.0.1/29") // hosts .1–.6; .1 is the relay
+	g := newGateway(t, "10.9.0.1/29") // hosts .1–.6; .1 is the relay, .6 the resolver
 	var got []string
 	for {
 		r, err := g.Authorize([]byte("tok"), nil, nil)
@@ -32,7 +32,10 @@ func TestLeasesSkipReservedAddresses(t *testing.T) {
 		}
 		got = append(got, netip.AddrFrom4(r.IPv4).String())
 	}
-	want := []string{"10.9.0.2", "10.9.0.3", "10.9.0.4", "10.9.0.5", "10.9.0.6"}
+	want := []string{"10.9.0.2", "10.9.0.3", "10.9.0.4", "10.9.0.5"}
+	if g.Resolver() != netip.MustParseAddr("10.9.0.6") {
+		t.Errorf("resolver %v, want 10.9.0.6", g.Resolver())
+	}
 	if len(got) != len(want) {
 		t.Fatalf("leased %v, want %v", got, want)
 	}

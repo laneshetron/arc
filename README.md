@@ -184,7 +184,8 @@ reset-secret-file: reset.secret   # stateless reset secret; created if missing, 
 network: 10.77.0.1/16             # relay tunnel address and client network
 mtu: 1280                         # tunnel MTU
 tun: arc0                         # TUN interface name
-dns: ""                           # IPv4 resolver offered to clients (none)
+dns: ""                           # IPv4 resolver offered to clients, and the private resolver's upstream (none)
+private-dns: true                 # the private resolver, at the tunnel network's last host (needs accounts.store)
 deny: []                          # IPv4 prefixes no client may reach, e.g. the relay's VPC
 tokens-file: tokens               # accounts (see Accounts), unless accounts.store is set
 diagnostics-dir: ""               # keep clients' diagnostics uploads here (off)
@@ -217,7 +218,6 @@ limits:
   handshakes-per-second: 256      # global Noise handshake work rate and burst
   handshakes-per-source: 8        # per-source-IP Noise handshake work rate and burst
 services:
-  dns: true                       # the private resolver at the service subnet's .1
   max-streams-per-session: 128    # of a session's 256 streams
   max-conns-per-service: 1024     # across the relay
   max-conns: 4096                 # all services and sessions
@@ -519,9 +519,15 @@ sudo bin/arc-client run ...
 curl http://mailbox.ops.arc.internal/   # or its address, from services list
 ```
 
-The relay answers DNS at the subnet's first host (`.1`, port 53, UDP and
-TCP), for each session alone
-([spec/service-publication.md](spec/service-publication.md) §5.3). A
+The relay answers DNS at the tunnel network's last host (`10.77.255.254`
+in a /16, port 53, UDP and TCP), for each session alone, with or without
+a service subnet
+([spec/service-publication.md](spec/service-publication.md) §5.3). That
+address is never leased, even with `private-dns: false`, so the
+addresses clients may hold do not change with the setting. DNS over TCP
+works even with `split-tcp: off`: the resolver's port 53 is the one
+stream such a relay accepts, for answers too large for one UDP packet
+in the tunnel. A
 service is `NAME.ACCOUNT.arc.internal`, and resolves only for a device
 granted it; an unknown name and one the device may not use get the same
 empty answer. A device is `DEVICE.ACCOUNT.arc.internal` too (its name
@@ -532,17 +538,17 @@ service's name takes precedence, and a name two enrolled devices share
 (`Desktop` and `desktop`) resolves to neither, even while one is
 offline. Other names go to the relay's `dns` resolver, if set, else
 are refused. The relay caches nothing, so a revoked grant stops resolving
-at once, and every connection is still checked. `services.dns: false`
+at once, and every connection is still checked. `private-dns: false`
 turns the resolver off.
 
 The client routes `arc.internal` to the resolver through the host's
 resolver manager (systemd-resolved, or macOS's), in split and full
 tunnels alike, so browsers and other applications resolve service names
 with no configuration; `-service-dns=false` opts out. A full tunnel whose
-relay offers a resolver uses `.1` as its only one, since it answers every
+relay offers a resolver uses it as its only one, since it answers every
 name. On Linux, a full tunnel with `-dns` cannot also route the zone (a
 link has one resolver list), so services are reached by address there.
-The resolver stays installed only while the service subnet is routed:
+The resolver stays installed only while the tunnel network is routed:
 it is withdrawn when the relay stops offering one, and a client that
 cannot remove a stale one stops rather than run with it. The macOS
 resolver has not yet been validated on a real host.

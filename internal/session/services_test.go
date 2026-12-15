@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -147,5 +148,75 @@ func TestServiceSubnetNeedsStreams(t *testing.T) {
 	}
 	if s.ServiceSubnet().IsValid() {
 		t.Errorf("relay announced %v", s.ServiceSubnet())
+	}
+}
+
+// TestTunnelResolverOffered: a relay running the private resolver offers
+// FeatureTunnelDNS with no service subnet, and without streams, but only
+// at its tunnel network's resolver address, never at the service
+// subnet's first host (the retired bit 7's resolver), and never sets
+// bit 7. The session answers at the address it offered.
+func TestTunnelResolverOffered(t *testing.T) {
+	res := wire.TunnelResolver(lease, 16) // 10.77.255.254
+	for _, tc := range []struct {
+		name      string
+		subnet    bool
+		resolver  netip.Addr
+		noStreams bool
+		tunnel    bool
+	}{
+		{"resolver alone", false, res, false, true},
+		{"without streams", false, res, true, true},
+		{"another address", false, netip.MustParseAddr("10.77.0.9"), false, false},
+		{"and the service subnet", true, res, false, true},
+		{"the service subnet alone", true, netip.Addr{}, false, false},
+	} {
+		rc := defaultRelayConfig()
+		rc.PrivateDNS, rc.NoStreams = true, tc.noStreams
+		rc.Authorize = func(c, k []byte, prior *wire.AuthResult) (Authorization, error) {
+			a, err := testAuthorizer(c, k, prior)
+			if tc.subnet {
+				a.ServiceSubnet = testServiceNet
+			}
+			a.Resolver = tc.resolver
+			return a, err
+		}
+		n := newNetwork(t, 1, rc, ClientConfig{})
+		s := n.establish()
+		f := s.Config().Features
+		if got := f&wire.FeatureTunnelDNS != 0; got != tc.tunnel {
+			t.Errorf("%s: FeatureTunnelDNS %v, want %v", tc.name, got, tc.tunnel)
+		}
+		if got := s.IsResolver(res); got != tc.tunnel {
+			t.Errorf("%s: answers at %v: %v, want %v", tc.name, res, got, tc.tunnel)
+		}
+		if s.IsResolver(testServiceNet.Addr().Next()) {
+			t.Errorf("%s: answers at the subnet's first host", tc.name)
+		}
+		if f&(1<<7) != 0 {
+			t.Errorf("%s: sets the retired bit 7", tc.name)
+		}
+		if s.IsResolver(netip.Addr{}) {
+			t.Errorf("%s: answers at the zero address", tc.name)
+		}
+		// DNS over TCP: a stream to the resolver's port 53 alone needs no
+		// FeatureStreams.
+		if got := n.client.ResolverStreamsSupported(); got != tc.tunnel {
+			t.Errorf("%s: resolver streams %v, want %v", tc.name, got, tc.tunnel)
+		}
+		if tc.noStreams {
+			if n.client.StreamsSupported() {
+				t.Errorf("%s: streams supported", tc.name)
+			}
+			if _, err := n.client.OpenStream(n.now, netip.AddrPortFrom(res, 80)); !errors.Is(err, ErrStreamsUnsupported) {
+				t.Errorf("%s: a stream elsewhere at the resolver: %v", tc.name, err)
+			}
+			if _, err := n.client.OpenStream(n.now, netip.MustParseAddrPort("192.0.2.1:53")); !errors.Is(err, ErrStreamsUnsupported) {
+				t.Errorf("%s: a stream to another resolver: %v", tc.name, err)
+			}
+			if _, err := n.client.OpenStream(n.now, netip.AddrPortFrom(res, 53)); err != nil {
+				t.Errorf("%s: a stream to the resolver: %v", tc.name, err)
+			}
+		}
 	}
 }

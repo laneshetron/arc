@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The private resolver end to end (run as root on Linux): an enrolled
-# device resolves a service's name at its relay's resolver, the service
-# subnet's first host, over UDP and TCP, and connects to it by the
+# device resolves a service's name at its relay's resolver, the tunnel
+# network's last host, over UDP and TCP, and connects to it by the
 # address it got (service-publication.md §5.3). An ungranted service and
 # an unknown name get the same empty answer, and other names are
 # forwarded to the relay's upstream resolver. Then, with the client
@@ -111,8 +111,7 @@ reset-secret-file: $WORK/reset.secret
 tokens-file: $WORK/tokens
 network: 10.77.0.1/16
 dns: 192.168.20.2
-services:
-  dns: $1
+private-dns: $1
 accounts:
   store: file:$WORK/accounts
   control: $CTL
@@ -142,6 +141,7 @@ SERVICES=("$BIN/arc-relay" services -control "$CTL")
 "${SERVICES[@]}" add alexei/mail -port 25 -provider relay -upstream tcp:127.0.0.1:1 >/dev/null
 "${SERVICES[@]}" grant alexei/web alexei >/dev/null
 WEB=10.78.0.2 # the subnet's first service address
+RES=10.77.255.254 # the private resolver: the tunnel network's last host
 
 # An enrolled (key-bound) laptop, connected. It leaves the host's DNS
 # alone: the test asks the resolver directly.
@@ -153,7 +153,7 @@ CLIENT_PID=$!
 PIDS+=($CLIENT_PID)
 wait_for 15 "client connects" grep -q "session established" "$WORK/client.log"
 
-ask() { $C dig +time=3 +tries=2 @10.78.0.1 "$@"; }
+ask() { $C dig +time=3 +tries=2 @$RES "$@"; }
 
 [[ $(ask +short web.alexei.arc.internal A) == "$WEB" ]] && pass "a granted service's name resolves over UDP" ||
   fail "UDP: $(ask web.alexei.arc.internal A 2>&1 | tail -n 20)"
@@ -330,7 +330,7 @@ resolves example.org 198.51.100.7 && pass "and leaves the host's resolver" ||
   fail "host DNS after the client stopped: [$(lookup example.org)]"
 
 # --- A full tunnel: the private resolver is the host's only resolver
-# (it answers every name), and depends on the service route as the zone
+# (it answers every name), and depends on the tunnel network's route as the zone
 # does. The host's own resolver steps aside, as a full tunnel's would.
 H resolvectl revert hostdns
 link_dns() { H resolvectl dns arc0 2>/dev/null | grep -qw "$1"; }
@@ -345,7 +345,7 @@ start_full_client() {
   wait_for 15 "full-tunnel client connects" grep -q "session established" "$HOST_LOG"
 }
 start_full_client
-wait_for 10 "the full tunnel's resolver is the private one" link_dns 10.78.0.1 &&
+wait_for 10 "the full tunnel's resolver is the private one" link_dns $RES &&
   pass "full tunnel: the private resolver is the only resolver"
 fresh resolves web.alexei.arc.internal "$WEB" && fresh resolves example.org 192.0.2.1 &&
   pass "it answers service names and forwards the rest" ||
@@ -358,7 +358,7 @@ wait_for 20 "client reconnects" reconnected "$n"
 if wait_for 10 "the relay's resolver replaces the private one" link_dns 192.168.20.2; then
   # The relay's upstream answers every name, the zone's too, with
   # 192.0.2.1: only the private resolver gives the service's address.
-  ! link_dns 10.78.0.1 && ! fresh resolves web.alexei.arc.internal "$WEB" && fresh resolves example.org 192.0.2.1 &&
+  ! link_dns $RES && ! fresh resolves web.alexei.arc.internal "$WEB" && fresh resolves example.org 192.0.2.1 &&
     pass "full tunnel: without a private resolver, the relay's resolver replaces it" ||
     fail "after the private resolver went: $(H resolvectl dns arc0 2>&1) web [$(lookup web.alexei.arc.internal)]"
 fi
@@ -366,7 +366,7 @@ n=$(sessions)
 stop_relay
 start_relay true
 wait_for 20 "client reconnects" reconnected "$n"
-wait_for 10 "the private resolver returns" link_dns 10.78.0.1 && fresh resolves web.alexei.arc.internal "$WEB" &&
+wait_for 10 "the private resolver returns" link_dns $RES && fresh resolves web.alexei.arc.internal "$WEB" &&
   pass "and returns when the relay offers it again"
 
 # The private resolver cannot be removed (resolved is gone) when the

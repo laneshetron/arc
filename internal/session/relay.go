@@ -39,6 +39,11 @@ type Authorization struct {
 	// (service-publication.md §5.1). It is fixed for the session's
 	// lifetime: a refresh does not change it.
 	ServiceSubnet netip.Prefix
+	// Resolver, if valid, is the private resolver's address in the
+	// session's tunnel network (wire.TunnelResolver), offered with
+	// FeatureTunnelDNS when the relay runs one. Fixed for the session's
+	// lifetime, like ServiceSubnet.
+	Resolver netip.Addr
 }
 
 // ErrAuthPending: the Authorizer cannot decide yet. See Authorizer.
@@ -104,10 +109,9 @@ type RelayConfig struct {
 	// answers by storing the stream's bytes or resetting it.
 	Diagnostics bool
 
-	// PrivateDNS advertises FeaturePrivateDNS to sessions announced a
-	// service subnet: the caller answers their DNS at the subnet's first
-	// host (service-publication.md §5.3), UDP from PollIP and TCP as
-	// StreamOpened.
+	// PrivateDNS advertises FeatureTunnelDNS to sessions whose
+	// Authorization names a Resolver: the caller answers their DNS there
+	// (IsResolver), UDP from PollIP and TCP as StreamOpened.
 	PrivateDNS bool
 }
 
@@ -216,27 +220,30 @@ type relayIP struct {
 
 // RelaySession is one client's session on the relay.
 type RelaySession struct {
-	relay         *Relay
-	state         State
-	conn          *conn
-	clientStatic  []byte
-	credential    []byte
-	result        wire.AuthResult
-	enrolled      *wire.Enrolled // what ENROLLED said, for a duplicate AUTH
-	serviceNet    netip.Prefix   // what SERVICE_SUBNET said, if sent
-	created       time.Time
-	established   time.Time // when the client authenticated; zero until then
-	initResends   int       // retransmitted HANDSHAKE_INITs: the client had not heard the response
-	resp          []byte
-	initKey       initKey
-	nextPathID    uint32
-	lastUplink    *path  // where the client most recently sent from
-	redundancySeq uint32 // REDUNDANCY seq last applied
-	fecSeq        uint32 // FEC seq last applied
-	fecSet        bool
-	retiredCIDs   []wire.CID // this session's entries in Relay.retired, oldest first
-	redundancySet bool
-	flows         flowTable // downlink path per flow: where its uplink last arrived
+	relay        *Relay
+	state        State
+	conn         *conn
+	clientStatic []byte
+	credential   []byte
+	result       wire.AuthResult
+	enrolled     *wire.Enrolled // what ENROLLED said, for a duplicate AUTH
+	serviceNet   netip.Prefix   // what SERVICE_SUBNET said, if sent
+	// tunnelResolver is the resolver's address in the tunnel network,
+	// if the session was given FeatureTunnelDNS.
+	tunnelResolver netip.Addr
+	created        time.Time
+	established    time.Time // when the client authenticated; zero until then
+	initResends    int       // retransmitted HANDSHAKE_INITs: the client had not heard the response
+	resp           []byte
+	initKey        initKey
+	nextPathID     uint32
+	lastUplink     *path  // where the client most recently sent from
+	redundancySeq  uint32 // REDUNDANCY seq last applied
+	fecSeq         uint32 // FEC seq last applied
+	fecSet         bool
+	retiredCIDs    []wire.CID // this session's entries in Relay.retired, oldest first
+	redundancySet  bool
+	flows          flowTable // downlink path per flow: where its uplink last arrived
 }
 
 func NewRelay(cfg RelayConfig, now time.Time) *Relay {
@@ -788,14 +795,20 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 	}
 	if !r.cfg.NoStreams && auth.ServiceSubnet.IsValid() {
 		result.Features |= wire.FeatureServices
-		if r.cfg.PrivateDNS {
-			result.Features |= wire.FeaturePrivateDNS
-		}
 		s.serviceNet = auth.ServiceSubnet
 	}
-	if !r.cfg.NoStreams || r.cfg.Diagnostics {
+	if r.cfg.PrivateDNS && auth.Resolver.IsValid() &&
+		auth.Resolver == wire.TunnelResolver(result.IPv4, result.Prefix4) {
+		result.Features |= wire.FeatureTunnelDNS
+		s.tunnelResolver = auth.Resolver
+	}
+	if !r.cfg.NoStreams || r.cfg.Diagnostics || s.tunnelResolver.IsValid() {
 		s.conn.streams.init(false)
 		s.conn.streams.connect, s.conn.streams.diagnostics = !r.cfg.NoStreams, r.cfg.Diagnostics
+		if s.tunnelResolver.IsValid() {
+			// DNS over TCP to the resolver, even with streams off.
+			s.conn.streams.resolver = netip.AddrPortFrom(s.tunnelResolver, 53)
+		}
 	}
 	s.result = result
 	s.state = StateActive
@@ -973,14 +986,11 @@ func (s *RelaySession) queueResult() {
 // fixed for its lifetime, or the zero prefix if none was.
 func (s *RelaySession) ServiceSubnet() netip.Prefix { return s.serviceNet }
 
-// Resolver is the private resolver's address for the session, the first
-// host of its service subnet, if the session was given FeaturePrivateDNS
-// (service-publication.md §5.3); else the zero address.
-func (s *RelaySession) Resolver() netip.Addr {
-	if s.result.Features&wire.FeaturePrivateDNS == 0 || !s.serviceNet.IsValid() {
-		return netip.Addr{}
-	}
-	return s.serviceNet.Addr().Next()
+// IsResolver reports whether a is the address at which the private
+// resolver answers the session (service-publication.md §5.3): its tunnel
+// network's resolver, if it was given FeatureTunnelDNS.
+func (s *RelaySession) IsResolver(a netip.Addr) bool {
+	return a.IsValid() && a == s.tunnelResolver
 }
 
 // Enrolled returns the device the session's enrollment credential

@@ -30,17 +30,21 @@ func configFlag(fs *flag.FlagSet) *string {
 // not defaults: defaultRelayConfig fills those, and a file overrides
 // only the keys it sets.
 type Config struct {
-	Listen          string         `yaml:"listen"`            // UDP address
-	KeyFile         string         `yaml:"key-file"`          // static private key, from genkey
-	ResetSecretFile string         `yaml:"reset-secret-file"` // stateless reset secret; created if missing
-	Network         string         `yaml:"network"`           // relay tunnel address and client network
-	MTU             int            `yaml:"mtu"`
-	TUN             string         `yaml:"tun"`  // TUN interface name
-	DNS             string         `yaml:"dns"`  // IPv4 resolver offered to clients
-	Deny            []netip.Prefix `yaml:"deny"` // IPv4 prefixes no client may reach
-	TokensFile      string         `yaml:"tokens-file"`
-	DiagnosticsDir  string         `yaml:"diagnostics-dir"` // keeps clients' diagnostics uploads
-	StatusInterval  time.Duration  `yaml:"status-interval"` // logs each session's paths; 0: off
+	Listen          string `yaml:"listen"`            // UDP address
+	KeyFile         string `yaml:"key-file"`          // static private key, from genkey
+	ResetSecretFile string `yaml:"reset-secret-file"` // stateless reset secret; created if missing
+	Network         string `yaml:"network"`           // relay tunnel address and client network
+	MTU             int    `yaml:"mtu"`
+	TUN             string `yaml:"tun"` // TUN interface name
+	DNS             string `yaml:"dns"` // IPv4 resolver offered to clients, and the private resolver's upstream
+	// PrivateDNS runs the private resolver (service-publication.md §5.3)
+	// in the tunnel network, with accounts.store, whose devices it names;
+	// unset is on. Not dns, the upstream.
+	PrivateDNS     *bool          `yaml:"private-dns"`
+	Deny           []netip.Prefix `yaml:"deny"` // IPv4 prefixes no client may reach
+	TokensFile     string         `yaml:"tokens-file"`
+	DiagnosticsDir string         `yaml:"diagnostics-dir"` // keeps clients' diagnostics uploads
+	StatusInterval time.Duration  `yaml:"status-interval"` // logs each session's paths; 0: off
 
 	Offload    bool   `yaml:"offload"`    // UDP GSO/GRO
 	Redundancy bool   `yaml:"redundancy"` // honor clients' requests to duplicate downlink traffic
@@ -92,10 +96,12 @@ type LimitsConfig struct {
 
 // ServicesConfig bounds service connections.
 type ServicesConfig struct {
-	DNS                  bool `yaml:"dns"` // the private resolver (service-publication.md §5.3)
-	MaxStreamsPerSession int  `yaml:"max-streams-per-session"`
-	MaxConnsPerService   int  `yaml:"max-conns-per-service"`
-	MaxConns             int  `yaml:"max-conns"`
+	// DNS is private-dns's former name, still read; it may not
+	// contradict private-dns.
+	DNS                  *bool `yaml:"dns"`
+	MaxStreamsPerSession int   `yaml:"max-streams-per-session"`
+	MaxConnsPerService   int   `yaml:"max-conns-per-service"`
+	MaxConns             int   `yaml:"max-conns"`
 }
 
 // defaultRelayConfig is the configuration with no file.
@@ -108,7 +114,7 @@ func defaultRelayConfig() Config {
 		TLS: TLSConfig{Cert: "relay.crt", Key: "relay.tls.key", HandshakeTimeout: 10 * time.Second,
 			MaxConns: 4096, MaxHandshakes: 128, MaxConnsPerSource: 64},
 		Limits: LimitsConfig{Sessions: 1024, PendingHandshakes: 4096, HandshakesPerSecond: 256, HandshakesPerSource: 8},
-		Services: ServicesConfig{DNS: true, MaxStreamsPerSession: engine.DefaultMaxServiceStreams,
+		Services: ServicesConfig{MaxStreamsPerSession: engine.DefaultMaxServiceStreams,
 			MaxConnsPerService: engine.DefaultMaxServiceConns, MaxConns: engine.DefaultMaxServiceTotal},
 	}
 }
@@ -159,6 +165,8 @@ func (c *Config) validate() error {
 		return errors.New("tls limits and handshake-timeout must be positive")
 	case s.MaxStreamsPerSession < 1 || s.MaxConnsPerService < 1 || s.MaxConns < 1:
 		return errors.New("services limits must be at least 1")
+	case c.PrivateDNS != nil && s.DNS != nil && *c.PrivateDNS != *s.DNS:
+		return errors.New("private-dns and services.dns (its former name) disagree: set private-dns alone")
 	case c.MTU < 1280 || c.MTU > 65535:
 		return fmt.Errorf("mtu %d: want 1280 to 65535", c.MTU)
 	case t.Listen != "" && c.Front.Listen != "":
@@ -191,6 +199,18 @@ func (c *Config) validate() error {
 		c.Deny[i] = p.Masked()
 	}
 	return nil
+}
+
+// privateDNS reports whether the private resolver runs: private-dns, or
+// its former name services.dns, else on.
+func (c *Config) privateDNS() bool {
+	switch {
+	case c.PrivateDNS != nil:
+		return *c.PrivateDNS
+	case c.Services.DNS != nil:
+		return *c.Services.DNS
+	}
+	return true
 }
 
 // minLease is the shortest writer lease: the writer renews it every

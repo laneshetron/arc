@@ -333,13 +333,15 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 	// off, and nothing to it leaves the client, neither split nor raw.
 	// (An invalid announcement is neither: see checkServiceSubnet.)
 	var serviceNet, refusedNet netip.Prefix
-	// privateDNS says the active session's relay answers DNS at its
-	// service subnet's first host (FeaturePrivateDNS): the one raw IP
-	// the subnet takes, UDP to port 53 there.
-	var privateDNS bool
-	// tunnelNet is the session's tunnel network. Its TCP is never split:
-	// the relay connects no stream to another client (AllowDial), so a
-	// peer of the account is reached by raw IP alone.
+	// tunnelResolver is the relay's private resolver in the session's
+	// tunnel network (FeatureTunnelDNS): UDP to port 53 there goes as
+	// raw IP, and TCP to port 53 there is split, the one TCP in the
+	// tunnel network that is.
+	var tunnelResolver netip.Addr
+	// tunnelNet is the session's tunnel network. Its TCP is never split
+	// (but DNS to tunnelResolver): the relay connects no stream to
+	// another client (AllowDial), so a peer of the account is reached by
+	// raw IP alone.
 	var tunnelNet netip.Prefix
 	// Split TCP: the userspace stack, created with the first session
 	// that needs it.
@@ -392,7 +394,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 				}
 				serviceNet, refusedNet = e.ServiceSubnet, netip.Prefix{}
 				tunnelNet = netip.PrefixFrom(addr, int(e.Config.Prefix4)).Masked()
-				privateDNS = e.Config.Features&wire.FeaturePrivateDNS != 0
+				tunnelResolver = netip.Addr{}
+				if e.Config.Features&wire.FeatureTunnelDNS != 0 {
+					tunnelResolver = wire.TunnelResolver(e.Config.IPv4, e.Config.Prefix4)
+				}
 				if serviceNet.IsValid() {
 					if refused, err := checkSubnet(serviceNet, e.Config, cfg.Relay.Addr()); err != nil {
 						log.Warn("refusing the relay's service subnet; services are unreachable", "service_subnet", serviceNet, "reason", err)
@@ -450,7 +455,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						return err
 					}
 				}
-				if (cfg.SplitTCP != SplitOff || serviceNet.IsValid()) && split == nil {
+				if (cfg.SplitTCP != SplitOff || serviceNet.IsValid() || tunnelResolver.IsValid()) && split == nil {
 					if split, err = splittcp.New(uint32(e.Config.TunMTU)); err != nil {
 						return err
 					}
@@ -510,7 +515,7 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 						delete(flows, f)
 					}
 				}
-				serviceNet, refusedNet, privateDNS = netip.Prefix{}, netip.Prefix{}, false
+				serviceNet, refusedNet, tunnelResolver = netip.Prefix{}, netip.Prefix{}, netip.Addr{}
 				uploadAt, upload, requestAt = time.Time{}, nil, time.Time{}
 				if errors.Is(e.Err, session.ErrAuthFailed) {
 					return e.Err
@@ -582,10 +587,18 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 			for _, p := range pkts {
 				if dstIn(p, refusedNet) {
 					// Services are off: dropped, neither split nor raw.
-				} else if privateDNS && isResolverQuery(p, serviceNet) {
+				} else if isResolverQuery(p, tunnelResolver) {
 					c.SendIP(now, p) // the private resolver: UDP as raw IP
 				} else if dstIn(p, serviceNet) {
 					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
+						split.Inject(p)
+					}
+				} else if isResolverTCP(p, tunnelResolver) {
+					// DNS over TCP to the private resolver: a stream, or
+					// nothing (it answers no raw TCP). FeatureTunnelDNS
+					// allows that stream even where the relay's streams
+					// are off.
+					if split != nil && c.ResolverStreamsSupported() && splitPacket(now, p, flows, always) {
 						split.Inject(p)
 					}
 				} else if split != nil && !dstIn(p, tunnelNet) && splitPacket(now, p, flows, wantSplit) {
@@ -901,10 +914,22 @@ func dstIn(p []byte, subnet netip.Prefix) bool {
 }
 
 // isResolverQuery reports whether an IP packet from the TUN is a UDP
-// datagram to port 53 at subnet's first host, the private resolver, and
-// unfragmented: the one raw IP the service subnet takes.
-func isResolverQuery(p []byte, subnet netip.Prefix) bool {
-	if !subnet.IsValid() || len(p) < 20 || p[0]>>4 != 4 || p[9] != 17 || netip.AddrFrom4([4]byte(p[16:20])) != subnet.Addr().Next() {
+// datagram to port 53 at the private resolver's address res, and
+// unfragmented: the one raw IP the resolver takes.
+func isResolverQuery(p []byte, res netip.Addr) bool {
+	return toResolver(p, res, 17)
+}
+
+// isResolverTCP reports whether an IP packet from the TUN is TCP to port
+// 53 at the private resolver's address res, unfragmented.
+func isResolverTCP(p []byte, res netip.Addr) bool {
+	return toResolver(p, res, 6)
+}
+
+// toResolver reports whether p is an unfragmented IPv4 packet of
+// protocol proto to port 53 at res.
+func toResolver(p []byte, res netip.Addr, proto byte) bool {
+	if !res.IsValid() || len(p) < 20 || p[0]>>4 != 4 || p[9] != proto || netip.AddrFrom4([4]byte(p[16:20])) != res {
 		return false
 	}
 	ihl := int(p[0]&0x0f) * 4

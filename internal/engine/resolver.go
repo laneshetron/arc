@@ -21,8 +21,8 @@ import (
 )
 
 // The private resolver (service-publication.md §5.3). A session given
-// FeaturePrivateDNS sends DNS to the first host of its service subnet,
-// over UDP as raw IP and over TCP as a stream. The relay answers names
+// FeatureTunnelDNS sends DNS to its tunnel network's last host
+// (wire.TunnelResolver), over UDP as raw IP and over TCP as a stream. The relay answers names
 // under wire.PrivateZone itself, for the session's device alone, and
 // forwards other names to its upstream resolver. The session is the
 // asker's identity: nothing in a query, nor its source address, says who
@@ -104,6 +104,7 @@ type resolverSession struct {
 // forward is a UDP query sent upstream, awaiting its reply.
 type forward struct {
 	s        *session.RelaySession
+	res      netip.Addr     // the resolver address the client asked
 	id       uint16         // the client's query ID
 	src      netip.AddrPort // the client's lease and port
 	question dnsmessage.Question
@@ -204,7 +205,14 @@ func (r *resolver) settle() {
 // query to UDP port 53 is answered; the rest are dropped. It reports
 // whether it took p, which the caller then releases.
 func (r *resolver) handleUDP(now time.Time, s *session.RelaySession, p []byte) bool {
-	return r.takeUDP(now, s, s.Resolver(), p)
+	if len(p) < 20 || p[0]>>4 != 4 {
+		return false
+	}
+	dst := netip.AddrFrom4([4]byte(p[16:20]))
+	if !s.IsResolver(dst) {
+		return false
+	}
+	return r.takeUDP(now, s, dst, p)
 }
 
 // takeUDP is handleUDP for a session whose resolver is res.
@@ -229,24 +237,24 @@ func (r *resolver) takeUDP(now time.Time, s *session.RelaySession, res netip.Add
 	resp, fwd := r.answer(s, q)
 	switch {
 	case fwd:
-		r.forwardUDP(now, s, src, q)
+		r.forwardUDP(now, s, res, src, q)
 	case resp != nil:
-		r.reply(now, s, src, resp)
+		r.reply(now, s, res, src, resp)
 	}
 	return true
 }
 
-// reply sends a DNS message to the client at dst from s's resolver,
+// reply sends a DNS message to the client at dst from s's resolver at res,
 // truncated (TC, with its question alone) if it would not fit the
 // tunnel's MTU, so the client asks again over TCP.
-func (r *resolver) reply(now time.Time, s *session.RelaySession, dst netip.AddrPort, msg []byte) {
+func (r *resolver) reply(now time.Time, s *session.RelaySession, res netip.Addr, dst netip.AddrPort, msg []byte) {
 	if mtu := int(s.Config().TunMTU); mtu > 0 && 28+len(msg) > mtu {
 		msg = truncated(msg)
 		if msg == nil {
 			return
 		}
 	}
-	if err := s.SendIP(now, udpPacket(netip.AddrPortFrom(s.Resolver(), 53), dst, msg)); err != nil {
+	if err := s.SendIP(now, udpPacket(netip.AddrPortFrom(res, 53), dst, msg)); err != nil {
 		r.log.Debug("resolver reply not sent", "err", err)
 	}
 }
@@ -385,7 +393,7 @@ func (r *resolver) message(h dnsmessage.Header, qs []dnsmessage.Question, rcode 
 
 // forwardUDP sends query q of the client at src upstream, under an ID
 // of the relay's choosing, unless s or the relay has too many waiting.
-func (r *resolver) forwardUDP(now time.Time, s *session.RelaySession, src netip.AddrPort, q []byte) {
+func (r *resolver) forwardUDP(now time.Time, s *session.RelaySession, res netip.Addr, src netip.AddrPort, q []byte) {
 	if r.perSession[s] >= maxForwardsPerSession || !r.acquire() {
 		return // the client retries
 	}
@@ -418,7 +426,7 @@ func (r *resolver) forwardUDP(now time.Time, s *session.RelaySession, src netip.
 		r.log.Debug("resolver forward failed", "err", err)
 		return
 	}
-	r.forwards[id] = &forward{s: s, id: h.ID, src: src, question: question, expires: now.Add(forwardTimeout)}
+	r.forwards[id] = &forward{s: s, res: res, id: h.ID, src: src, question: question, expires: now.Add(forwardTimeout)}
 	r.perSession[s]++
 	settled = true // by done
 }
@@ -453,11 +461,11 @@ func (r *resolver) deliver(now time.Time, msg []byte) delivery {
 		return deliverIgnored // not this query's answer: keep waiting
 	}
 	r.done(id, f)
-	if !r.gw.AllowResolver(f.s) || f.s.State() != session.StateActive || !f.s.Resolver().IsValid() {
+	if !r.gw.AllowResolver(f.s) || f.s.State() != session.StateActive || !f.s.IsResolver(f.res) {
 		return deliverRefused
 	}
 	binary.BigEndian.PutUint16(msg[0:2], f.id)
-	r.reply(now, f.s, f.src, msg)
+	r.reply(now, f.s, f.res, f.src, msg)
 	return deliverSent
 }
 
@@ -508,10 +516,10 @@ func (r *resolver) closed(s *session.RelaySession) {
 	}
 }
 
-// isTCP reports whether a stream of s to dst is for s's resolver.
+// isResolverStream reports whether a stream of s to dst is for s's
+// resolver.
 func isResolverStream(s *session.RelaySession, dst netip.AddrPort) bool {
-	res := s.Resolver()
-	return res.IsValid() && dst == netip.AddrPortFrom(res, 53)
+	return dst.Port() == 53 && s.IsResolver(dst.Addr())
 }
 
 // openStream takes a stream of s to its resolver, as DNS over TCP: a

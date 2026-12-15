@@ -191,12 +191,16 @@ type streamSet struct {
 	// What the relay advertised: STREAM_OPEN (connect) and
 	// DIAGNOSTICS_OPEN (diagnostics) streams; either enables streams.
 	connect, diagnostics bool
-	streams              map[uint32]*stream
-	list                 []*stream // the streams in creation order, for repeats
-	repeatI              int       // index in list where repeats resume
-	nextID               uint32    // client: the next stream ID
-	seen                 rangeSet  // relay: stream IDs seen; those no longer in streams are closed
-	ready                []*stream
+	// resolver, if valid, is the private resolver's DNS port: STREAM_OPEN
+	// to it is allowed without connect (FeatureTunnelDNS, for DNS over
+	// TCP), and enables streams too.
+	resolver netip.AddrPort
+	streams  map[uint32]*stream
+	list     []*stream // the streams in creation order, for repeats
+	repeatI  int       // index in list where repeats resume
+	nextID   uint32    // client: the next stream ID
+	seen     rangeSet  // relay: stream IDs seen; those no longer in streams are closed
+	ready    []*stream
 
 	// Connection flow control: what this end may send in total (the
 	// peer's MAX_DATA) and has used (the highest offset sent on every
@@ -268,7 +272,7 @@ func (ss *streamSet) nextStream() (uint32, error) {
 // openStream starts a client stream to dst.
 func (c *conn) openStream(now time.Time, dst netip.AddrPort) (uint32, error) {
 	ss := &c.streams
-	if !ss.connect {
+	if !ss.mayOpen(dst) {
 		return 0, ErrStreamsUnsupported
 	}
 	id, err := ss.nextStream()
@@ -446,7 +450,7 @@ func (c *conn) maybeFinish(s *stream) {
 // onStreamOpen handles STREAM_OPEN on the relay.
 func (c *conn) onStreamOpen(f wire.StreamOpen) {
 	ss := &c.streams
-	if !ss.connect || ss.client {
+	if !ss.mayOpen(f.Dst) || ss.client {
 		return
 	}
 	s := c.relayStream(f.ID)
@@ -455,6 +459,12 @@ func (c *conn) onStreamOpen(f wire.StreamOpen) {
 	}
 	s.dst = f.Dst
 	ss.opened = append(ss.opened, f)
+}
+
+// mayOpen reports whether STREAM_OPEN to dst is allowed: every
+// destination with connect, else the private resolver's DNS port alone.
+func (ss *streamSet) mayOpen(dst netip.AddrPort) bool {
+	return ss.connect || (ss.resolver.IsValid() && dst == ss.resolver)
 }
 
 // onDiagOpen handles DIAGNOSTICS_OPEN on the relay (§11.4): the stream is
