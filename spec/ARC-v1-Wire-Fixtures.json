@@ -409,14 +409,6 @@
       }
     },
     {
-      "name": "RETIRED_SERVICE_SUBNET",
-      "type": 131,
-      "frame_hex": "8300050a4e000010",
-      "fields": {
-        "ignorable": true
-      }
-    },
-    {
       "name": "UNKNOWN_EXTENSION",
       "type": 159,
       "frame_hex": "9f0002aabb",

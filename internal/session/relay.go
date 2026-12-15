@@ -969,7 +969,7 @@ func (s *RelaySession) queueResult() {
 }
 
 // IsResolver reports whether a is the address at which the private
-// resolver answers the session (service-publication.md §5.3): its tunnel
+// resolver answers the session (private-dns.md): its tunnel
 // network's resolver, if it was given FeatureTunnelDNS.
 func (s *RelaySession) IsResolver(a netip.Addr) bool {
 	return a.IsValid() && a == s.tunnelResolver

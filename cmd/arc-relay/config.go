@@ -36,7 +36,7 @@ type Config struct {
 	MTU             int    `yaml:"mtu"`
 	TUN             string `yaml:"tun"` // TUN interface name
 	DNS             string `yaml:"dns"` // IPv4 resolver offered to clients, and the private resolver's upstream
-	// PrivateDNS runs the private resolver (service-publication.md §5.3)
+	// PrivateDNS runs the private resolver (private-dns.md)
 	// in the tunnel network, with accounts.store, whose devices it names;
 	// unset is on. Not dns, the upstream.
 	PrivateDNS     *bool          `yaml:"private-dns"`
@@ -48,13 +48,12 @@ type Config struct {
 	Offload    bool   `yaml:"offload"`    // UDP GSO/GRO
 	Redundancy bool   `yaml:"redundancy"` // honor clients' requests to duplicate downlink traffic
 	FEC        bool   `yaml:"fec"`        // forward error correction for clients' traffic
-	SplitTCP   string `yaml:"split-tcp"`  // all or off (services-only, retired, runs as off)
+	SplitTCP   string `yaml:"split-tcp"`  // all or off
 
 	Accounts AccountsConfig `yaml:"accounts"`
 	TLS      TLSConfig      `yaml:"tls"`
 	Front    FrontConfig    `yaml:"front"`
 	Limits   LimitsConfig   `yaml:"limits"`
-	Services ServicesConfig `yaml:"services"`
 }
 
 // AccountsConfig keeps accounts in a store, instead of tokens-file.
@@ -91,18 +90,6 @@ type LimitsConfig struct {
 	PendingHandshakes   int `yaml:"pending-handshakes"`
 	HandshakesPerSecond int `yaml:"handshakes-per-second"`
 	HandshakesPerSource int `yaml:"handshakes-per-source"`
-}
-
-// ServicesConfig is the retired service data plane's section, still read
-// so that a file written for it starts the relay.
-type ServicesConfig struct {
-	// DNS is private-dns's former name, still read; it may not
-	// contradict private-dns.
-	DNS *bool `yaml:"dns"`
-	// The service connection limits, read and ignored (retiredKeys).
-	MaxStreamsPerSession int `yaml:"max-streams-per-session"`
-	MaxConnsPerService   int `yaml:"max-conns-per-service"`
-	MaxConns             int `yaml:"max-conns"`
 }
 
 // defaultRelayConfig is the configuration with no file.
@@ -154,16 +141,14 @@ func readConfig(path string, explicit bool) (Config, string, error) {
 // validate checks the settings that cannot work, or not together, before
 // the relay starts.
 func (c *Config) validate() error {
-	l, s, t := c.Limits, c.Services, c.TLS
+	l, t := c.Limits, c.TLS
 	switch {
-	case c.SplitTCP != "all" && c.SplitTCP != "services-only" && c.SplitTCP != "off":
+	case c.SplitTCP != "all" && c.SplitTCP != "off":
 		return fmt.Errorf("split-tcp %q: want all or off", c.SplitTCP)
 	case l.Sessions <= 0 || l.PendingHandshakes <= 0 || l.HandshakesPerSecond <= 0 || l.HandshakesPerSource <= 0:
 		return errors.New("limits must be positive")
 	case t.MaxConns <= 0 || t.MaxHandshakes <= 0 || t.MaxConnsPerSource <= 0 || t.HandshakeTimeout <= 0:
 		return errors.New("tls limits and handshake-timeout must be positive")
-	case c.PrivateDNS != nil && s.DNS != nil && *c.PrivateDNS != *s.DNS:
-		return errors.New("private-dns and services.dns (its former name) disagree: set private-dns alone")
 	case c.MTU < 1280 || c.MTU > 65535:
 		return fmt.Errorf("mtu %d: want 1280 to 65535", c.MTU)
 	case t.Listen != "" && c.Front.Listen != "":
@@ -196,45 +181,9 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// retiredKeys lists the settings of the retired service data plane the
-// configuration sets, which the relay reads and ignores (services.dns
-// aside: private-dns's former name, which it still honors). Each is
-// worth a warning: services.max-* limit nothing now, and split-tcp:
-// services-only, which accepted service streams alone, runs as off.
-func (c *Config) retiredKeys() []string {
-	var keys []string
-	s := c.Services
-	for _, k := range []struct {
-		name string
-		set  bool
-	}{
-		{"services.max-streams-per-session", s.MaxStreamsPerSession != 0},
-		{"services.max-conns-per-service", s.MaxConnsPerService != 0},
-		{"services.max-conns", s.MaxConns != 0},
-		{"split-tcp: services-only", c.SplitTCP == "services-only"},
-	} {
-		if k.set {
-			keys = append(keys, k.name)
-		}
-	}
-	return keys
-}
-
-// noStreams reports whether the relay refuses clients' streams:
-// split-tcp off, or services-only, now that there are no services.
-func (c *Config) noStreams() bool { return c.SplitTCP != "all" }
-
-// privateDNS reports whether the private resolver runs: private-dns, or
-// its former name services.dns, else on.
-func (c *Config) privateDNS() bool {
-	switch {
-	case c.PrivateDNS != nil:
-		return *c.PrivateDNS
-	case c.Services.DNS != nil:
-		return *c.Services.DNS
-	}
-	return true
-}
+// privateDNS reports whether the private resolver runs: private-dns,
+// else on.
+func (c *Config) privateDNS() bool { return c.PrivateDNS == nil || *c.PrivateDNS }
 
 // minLease is the shortest writer lease: the writer renews it every
 // accounts.DefaultRenew, so three renewals fit, and two may fail.

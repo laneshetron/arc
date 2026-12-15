@@ -19,7 +19,7 @@ import (
 	"github.com/laneshetron/arc/internal/wire"
 )
 
-// The private resolver (service-publication.md §5.3). A session given
+// The private resolver (private-dns.md). A session given
 // FeatureTunnelDNS sends DNS to wire.TunnelResolver of its tunnel
 // network, over UDP as raw IP and over TCP as a stream. The relay
 // answers names under wire.PrivateZone itself, for the session's

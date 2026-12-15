@@ -28,14 +28,8 @@ const (
 	TombstoneLife     = 7 * 24 * time.Hour
 )
 
-// The format's header. Version 3 added the service registry, now
-// retired: a version-3 file still loads, its registry (the service_net
-// and service_next header fields, and the service, grant and retired
-// records) ignored, and is written back as version 2.
-const (
-	header   = "# arc-accounts 2"
-	headerV3 = "# arc-accounts 3"
-)
+// The format's header.
+const header = "# arc-accounts 2"
 
 // An ID is a record's immutable random identifier.
 type ID [8]byte
@@ -399,13 +393,12 @@ func (s *State) Marshal() []byte {
 	return b.Bytes()
 }
 
-// Parse decodes an accounts file: the version-2 or 3 format, or today's
+// Parse decodes an accounts file: the version-2 format, or today's
 // tokens file (NAME TOKEN [relay], or a bare TOKEN), which it migrates
 // (§3.1) as of now, at generation 0 with no lease.
 func Parse(data []byte, now time.Time) (*State, error) {
 	first, _, _ := bytes.Cut(data, []byte("\n"))
-	v3 := hasHeader(first, headerV3)
-	if !v3 && !hasHeader(first, header) {
+	if !hasHeader(first, header) {
 		if bytes.HasPrefix(first, []byte("# arc-accounts ")) {
 			// A later format: never read it as a tokens file.
 			return nil, fmt.Errorf("accounts: unsupported format %q", first)
@@ -420,15 +413,12 @@ func Parse(data []byte, now time.Time) (*State, error) {
 		n++
 		line := strings.TrimSpace(sc.Text())
 		if n == 1 {
-			if err := s.parseHeader(line, v3); err != nil {
+			if err := s.parseHeader(line); err != nil {
 				return nil, fmt.Errorf("accounts line 1: %w", err)
 			}
 			continue
 		}
 		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if kind, _, _ := strings.Cut(line, " "); v3 && retiredRecords[kind] {
 			continue
 		}
 		if err := s.parseRecord(line); err != nil {
@@ -444,10 +434,6 @@ func Parse(data []byte, now time.Time) (*State, error) {
 	return s, nil
 }
 
-// retiredRecords are the kinds of the retired service registry's
-// records, which a version-3 file may hold.
-var retiredRecords = map[string]bool{"service": true, "grant": true, "retired": true}
-
 // hasHeader reports whether line is the header h: h, then the end of the
 // line or a space.
 func hasHeader(line []byte, h string) bool {
@@ -455,8 +441,8 @@ func hasHeader(line []byte, h string) bool {
 	return ok && (len(rest) == 0 || rest[0] == ' ')
 }
 
-func (s *State) parseHeader(line string, v3 bool) error {
-	line = strings.TrimPrefix(strings.TrimPrefix(line, headerV3), header)
+func (s *State) parseHeader(line string) error {
+	line = strings.TrimPrefix(line, header)
 	for _, f := range strings.Fields(line) {
 		k, v, _ := strings.Cut(f, "=")
 		switch k {
@@ -479,10 +465,6 @@ func (s *State) parseHeader(line string, v3 bool) error {
 				return err
 			}
 			s.Lease = Lease{Holder: parts[0], Token: parts[1], Expires: t}
-		case "service_net", "service_next":
-			if !v3 {
-				return fmt.Errorf("unknown header field %q", k)
-			}
 		default:
 			return fmt.Errorf("unknown header field %q", k)
 		}

@@ -191,7 +191,7 @@ func (r *relayRig) resolver() netip.Addr {
 }
 
 // TestPrivateResolver: the relay answers a session's DNS at its tunnel
-// network's last host (service-publication.md §5.3), over UDP and TCP,
+// network's last host (private-dns.md), over UDP and TCP,
 // with no splitting of ordinary TCP: a device's name of the account with
 // its address, the same empty answer for every other name in the zone,
 // and other names from the upstream resolver.

@@ -171,7 +171,7 @@ type networkEvent struct {
 	MTU     int    `json:"mtu"`
 	DNS     string `json:"dns"`
 	// PrivateResolver, if set, answers names under PrivateZone, and with
-	// DNS set every other name too (service-publication.md §5.3): in the
+	// DNS set every other name too (private-dns.md): in the
 	// tunnel network.
 	PrivateResolver string `json:"private_resolver,omitempty"`
 	PrivateZone     string `json:"private_zone,omitempty"`

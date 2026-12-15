@@ -95,7 +95,8 @@ func TestConfigErrors(t *testing.T) {
 		{"split-tcp", "split-tcp: some\n", `split-tcp "some"`},
 		{"limits", "limits:\n  sessions: 0\n", "limits must be positive"},
 		{"tls limits", "tls:\n  max-conns: -1\n", "tls limits"},
-		{"private-dns contradicted", "private-dns: true\nservices:\n  dns: false\n", "disagree"},
+		{"services-only", "split-tcp: services-only\n", `split-tcp "services-only": want all or off`},
+		{"services section", "services:\n  max-conns: 4096\n", "services"},
 		{"mtu", "mtu: 576\n", "mtu 576"},
 		{"tls and front", "tls:\n  listen: a\nfront:\n  listen: b\n", "exclusive"},
 		{"front with store", "front:\n  listen: a\naccounts:\n  store: file:x\n", "front.listen needs tokens-file"},
@@ -106,7 +107,7 @@ func TestConfigErrors(t *testing.T) {
 		{"lease zero", "accounts:\n  lease: 0s\n", "accounts.lease 0s"},
 		{"lease short", "accounts:\n  lease: 2m59s\n", "accounts.lease 2m59s: want at least 3m0s"},
 		// A second document would go unread, deny list and all.
-		{"second document", "listen: 0.0.0.0:4433\naccounts:\n  store: file:/a\n---\ndeny:\n  - 172.31.0.0/16\nsplit-tcp: services-only\n", "want one YAML document"},
+		{"second document", "listen: 0.0.0.0:4433\naccounts:\n  store: file:/a\n---\ndeny:\n  - 172.31.0.0/16\nsplit-tcp: \"off\"\n", "want one YAML document"},
 		{"invalid second document", "listen: 0.0.0.0:4433\n---\nlisen: [\n", "want one YAML document"},
 		{"empty second document", "listen: 0.0.0.0:4433\n---\n", "want one YAML document"},
 	} {
@@ -249,8 +250,7 @@ func TestOperatorTargetCommands(t *testing.T) {
 }
 
 // TestPrivateDNSSetting: private-dns turns the private resolver on or
-// off, by default on; services.dns, its former name, still does, and
-// may repeat private-dns but not contradict it. dns stays the upstream.
+// off, by default on. dns stays the upstream.
 func TestPrivateDNSSetting(t *testing.T) {
 	for _, tc := range []struct {
 		yaml string
@@ -259,8 +259,6 @@ func TestPrivateDNSSetting(t *testing.T) {
 		{"", true},
 		{"private-dns: false\n", false},
 		{"private-dns: true\n", true},
-		{"services:\n  dns: false\n", false},
-		{"private-dns: false\nservices:\n  dns: false\n", false},
 		{"dns: 192.0.2.53\n", true},
 	} {
 		p := filepath.Join(t.TempDir(), "relay.yaml")
@@ -274,34 +272,5 @@ func TestPrivateDNSSetting(t *testing.T) {
 		if got := c.privateDNS(); got != tc.want {
 			t.Errorf("%q: private resolver %v, want %v", tc.yaml, got, tc.want)
 		}
-	}
-}
-
-// TestRetiredServiceSettings: a file written for the service data plane
-// still starts the relay. Its limits are ignored, each named for a
-// warning, and split-tcp: services-only refuses streams, as off does.
-func TestRetiredServiceSettings(t *testing.T) {
-	p := writeConfig(t, `split-tcp: services-only
-accounts:
-  store: file:/var/lib/arc/accounts
-services:
-  dns: true
-  max-streams-per-session: 64
-  max-conns-per-service: 512
-  max-conns: 2048
-`)
-	c, _, err := readConfig(p, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"services.max-streams-per-session", "services.max-conns-per-service", "services.max-conns", "split-tcp: services-only"}
-	if got := c.retiredKeys(); !reflect.DeepEqual(got, want) {
-		t.Errorf("retired keys %q, want %q", got, want)
-	}
-	if !c.noStreams() || !c.privateDNS() {
-		t.Errorf("noStreams %v, privateDNS %v", c.noStreams(), c.privateDNS())
-	}
-	if d := defaultRelayConfig(); len(d.retiredKeys()) != 0 || d.noStreams() {
-		t.Errorf("defaults: retired %q, noStreams %v", d.retiredKeys(), d.noStreams())
 	}
 }

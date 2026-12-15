@@ -107,7 +107,6 @@ func run(args []string, console io.Writer) error {
 	fullTunnel := fs.Bool("full-tunnel", false, "route all traffic through the tunnel")
 	dns := fs.String("dns", "", "trusted IPv4 DNS resolver (overrides the relay's resolver)")
 	privateDNS := fs.Bool("private-dns", true, "resolve device names under "+client.PrivateZone+" through the relay's private resolver, where it offers one")
-	fs.BoolVar(privateDNS, "service-dns", true, "deprecated: -private-dns")
 	dnsMode := fs.String("dns-mode", tun.DNSManager, "full-tunnel DNS setup: "+tun.DNSManager+" or manual (requires -dns and an externally configured resolver)")
 	var routes prefixList
 	fs.Var(&routes, "route", "route this prefix through the tunnel (repeatable)")
@@ -314,7 +313,7 @@ func run(args []string, console io.Writer) error {
 				return err
 			}
 		}
-		// The private resolver (service-publication.md §5.3) answers the
+		// The private resolver (private-dns.md) answers the
 		// device names, and, where the relay has a resolver, every other
 		// name too: a full tunnel then uses it alone, unless -dns names
 		// another. Otherwise it serves the private zone alone (split DNS).

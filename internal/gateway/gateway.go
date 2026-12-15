@@ -786,7 +786,7 @@ func (g *Gateway) MintInvite(s *session.RelaySession, req wire.InviteRequest) (w
 }
 
 // AllowResolver reports whether session s may use the private resolver
-// now (service-publication.md §5.3): its lease live, unrevoked, and bound
+// now (private-dns.md): its lease live, unrevoked, and bound
 // to s. The resolver's upstream is the relay's own infrastructure, so no
 // destination policy applies, but a session that lost its lease, or was
 // never bound, asks it nothing. Like AllowForward, it does not consult
@@ -801,7 +801,7 @@ func (g *Gateway) AllowResolver(s *session.RelaySession) bool {
 }
 
 // ResolveDevice resolves a device's host name (accounts.DeviceHostName)
-// for session s, for the private resolver (service-publication.md §5.3):
+// for session s, for the private resolver (private-dns.md):
 // the tunnel addresses of that device's live sessions, if it is in s's
 // account, which may reach them by IP already (allowTunnel). A name is
 // a device's only if one device enrolled in the account has it,

@@ -484,7 +484,7 @@ devices final too.
 
 With `accounts.store`, the relay answers DNS at the tunnel network's
 last host (`10.77.255.254` in a /16, port 53, UDP and TCP), for each
-session alone. That address is never leased, even with `private-dns:
+session alone ([spec/private-dns.md](spec/private-dns.md)). That address is never leased, even with `private-dns:
 false`, so the addresses clients may hold do not change with the
 setting. DNS over TCP works even with `split-tcp: off`: the resolver's
 port 53 is the one stream such a relay accepts, for answers too large
@@ -513,20 +513,6 @@ resolver has not yet been validated on a real host.
 Browsers that send DNS over HTTPS strictly (bypassing the system
 resolver) do not see device names, and no public certificate authority
 issues certificates for `arc.internal`.
-
-#### Retired: services
-
-Earlier versions kept a registry of named services, each with a virtual
-address in a service subnet, reached through relay-admitted streams
-([spec/service-publication.md](spec/service-publication.md)). That data
-plane is retired: ARC is a private network between devices, and a
-service on a device is reached at the device's address and port. The
-relay ignores the registry's records in an accounts store (and drops
-them at its next write), `arc-relay services` reports it is retired,
-and the retired settings are read with a warning at startup:
-`services.max-*` limit nothing, `split-tcp: services-only` runs as
-`off`, and `services.dns` is `private-dns`'s former name. The client's
-`-service-dns` is `-private-dns`'s.
 
 ### Diagnostics
 

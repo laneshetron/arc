@@ -41,7 +41,7 @@ type RelayConfig struct {
 	// destination, not the client's account.
 	AllowDial func(dst netip.AddrPort) bool
 
-	// PrivateDNS runs the private resolver (service-publication.md §5.3)
+	// PrivateDNS runs the private resolver (private-dns.md)
 	// at wire.TunnelResolver of the tunnel network: names under
 	// wire.PrivateZone for the session's account's devices, others
 	// forwarded to DNSUpstream, or refused without one.

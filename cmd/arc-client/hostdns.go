@@ -10,7 +10,7 @@ import (
 
 // hostDNS is one DNS setting the client holds in the host's resolver
 // manager: the tunnel's default resolver, or the private zone's
-// (service-publication.md §5.3). It keeps a private resolver, one that
+// (private-dns.md). It keeps a private resolver, one that
 // answers in the tunnel network, consistent with that network's route,
 // as the client keeps the route itself: the resolver stays installed
 // only while its network is routed. One that is not this session's is

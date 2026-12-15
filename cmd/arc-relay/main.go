@@ -92,8 +92,6 @@ func main() {
 		err = checkConfig(os.Args[2:])
 	case "accounts":
 		err = accountsCmd(os.Args[2:])
-	case "services":
-		err = errors.New("arc-relay services: retired with the service data plane; the accounts store's service records are ignored")
 	default:
 		usage()
 	}
@@ -211,12 +209,6 @@ flags:`)
 	defer stopProfiles()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if cfg.Services.DNS != nil && cfg.PrivateDNS == nil {
-		log.Warn("services.dns is deprecated: set private-dns instead", "config", configFile)
-	}
-	for _, k := range cfg.retiredKeys() {
-		log.Warn("ignoring a retired setting of the service data plane", "setting", k, "config", configFile)
-	}
 	listenAddr, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil {
 		return err
@@ -374,7 +366,7 @@ flags:`)
 	rcfg := engine.RelayConfig{
 		Session: session.RelayConfig{
 			Static: static, ResetSecret: resetSecret, IdleTimeout: gwCfg.Idle + 10*time.Second,
-			NoRedundancy: !cfg.Redundancy, NoFEC: !cfg.FEC, NoStreams: cfg.noStreams(),
+			NoRedundancy: !cfg.Redundancy, NoFEC: !cfg.FEC, NoStreams: cfg.SplitTCP == "off",
 			MaxSessions: cfg.Limits.Sessions, MaxPending: cfg.Limits.PendingHandshakes,
 			HandshakesPerSecond: cfg.Limits.HandshakesPerSecond, HandshakesPerSource: cfg.Limits.HandshakesPerSource,
 		},

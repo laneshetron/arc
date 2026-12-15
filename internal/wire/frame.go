@@ -46,10 +46,8 @@ const (
 	// that receivers may ignore; unknown types below it are required.
 	FirstExtensionFrame FrameType = 0x80
 
-	// FrameServiceSubnet is retired: it announced the service subnet of
-	// the retired service data plane. Its type stays reserved, never
-	// reused, and parses as Unknown, which receivers ignore.
-	FrameServiceSubnet FrameType = 0x83
+	// 0x83 is reserved (an unreleased service subnet announcement): never
+	// sent, never reassigned.
 )
 
 var frameNames = [...]string{
@@ -63,9 +61,6 @@ var frameNames = [...]string{
 func (t FrameType) String() string {
 	if int(t) < len(frameNames) {
 		return frameNames[t]
-	}
-	if t == FrameServiceSubnet {
-		return "SERVICE_SUBNET"
 	}
 	return fmt.Sprintf("FrameType(%#02x)", uint8(t))
 }
@@ -199,7 +194,7 @@ func TunnelResolver(addr [4]byte, bits uint8) netip.Addr {
 }
 
 // PrivateZone is the DNS zone of the private resolver's device names:
-// DEVICE.ACCOUNT.arc.internal (service-publication.md §5.3).
+// DEVICE.ACCOUNT.arc.internal (private-dns.md).
 const PrivateZone = "arc.internal"
 
 // MaxStreamOffset bounds stream offsets and flow control limits, so that

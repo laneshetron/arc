@@ -33,9 +33,8 @@ F = dict(PADDING=0x00, AUTH=0x01, AUTH_RESULT=0x02, IP_PACKET=0x03, IP_FRAGMENT=
          STREAM=0x13, MAX_STREAM_DATA=0x14, MAX_DATA=0x15, STREAM_RESET=0x16,
          DIAGNOSTICS_OPEN=0x17, ENROLLED=0x18, INVITE_REQUEST=0x19, INVITE=0x1A,
          DEVICES_REQUEST=0x1B, DEVICES=0x1C, REVOKE_REQUEST=0x1D, REVOKE_RESULT=0x1E)
-# 0x83 was SERVICE_SUBNET, now retired: reserved, never reused, and
-# ignored as an extension.
-RETIRED_SERVICE_SUBNET = 0x83
+# 0x83 is reserved (an unreleased service subnet announcement): never
+# sent, never reassigned.
 
 CLIENT_CID = bytes.fromhex("c1c2c3c4c5c6c7c8")
 RELAY_CID = bytes.fromhex("a1a2a3a4a5a6a7a8")
@@ -265,7 +264,6 @@ def build():
          {"request_id_hex": "e1e2e3e4e5e6e7e8", "device_id_hex": "c1c2c3c4c5c6c7c8", "descendants": True}),
         ("REVOKE_RESULT", F["REVOKE_RESULT"], bytes.fromhex("e1e2e3e4e5e6e7e8") + bytes([0]),
          {"request_id_hex": "e1e2e3e4e5e6e7e8", "status": 0}),
-        ("RETIRED_SERVICE_SUBNET", RETIRED_SERVICE_SUBNET, bytes([10, 78, 0, 0, 16]), {"ignorable": True}),
         ("UNKNOWN_EXTENSION", 0x9F, b"\xAA\xBB", {"ignorable": True}),
     ]
     fixtures["frames"] = [

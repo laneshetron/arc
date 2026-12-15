@@ -2,7 +2,7 @@ package accounts
 
 import "strings"
 
-// Names in the private zone (service-publication.md §5.3). A device's
+// Names in the private zone (private-dns.md). A device's
 // host name is DEVICE.ACCOUNT: the device's name is a single label, so
 // the name's first label is the device, the rest the account. Account
 // and device names keep their own, wider, rules; those not in DNS form

@@ -51,8 +51,8 @@ type Network struct {
 	// DNS is the relay's resolver for tunnel traffic, or the unspecified
 	// address if it offers none.
 	DNS netip.Addr
-	// Resolver is the relay's private resolver (service-publication.md
-	// §5.3), if the relay offers one (wire.FeatureTunnelDNS): it answers
+	// Resolver is the relay's private resolver (private-dns.md), if the
+	// relay offers one (wire.FeatureTunnelDNS): it answers
 	// names under PrivateZone for this device's account, and others as
 	// the relay's resolver (DNS) would, if the relay has one. It is in
 	// the tunnel network, so routed while the tunnel is. The zero address
