@@ -157,6 +157,8 @@ func (c *Config) validate() error {
 		return errors.New("front.listen needs tokens-file: the front admits by plaintext tokens, which accounts.store does not keep")
 	case c.Accounts.InviteKeyFile != "" && c.Accounts.Store == "":
 		return errors.New("accounts.invite-key-file needs accounts.store")
+	case c.Accounts.Store != "" && !accounts.ValidHolder(c.Accounts.Holder):
+		return fmt.Errorf("accounts.holder %q: want 1 to %d printable bytes with no spaces or commas", c.Accounts.Holder, accounts.MaxHolderLen)
 	case c.Accounts.Lease < minLease:
 		return fmt.Errorf("accounts.lease %v: want at least %v, %d renewals (every %v), so a missed renewal does not lose it",
 			c.Accounts.Lease, minLease, minLease/accounts.DefaultRenew, accounts.DefaultRenew)

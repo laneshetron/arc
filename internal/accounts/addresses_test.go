@@ -514,7 +514,7 @@ func TestValidateRecords(t *testing.T) {
 // rotation or account removal, each committed through the writer.
 func TestRoomToRevoke(t *testing.T) {
 	defer func(old int) { maxStateSize = old }(maxStateSize)
-	maxStateSize = 16 << 10
+	maxStateSize = 72 << 10
 	ctx := t.Context()
 	store := FileStore{Path: t.TempDir() + "/accounts"}
 	w := newWriter(t, store, "a", &clock{t: t0})
@@ -573,16 +573,21 @@ func TestRoomToRevoke(t *testing.T) {
 		t.Errorf("%d devices, %d reservations after revoking %d", len(w.State().Devices), len(w.State().Reserved), n)
 	}
 
-	// A reclamation, which adds an audit record, needs room too.
-	st := w.State().Clone()
-	r := st.Reserved[0]
-	maxStateSize = len(st.Marshal()) + slack
-	if _, err := Reclaim(st.Clone(), "address", r.Addr.String(), "op", false, t0); err != nil {
-		t.Errorf("dry run: %v", err)
-	}
-	if _, err := Reclaim(st, "address", r.Addr.String(), "op", true, t0); !errors.Is(err, ErrStoreFull) {
+	// A reclamation needs no room: but for its record, which has room of
+	// its own, it only shrinks the store.
+	setRoom(t, w.State(), 0)
+	r := w.State().Reserved[0]
+	if err := w.Commit(ctx, func(s *State) error { _, err := Reclaim(s, "address", r.Addr.String(), "op", true, t0); return err }); err != nil {
 		t.Errorf("reclaim with no room: %v", err)
 	}
+}
+
+// setRoom sets the size limit so that st has room bytes of room.
+func setRoom(t *testing.T, st *State, room int) {
+	t.Helper()
+	maxStateSize = 0
+	b, _ := st.Room()
+	maxStateSize = room - b
 }
 
 // TestReclaimedKept: the store keeps the newest MaxReclaimed reclamations.

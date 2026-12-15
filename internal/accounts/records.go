@@ -370,15 +370,8 @@ func (s *State) Prune(now time.Time) {
 // in the version-2 format.
 func (s *State) Marshal() []byte {
 	var b bytes.Buffer
-	lease := "-"
-	if s.Lease.Holder != "" {
-		lease = s.Lease.Holder + "," + s.Lease.Token + "," + stamp(s.Lease.Expires)
-	}
-	if s.Network.IsValid() {
-		fmt.Fprintf(&b, "%s generation=%d network=%v lease=%s\n", header4, s.Generation, s.Network, lease)
-	} else {
-		fmt.Fprintf(&b, "%s generation=%d lease=%s\n", header, s.Generation, lease)
-	}
+	b.WriteString(s.headerLine())
+	b.WriteByte('\n')
 	for _, a := range s.Accounts {
 		fmt.Fprintf(&b, "account %v %s", a.ID, a.Name)
 		if a.RelayAccess {
@@ -413,6 +406,17 @@ func (s *State) Marshal() []byte {
 		b.WriteByte('\n')
 	}
 	return b.Bytes()
+}
+
+func (s *State) headerLine() string {
+	lease := "-"
+	if s.Lease.Holder != "" {
+		lease = s.Lease.Holder + "," + s.Lease.Token + "," + stamp(s.Lease.Expires)
+	}
+	if s.Network.IsValid() {
+		return fmt.Sprintf("%s generation=%d network=%v lease=%s", header4, s.Generation, s.Network, lease)
+	}
+	return fmt.Sprintf("%s generation=%d lease=%s", header, s.Generation, lease)
 }
 
 func (t *Tombstone) line() string {

@@ -4,10 +4,13 @@ package accounts
 // writer refuses a state over maxStateSize, so a revocation that grew the
 // store past it would fail, and a credential could not be revoked. Every
 // revocation grows the store by a bounded amount: a tombstone and, with a
-// network, a reservation, against the device record it removes. So
-// every change that adds to the store (a device, an invite, an account,
-// a reclamation) must leave room to revoke every device then enrolled;
-// revocations, rotations and account removals may use that room.
+// network, a reservation, against the device record it removes. So the
+// store keeps room to revoke every device enrolled, and room for its
+// reclamation history, which a reclamation (that otherwise only shrinks
+// the store) adds to: changes that add to the store must leave that
+// room, and revocation and reclamation spend it. The writer enforces it
+// on every commit (CheckGrowth); the operations that add check it too,
+// to refuse early.
 
 import (
 	"errors"
@@ -21,8 +24,13 @@ import (
 // store to revoke every device.
 var ErrStoreFull = errors.New("accounts: the store is too full to admit more")
 
-// slack covers the header's growth: its generation and lease.
-const slack = 256
+// MaxHolderLen bounds a writer's holder name, which the header and
+// reclamation records carry.
+const MaxHolderLen = 96
+
+// MaxReclaimed is how many reclamation records the store keeps, the
+// newest; the writer's log has every one.
+const MaxReclaimed = 256
 
 var (
 	maxID    = ID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
@@ -30,6 +38,13 @@ var (
 	maxHost  = strings.Repeat("a", MaxNameLen) + "." + strings.Repeat("a", MaxNameLen)
 	maxAddr  = netip.MustParseAddr("255.255.255.255")
 )
+
+// headerRoom bounds the header line: generation, network and lease.
+var headerRoom = func() int {
+	s := &State{Generation: ^uint64(0), Network: netip.MustParsePrefix("255.255.255.254/32"),
+		Lease: Lease{Holder: strings.Repeat("h", MaxHolderLen), Token: strings.Repeat("t", 32), Expires: maxStamp}}
+	return len(s.headerLine()) + 1
+}()
 
 // tombstoneGrowth bounds how much a revocation's tombstone adds beyond
 // the record it keeps, which the device's own line already held.
@@ -42,6 +57,12 @@ var tombstoneGrowth = func() int {
 var reservationGrowth = func() int {
 	r := &Reservation{ID: maxID, Account: maxID, Addr: maxAddr, Host: maxHost, Since: maxStamp, Why: ReservedRemoved}
 	return len(r.line()) + 1
+}()
+
+// reclaimedRoom bounds the reclamation history.
+var reclaimedRoom = func() int {
+	r := &Reclamation{ID: maxID, Host: maxHost, By: strings.Repeat("h", MaxHolderLen), At: maxStamp}
+	return MaxReclaimed * (len(r.line()) + 1)
 }()
 
 // deviceLine bounds a device's line.
@@ -63,18 +84,38 @@ func (s *State) revokeGrowth() int {
 }
 
 // Room reports how many bytes the store can still grow by while keeping
-// room to revoke every device, and so about how many more devices it can
-// admit; negative if it is already short.
+// room for its header, its reclamation history and the revocation of
+// every device, and so about how many more devices it can admit;
+// negative if it is already short.
 func (s *State) Room() (bytes, devices int) {
-	bytes = maxStateSize - slack - len(s.Marshal()) - len(s.Devices)*s.revokeGrowth()
+	head := s.headerLine()
+	body := len(s.Marshal()) - len(head) - 1
+	for _, r := range s.Reclaimed {
+		body -= len(r.line()) + 1
+	}
+	bytes = maxStateSize - max(headerRoom, len(head)+1) - reclaimedRoom - body - len(s.Devices)*s.revokeGrowth()
 	return bytes, max(bytes, 0) / (deviceLine + s.revokeGrowth())
 }
 
-// CheckRoom refuses a state with too little room to revoke every device.
+// CheckRoom refuses a state with too little room.
 func (s *State) CheckRoom() error {
 	if b, _ := s.Room(); b < 0 {
-		return fmt.Errorf("%w: revoking its %d devices needs %d bytes the %d-byte limit leaves no room for; revoke devices, or reclaim reservations",
-			ErrStoreFull, len(s.Devices), -b, maxStateSize)
+		return fmt.Errorf("%w: it needs %d bytes more than the %d-byte limit allows to keep room to revoke its %d devices; revoke devices, or reclaim reservations",
+			ErrStoreFull, -b, maxStateSize, len(s.Devices))
+	}
+	return nil
+}
+
+// CheckGrowth refuses next, the state a commit would make from cur, if
+// it leaves too little room and has less than cur had. So additions are
+// refused near the limit, while a revocation, rotation, account removal
+// or reclamation, which never reduce the room, are not, even in a store
+// already short of it.
+func CheckGrowth(cur, next *State) error {
+	if b, _ := next.Room(); b < 0 {
+		if c, _ := cur.Room(); b < c {
+			return next.CheckRoom()
+		}
 	}
 	return nil
 }

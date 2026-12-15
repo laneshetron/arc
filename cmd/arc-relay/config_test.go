@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"github.com/laneshetron/arc/internal/accounts"
 	"net"
 	"net/netip"
 	"os"
@@ -106,6 +107,8 @@ func TestConfigErrors(t *testing.T) {
 		{"bad dns", "dns: resolver\n", "dns:"},
 		{"lease zero", "accounts:\n  lease: 0s\n", "accounts.lease 0s"},
 		{"lease short", "accounts:\n  lease: 2m59s\n", "accounts.lease 2m59s: want at least 3m0s"},
+		{"holder with a space", "accounts:\n  store: file:/a\n  holder: relay one\n", `accounts.holder "relay one"`},
+		{"holder too long", "accounts:\n  store: file:/a\n  holder: " + strings.Repeat("h", accounts.MaxHolderLen+1) + "\n", "accounts.holder"},
 		// A second document would go unread, deny list and all.
 		{"second document", "listen: 0.0.0.0:4433\naccounts:\n  store: file:/a\n---\ndeny:\n  - 172.31.0.0/16\nsplit-tcp: \"off\"\n", "want one YAML document"},
 		{"invalid second document", "listen: 0.0.0.0:4433\n---\nlisen: [\n", "want one YAML document"},
