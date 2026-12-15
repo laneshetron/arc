@@ -107,8 +107,10 @@ Alternatives considered:
 ## 4. Network binding and renumbering
 
 An address means something only within a network. The store header
-records the tunnel network its addresses belong to:
-`network=10.77.0.0/16`.
+records the tunnel network its addresses belong to, as the relay's
+`network` setting gives it: the relay's own address and the prefix,
+`network=10.77.0.1/16`. A relay whose setting differs in either refuses
+the store, so every relay serving it excludes the same relay address.
 
 - **First upgrade.** The relay that upgrades a store (§5) writes its
   configured network there.

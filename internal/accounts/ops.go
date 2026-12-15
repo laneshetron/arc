@@ -36,6 +36,7 @@ func RemoveAccount(st *State, name string, now time.Time) (string, error) {
 	}
 	n := 0
 	for _, d := range st.DevicesOf(a.ID) {
+		st.reserve(d, ReservedRemoved, now)
 		st.tombstone(d, now, ID{}, ID{})
 		n++
 	}
@@ -55,7 +56,7 @@ func AddToken(st *State, account, device string, now time.Time) (string, []byte,
 	}
 	if device == "" {
 		for i := 1; ; i++ {
-			if device = fmt.Sprintf("device-%d", i); st.device(a.ID, device) == nil {
+			if device = fmt.Sprintf("device-%d", i); !st.nameTaken(a, device, ID{}) {
 				break
 			}
 		}
@@ -66,12 +67,19 @@ func AddToken(st *State, account, device string, now time.Time) (string, []byte,
 	if st.device(a.ID, device) != nil {
 		return "", nil, fmt.Errorf("account %s already has a device %s", account, device)
 	}
+	if st.nameTaken(a, device, ID{}) {
+		return "", nil, fmt.Errorf("account %s: the host name of %s is another device's, or reserved", account, device)
+	}
 	if len(st.DevicesOf(a.ID)) >= a.MaxDevices {
 		return "", nil, fmt.Errorf("account %s is at its device cap (%d)", account, a.MaxDevices)
 	}
 	tok := NewToken()
-	st.Devices = append(st.Devices, &Device{ID: NewID(), Account: a.ID, Name: device,
-		TokenHash: TokenHash(tok), Front: FrontVerifier(tok), Created: now.UTC().Truncate(time.Second)})
+	d := &Device{ID: NewID(), Account: a.ID, Name: device,
+		TokenHash: TokenHash(tok), Front: FrontVerifier(tok), Created: now.UTC().Truncate(time.Second)}
+	if err := st.assign(d); err != nil {
+		return "", nil, err
+	}
+	st.Devices = append(st.Devices, d)
 	return fmt.Sprintf("added device %s/%s\n", account, device), tok, st.Validate()
 }
 
@@ -103,16 +111,18 @@ func Revoke(st *State, target string, now time.Time, descendants bool) (string, 
 	}
 	var b strings.Builder
 	for _, x := range gone {
-		st.revoke(x, now, ID{}, ID{})
+		st.revoke(x, now, ID{}, ID{}, ReservedRevoked)
 		fmt.Fprintf(&b, "revoked %s/%s\n", account, x.Name)
 	}
 	return b.String(), nil
 }
 
 // revoke removes a device, cancels its unredeemed invites, and leaves a
-// tombstone. A revocation by a device (by, for its request) keeps the
-// record, for Restore.
-func (st *State) revoke(d *Device, now time.Time, by, request ID) {
+// tombstone, and its address and host name stay reserved, for why. A
+// revocation by a device (by, for its request) keeps the record, for
+// Restore.
+func (st *State) revoke(d *Device, now time.Time, by, request ID, why string) {
+	st.reserve(d, why, now)
 	st.tombstone(d, now, by, request)
 	st.Devices = slices.DeleteFunc(st.Devices, func(x *Device) bool { return x == d })
 	st.Invites = slices.DeleteFunc(st.Invites, func(i *Invite) bool { return i.By == d.ID && i.Redeemed.IsZero() })
@@ -128,7 +138,7 @@ func Rotate(st *State, account string, now time.Time) (string, error) {
 	}
 	devices := st.DevicesOf(a.ID)
 	for _, d := range devices {
-		st.revoke(d, now, ID{}, ID{})
+		st.revoke(d, now, ID{}, ID{}, ReservedRotated)
 	}
 	st.Invites = slices.DeleteFunc(st.Invites, func(i *Invite) bool { return i.Account == a.ID })
 	// Devices revoked by devices before the rotation stay revoked: their
