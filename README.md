@@ -483,14 +483,19 @@ devices final too.
 ### Device names
 
 With `accounts.store`, the relay answers DNS at the tunnel network's
-last host (`10.77.255.254` in a /16, port 53, UDP and TCP; never leased),
-for each session alone. A connected device is
+last host (`10.77.255.254` in a /16, port 53, UDP and TCP), for each
+session alone. That address is never leased, even with `private-dns:
+false`, so the addresses clients may hold do not change with the
+setting. DNS over TCP works even with `split-tcp: off`: the resolver's
+port 53 is the one stream such a relay accepts, for answers too large
+for one UDP packet in the tunnel. A connected device is
 `DEVICE.ACCOUNT.arc.internal` (its name lowercased), resolving to its
 tunnel address for the other devices of its account, which reach it
 there by IP already: `ssh desktop.alexei.arc.internal` with sshd running
-on the desktop. A device that is not connected, a name two devices
-share, another account's device and an unknown name all get the same
-empty answer. Other names go to the relay's `dns` resolver, if set, else
+on the desktop. A device that is not connected, a name two enrolled
+devices share (`Desktop` and `desktop`, even while one is offline),
+another account's device and an unknown name all get the same empty
+answer. Other names go to the relay's `dns` resolver, if set, else
 are refused. The relay caches nothing. `private-dns: false` turns the
 resolver off.
 

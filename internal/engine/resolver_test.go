@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +23,8 @@ import (
 )
 
 // upstreamDNS is a fake upstream resolver on loopback, over UDP and TCP
-// at one port: it answers every A question with 192.0.2.1.
+// at one port: it answers every A question with 192.0.2.1, and those
+// for names under big. with 100 records, more than a tunnel MTU holds.
 func upstreamDNS(t *testing.T) netip.AddrPort {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -49,7 +51,13 @@ func upstreamDNS(t *testing.T) netip.AddrPort {
 		b.StartQuestions()
 		b.Question(question)
 		b.StartAnswers()
-		b.AResource(dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}})
+		n := 1
+		if strings.HasSuffix(question.Name.String(), ".big.") {
+			n = 100
+		}
+		for i := range n {
+			b.AResource(dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{192, 0, 2, byte(1 + i)}})
+		}
 		out, _ := b.Finish()
 		return out
 	}
@@ -752,3 +760,31 @@ func slogDiscard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // testResolver is the resolver address forwarded queries were asked at.
 var testResolver = netip.MustParseAddr("10.77.0.254")
+
+// TestResolverTCPWithoutStreams: a relay with streams off (NoStreams)
+// still carries DNS over TCP to its private resolver, the one stream
+// FeatureTunnelDNS allows: an answer too large for the tunnel's MTU is
+// truncated over UDP, and the client gets it in full over TCP. Ordinary
+// TCP stays unsplit.
+func TestResolverTCPWithoutStreams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rc := RelayConfig{PrivateDNS: true, DNSUpstream: upstreamDNS(t)}
+	rc.Session.NoStreams = true
+	rig := startRig(t, ctx, rigOptions{relay: rc})
+
+	var m dnsmessage.Message
+	if err := m.Unpack(rig.udpAsk(t, query(t, 1, "many.big.", dnsmessage.TypeA), 5*time.Second)); err != nil {
+		t.Fatalf("UDP: %v", err)
+	}
+	if !m.Header.Truncated || len(m.Answers) != 0 {
+		t.Fatalf("a large answer over UDP: truncated %v with %d answers, want truncated and none", m.Header.Truncated, len(m.Answers))
+	}
+	replies := rig.tcpAsk(t, ctx, query(t, 2, "many.big.", dnsmessage.TypeA), query(t, 3, "laptop.ops.arc.internal.", dnsmessage.TypeA))
+	if got := parseReply(t, replies[0]); got.id != 2 || got.rcode != dnsmessage.RCodeSuccess || len(got.answers) != 100 {
+		t.Errorf("the large answer over TCP: id %d rcode %v, %d answers, want 100", got.id, got.rcode, len(got.answers))
+	}
+	if got := parseReply(t, replies[1]); got.rcode != dnsmessage.RCodeSuccess || len(got.answers) != 1 || got.answers[0] != rig.lease {
+		t.Errorf("device name over TCP: %+v, want %v", got, rig.lease)
+	}
+}

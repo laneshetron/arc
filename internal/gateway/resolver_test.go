@@ -102,3 +102,52 @@ func TestResolveDevice(t *testing.T) {
 		t.Errorf("a revoked asker: %v", got)
 	}
 }
+
+// TestResolveSharedName: a host name two enrolled devices of an account
+// share (Desktop and desktop) resolves to neither, whether one, the
+// other or both are connected; it does not follow whichever is online.
+func TestResolveSharedName(t *testing.T) {
+	g, err := New(Config{Network: netip.MustParsePrefix("10.77.0.1/16"), TunMTU: 1280})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := accounts.ID{1}
+	dev := func(b byte, name string) *accounts.Device {
+		return &accounts.Device{ID: accounts.ID{b}, Account: acct, Name: name, TokenHash: [32]byte{b}}
+	}
+	g.Apply(&accounts.State{
+		Accounts: []*accounts.Account{{ID: acct, Name: "ops"}},
+		Devices:  []*accounts.Device{dev(1, "laptop"), dev(2, "Desktop"), dev(3, "desktop"), dev(4, "phone")},
+	})
+	ops := g.accounts[acct]
+	s := &session.RelaySession{}
+	asker := netip.AddrFrom4(s.Config().IPv4)
+	g.leased[asker] = lease{account: ops, device: accounts.ID{1}, name: "laptop", session: s}
+	a, b, p := netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("10.77.0.3"), netip.MustParseAddr("10.77.0.4")
+	g.leased[p] = lease{account: ops, device: accounts.ID{4}, name: "phone", session: &session.RelaySession{}}
+	if got := g.resolveDevice(asker, s, "phone.ops"); !slices.Equal(got, []netip.Addr{p}) {
+		t.Fatalf("an unshared name: %v", got)
+	}
+	for _, step := range []struct {
+		what   string
+		online []netip.Addr
+	}{
+		{"Desktop alone", []netip.Addr{a}},
+		{"both", []netip.Addr{a, b}},
+		{"desktop alone", []netip.Addr{b}},
+		{"neither", nil},
+	} {
+		delete(g.leased, a)
+		delete(g.leased, b)
+		for _, addr := range step.online {
+			id, name := byte(2), "Desktop"
+			if addr == b {
+				id, name = 3, "desktop"
+			}
+			g.leased[addr] = lease{account: ops, device: accounts.ID{id}, name: name, session: &session.RelaySession{}}
+		}
+		if got := g.resolveDevice(asker, s, "desktop.ops"); got != nil {
+			t.Errorf("%s connected: desktop.ops resolved to %v", step.what, got)
+		}
+	}
+}

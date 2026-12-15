@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"sync/atomic"
 	"time"
 
 	"github.com/laneshetron/arc/internal/bufpool"
@@ -364,9 +363,6 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 					uploadAt = time.Now().Add(cfg.DiagnosticsDelay)
 				}
 				tunnelNet = netip.PrefixFrom(addr, int(e.Config.Prefix4)).Masked()
-				if mask := testHookClientIgnores.Load(); mask != nil {
-					e.Config.Features &^= *mask // a client from before those features
-				}
 				tunnelResolver = netip.Addr{}
 				if e.Config.Features&wire.FeatureTunnelDNS != 0 {
 					tunnelResolver = wire.TunnelResolver(e.Config.IPv4, e.Config.Prefix4)
@@ -509,8 +505,10 @@ func RunClient(ctx context.Context, cfg ClientConfig) error {
 					c.SendIP(now, p) // the private resolver: UDP as raw IP
 				} else if isResolverTCP(p, tunnelResolver) {
 					// DNS over TCP to the private resolver: a stream, or
-					// nothing (it answers no raw TCP).
-					if split != nil && c.StreamsSupported() && splitPacket(now, p, flows, always) {
+					// nothing (it answers no raw TCP). FeatureTunnelDNS
+					// allows that stream even where the relay's streams
+					// are off.
+					if split != nil && c.ResolverStreamsSupported() && splitPacket(now, p, flows, always) {
 						split.Inject(p)
 					}
 				} else if split != nil && !dstIn(p, tunnelNet) && splitPacket(now, p, flows, wantSplit) {
@@ -783,10 +781,6 @@ func splitOrdinary(mode SplitMode, primaryLoss float64) bool {
 
 // always splits every new connection.
 func always(time.Time) bool { return true }
-
-// testHookClientIgnores, if set, holds feature bits the client ignores,
-// as a client from before them would.
-var testHookClientIgnores atomic.Pointer[uint64]
 
 // dstIn reports whether an IP packet from the TUN is for subnet (the
 // tunnel network, say), by its destination alone: any protocol, any

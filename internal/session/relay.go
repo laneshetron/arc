@@ -105,8 +105,8 @@ type RelayConfig struct {
 	Diagnostics bool
 
 	// PrivateDNS advertises FeatureTunnelDNS to sessions whose
-	// Authorization names a Resolver: the caller answers their DNS at
-	// that address (IsResolver), UDP from PollIP and TCP as StreamOpened.
+	// Authorization names a Resolver: the caller answers their DNS there
+	// (IsResolver), UDP from PollIP and TCP as StreamOpened.
 	PrivateDNS bool
 }
 
@@ -792,9 +792,13 @@ func (s *RelaySession) onAuth(now time.Time, credential []byte) bool {
 		result.Features |= wire.FeatureTunnelDNS
 		s.tunnelResolver = auth.Resolver
 	}
-	if !r.cfg.NoStreams || r.cfg.Diagnostics {
+	if !r.cfg.NoStreams || r.cfg.Diagnostics || s.tunnelResolver.IsValid() {
 		s.conn.streams.init(false)
 		s.conn.streams.connect, s.conn.streams.diagnostics = !r.cfg.NoStreams, r.cfg.Diagnostics
+		if s.tunnelResolver.IsValid() {
+			// DNS over TCP to the resolver, even with streams off.
+			s.conn.streams.resolver = netip.AddrPortFrom(s.tunnelResolver, 53)
+		}
 	}
 	s.result = result
 	s.state = StateActive

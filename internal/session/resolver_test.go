@@ -1,9 +1,9 @@
 package session
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
-	"time"
 
 	"github.com/laneshetron/arc/internal/wire"
 )
@@ -39,7 +39,7 @@ func TestTunnelResolverOffered(t *testing.T) {
 		if got := f&wire.FeatureTunnelDNS != 0; got != tc.tunnel {
 			t.Errorf("%s: FeatureTunnelDNS %v, want %v", tc.name, got, tc.tunnel)
 		}
-		if f&wire.RetiredFeatures != 0 {
+		if f&(1<<6|1<<7) != 0 {
 			t.Errorf("%s: retired features offered: %#x", tc.name, f)
 		}
 		if got := s.IsResolver(res); got != tc.tunnel {
@@ -48,41 +48,23 @@ func TestTunnelResolverOffered(t *testing.T) {
 		if s.IsResolver(netip.Addr{}) || s.IsResolver(netip.MustParseAddr("10.78.0.1")) {
 			t.Errorf("%s: answers elsewhere", tc.name)
 		}
-	}
-}
-
-// TestRetiredFeaturesIgnored: a relay from before the service data
-// plane's retirement offers its bits, and sends SERVICE_SUBNET after
-// AUTH_RESULT: the client becomes active on AUTH_RESULT alone, without
-// waiting for the frame, and keeps neither bit.
-func TestRetiredFeaturesIgnored(t *testing.T) {
-	rc := defaultRelayConfig()
-	rc.Authorize = func([]byte, []byte, *wire.AuthResult) (Authorization, error) { return Authorization{}, ErrAuthPending }
-	n := newNetwork(t, 520, rc, ClientConfig{})
-	if !n.runUntil(10*time.Second, func() bool { return n.client.State() == StateAuthenticating }) {
-		t.Fatal("client not authenticating")
-	}
-	c := n.client
-	c.onAuthResult(n.now, wire.AuthResult{IPv4: lease, Prefix4: 16, TunMTU: 1280,
-		Features: wire.FeatureStreams | wire.RetiredFeatures})
-	if c.State() != StateActive {
-		t.Fatal("not active on AUTH_RESULT")
-	}
-	var es []Established
-	for e, ok := c.PollEvent(); ok; e, ok = c.PollEvent() {
-		if e, ok := e.(Established); ok {
-			es = append(es, e)
+		// DNS over TCP: a stream to the resolver's port 53 alone needs no
+		// FeatureStreams.
+		if got := n.client.ResolverStreamsSupported(); got != tc.tunnel {
+			t.Errorf("%s: resolver streams %v, want %v", tc.name, got, tc.tunnel)
 		}
-	}
-	if len(es) != 1 {
-		t.Fatalf("%d Established events", len(es))
-	}
-	if f := es[0].Config.Features; f&wire.RetiredFeatures != 0 || f&wire.FeatureStreams == 0 {
-		t.Errorf("features %#x", f)
-	}
-	// SERVICE_SUBNET's type now parses as an extension, to be ignored.
-	f, _, err := wire.ParseFrame(append([]byte{byte(wire.FrameServiceSubnet), 0, 5}, 10, 78, 0, 0, 16))
-	if _, ok := f.(wire.Unknown); err != nil || !ok {
-		t.Errorf("SERVICE_SUBNET parsed as %T, %v", f, err)
+		if tc.noStreams {
+			if n.client.StreamsSupported() {
+				t.Errorf("%s: streams supported", tc.name)
+			}
+			for _, dst := range []netip.AddrPort{netip.AddrPortFrom(res, 80), netip.MustParseAddrPort("192.0.2.1:53")} {
+				if _, err := n.client.OpenStream(n.now, dst); !errors.Is(err, ErrStreamsUnsupported) {
+					t.Errorf("%s: a stream to %v: %v", tc.name, dst, err)
+				}
+			}
+			if _, err := n.client.OpenStream(n.now, netip.AddrPortFrom(res, 53)); err != nil {
+				t.Errorf("%s: a stream to the resolver: %v", tc.name, err)
+			}
+		}
 	}
 }

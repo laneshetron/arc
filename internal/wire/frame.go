@@ -173,15 +173,13 @@ const (
 	// and revoke them, with DEVICES_REQUEST and REVOKE_REQUEST
 	// (self-service-accounts.md §3.8).
 	FeatureDevices uint64 = 1 << 5
-	// RetiredFeatures are bits of the retired service data plane: 6, the
-	// service subnet (SERVICE_SUBNET), and 7, a resolver in it. They stay
-	// reserved, never reused. A relay no longer sets them, and a client
-	// ignores them from a relay that still does.
-	RetiredFeatures uint64 = 1<<6 | 1<<7
+	// 1 << 6 and 1 << 7 are retired (an unreleased service subnet and a
+	// resolver in it): never sent, never reassigned.
 	// FeatureTunnelDNS: the relay answers DNS, over UDP and TCP port 53,
 	// at TunnelResolver of the session's tunnel network: names under
 	// PrivateZone for the session's account, others forwarded to its
-	// upstream resolver. DNS over TCP needs FeatureStreams.
+	// upstream resolver. It also allows STREAM_OPEN to that address's
+	// port 53 alone without FeatureStreams, for DNS over TCP.
 	FeatureTunnelDNS uint64 = 1 << 8
 )
 

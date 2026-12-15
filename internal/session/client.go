@@ -584,6 +584,13 @@ func (c *Client) StreamsSupported() bool {
 	return c.state == StateActive && c.conn.streams.connect
 }
 
+// ResolverStreamsSupported reports whether the active session may open
+// a stream to its private resolver's DNS port (FeatureTunnelDNS), with
+// or without StreamsSupported: DNS over TCP.
+func (c *Client) ResolverStreamsSupported() bool {
+	return c.state == StateActive && c.conn.streams.resolver.IsValid()
+}
+
 // DiagnosticsSupported reports whether the active session's relay accepts
 // diagnostics uploads (§11.4).
 func (c *Client) DiagnosticsSupported() bool {
@@ -695,9 +702,6 @@ func (c *Client) onAuthResult(now time.Time, r wire.AuthResult) {
 		c.events = append(c.events, Closed{Err: err})
 		return
 	}
-	// A relay from before their retirement may still offer the service
-	// subnet and its resolver (wire.RetiredFeatures): neither is used.
-	r.Features &^= wire.RetiredFeatures
 	c.config = r
 	c.state = StateActive
 	p0 := c.conn.path(0)
@@ -707,10 +711,13 @@ func (c *Client) onAuthResult(now time.Time, r wire.AuthResult) {
 		c.conn.fec.mode = c.cfg.FEC
 		c.conn.queue(wire.FEC{Seq: 1, Mode: c.cfg.FEC}) // the relay protects the downlink likewise
 	}
-	if r.Features&(wire.FeatureStreams|wire.FeatureDiagnostics) != 0 {
+	if r.Features&(wire.FeatureStreams|wire.FeatureDiagnostics|wire.FeatureTunnelDNS) != 0 {
 		c.conn.streams.init(true)
 		c.conn.streams.connect = r.Features&wire.FeatureStreams != 0
 		c.conn.streams.diagnostics = r.Features&wire.FeatureDiagnostics != 0
+		if r.Features&wire.FeatureTunnelDNS != 0 {
+			c.conn.streams.resolver = netip.AddrPortFrom(wire.TunnelResolver(r.IPv4, r.Prefix4), 53)
+		}
 	}
 	c.conn.keepalive = c.keepalive()
 	c.conn.probe(now, p0)

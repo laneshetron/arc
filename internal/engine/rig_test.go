@@ -187,7 +187,7 @@ func startRig(t *testing.T, ctx context.Context, o rigOptions) *relayRig {
 	relayTUN := newMemTUN()
 	t.Cleanup(relayTUN.Close)
 	rc := o.relay
-	rc.Session = session.RelayConfig{Static: relayKey, ResetSecret: [32]byte{1}}
+	rc.Session.Static, rc.Session.ResetSecret = relayKey, [32]byte{1} // keeping the test's other session options
 	rc.Conn, rc.TUN, rc.Gateway = relayConn, relayTUN, rig.gw
 	rc.Logger = slog.New(slog.NewTextHandler(rig.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	relayCtx := ctx
