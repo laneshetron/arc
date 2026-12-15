@@ -25,7 +25,7 @@ func AddAccount(st *State, name string, relay bool, maxDevices int) (string, err
 	}
 	a := &Account{ID: NewID(), Name: name, RelayAccess: relay, MaxDevices: maxDevices, Invites: true, Manage: true}
 	st.Accounts = append(st.Accounts, a)
-	return fmt.Sprintf("added account %s (%v)\n", name, a.ID), st.Validate()
+	return fmt.Sprintf("added account %s (%v)\n", name, a.ID), st.validateGrowth()
 }
 
 // RemoveAccount deletes an account, its devices and its invites.
@@ -80,7 +80,7 @@ func AddToken(st *State, account, device string, now time.Time) (string, []byte,
 		return "", nil, err
 	}
 	st.Devices = append(st.Devices, d)
-	return fmt.Sprintf("added device %s/%s\n", account, device), tok, st.Validate()
+	return fmt.Sprintf("added device %s/%s\n", account, device), tok, st.validateGrowth()
 }
 
 // Revoke revokes one device, ACCOUNT/DEVICE: its record goes, its

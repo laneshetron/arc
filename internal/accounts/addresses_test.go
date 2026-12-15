@@ -83,7 +83,7 @@ func TestFormatVersions(t *testing.T) {
 		"# arc-accounts 5 generation=1 lease=-\n",                        // later
 		"# arc-accounts 4 generation=1 lease=-\n",                        // no network
 		"# arc-accounts 2 generation=1 network=10.77.0.1/24 lease=-\n",   // a network in version 2
-		"# arc-accounts 4 generation=1 network=10.77.0.1/30 lease=-\n",   // too small
+		"# arc-accounts 4 generation=1 network=10.77.0.1/31 lease=-\n",   // too small
 		"# arc-accounts 4 generation=1 network=10.77.0.255/24 lease=-\n", // the relay is the broadcast address
 		"# arc-accounts 4 generation=1 network=fd00::1/64 lease=-\n",     // IPv6
 		"# arc-accounts 4 generation=1 network=10.77.0.1/24 lease=-\nreserved 0102030405060708 account=0102030405060709 since=2026-11-15T12:00:00Z why=revoked\n", // reserves nothing
@@ -379,5 +379,222 @@ func TestNetworkFull(t *testing.T) {
 	}
 	if _, _, err := AddToken(st, "alexei", "d5", t0); !errors.Is(err, ErrNetworkFull) {
 		t.Errorf("add-token: %v", err)
+	}
+}
+
+// TestRestoreAfterFullReclaim: reclaiming every reserved half of a
+// device's endpoint leaves no reservation, and still no restore: the
+// reclamation made the revocation final. The revoking request's repeats
+// are still answered as done.
+func TestRestoreAfterFullReclaim(t *testing.T) {
+	later := t0.Add(2 * CoolingOff)
+	for _, name := range []string{"phone", "my_box"} { // my_box has no host name
+		st := v4(t)
+		admin := mustEnroll(t, st, "alexei", "admin", t0)
+		d := mustEnroll(t, st, "alexei", name, t0)
+		req := NewID()
+		if _, err := RevokeByDevice(st, admin.ID, req, d.ID, false, later); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Reclaim(st, "address", d.Addr.String(), "op", true, later); err != nil {
+			t.Fatal(err)
+		}
+		if name == "phone" {
+			if _, err := Reclaim(st, "name", "phone.alexei", "op", true, later); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st.reservation(d.ID) != nil {
+			t.Fatalf("%s: still reserved", name)
+		}
+		for _, s := range []*State{st, reparse(t, st)} {
+			if _, err := Restore(s, "alexei/"+name, later); err == nil {
+				t.Errorf("%s: restored after its endpoint was reclaimed", name)
+			}
+			if gone, err := RevokeByDevice(s, admin.ID, req, d.ID, false, later); err != nil || gone != nil {
+				t.Errorf("%s: the request's repeat: %v %v", name, gone, err)
+			}
+		}
+	}
+}
+
+func reparse(t *testing.T, st *State) *State {
+	t.Helper()
+	s, err := Parse(st.Marshal(), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestNetwork30: a /30 has no resolver address and one device address.
+func TestNetwork30(t *testing.T) {
+	p := netip.MustParsePrefix("10.77.0.1/30")
+	st := &State{}
+	AddAccount(st, "alexei", false, MaxDevicesLimit)
+	d := mustEnroll(t, st, "alexei", "only", t0)
+	if _, err := Upgrade(st, p); err != nil {
+		t.Fatal(err)
+	}
+	if d.Addr != ip("10.77.0.2") {
+		t.Errorf("assigned %v", d.Addr)
+	}
+	if _, _, avail := st.AddressUse(); avail != 0 {
+		t.Errorf("%d available", avail)
+	}
+	if _, err := enroll(t, st, "alexei", "second", t0); !errors.Is(err, ErrNetworkFull) {
+		t.Errorf("second device: %v", err)
+	}
+	reparse(t, st)
+	// The relay at .2 leaves .1 for the device.
+	st2 := &State{}
+	AddAccount(st2, "alexei", false, MaxDevicesLimit)
+	d2 := mustEnroll(t, st2, "alexei", "only", t0)
+	if _, err := Upgrade(st2, netip.MustParsePrefix("10.77.0.2/30")); err != nil || d2.Addr != ip("10.77.0.1") {
+		t.Errorf("relay at .2: %v %v", d2.Addr, err)
+	}
+	// Two devices don't fit, and the upgrade changes nothing.
+	st3 := &State{}
+	AddAccount(st3, "alexei", false, MaxDevicesLimit)
+	mustEnroll(t, st3, "alexei", "one", t0)
+	mustEnroll(t, st3, "alexei", "two", t0)
+	if _, err := Upgrade(st3, p); !errors.Is(err, ErrNetworkFull) || st3.Network.IsValid() {
+		t.Errorf("two on a /30: %v", err)
+	}
+}
+
+func TestValidateRecords(t *testing.T) {
+	base := func() *State {
+		st := v4(t)
+		st.Reserved = []*Reservation{{ID: NewID(), Account: NewID(), Addr: ip("10.77.0.3"), Host: "e.alexei", Since: t0, Why: ReservedRevoked}}
+		st.Reclaimed = []*Reclamation{{ID: NewID(), Addr: ip("10.66.0.9"), By: "relay-1", At: t0}} // from before a renumbering
+		return st
+	}
+	if err := base().Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]func(*State){
+		"reservation without ID":      func(s *State) { s.Reserved[0].ID = ID{} },
+		"reservation without account": func(s *State) { s.Reserved[0].Account = ID{} },
+		"reservation without time":    func(s *State) { s.Reserved[0].Since = time.Time{} },
+		"uppercase host":              func(s *State) { s.Reserved[0].Host = "E.alexei" },
+		"host without account":        func(s *State) { s.Reserved[0].Host = "e" },
+		"host not a label":            func(s *State) { s.Reserved[0].Host = "my_box.alexei" },
+		"reclamation without ID":      func(s *State) { s.Reclaimed[0].ID = ID{} },
+		"reclamation without time":    func(s *State) { s.Reclaimed[0].At = time.Time{} },
+		"reclamation of both":         func(s *State) { s.Reclaimed[0].Host = "e.alexei" },
+		"reclamation of neither":      func(s *State) { s.Reclaimed[0].Addr = netip.Addr{} },
+		"reclaimed IPv6":              func(s *State) { s.Reclaimed[0].Addr = ip("fd00::1") },
+		"reclaimed bad host":          func(s *State) { s.Reclaimed[0].Addr, s.Reclaimed[0].Host = netip.Addr{}, "a b" },
+		"no holder":                   func(s *State) { s.Reclaimed[0].By = "" },
+		"holder with a space":         func(s *State) { s.Reclaimed[0].By = "cli host" },
+	} {
+		s := base()
+		f(s)
+		if err := s.Validate(); err == nil {
+			t.Errorf("%s: valid", name)
+		}
+	}
+	// Devices whose names were canonical duplicates before this format
+	// still load, and their reservations may share the host name.
+	st := base()
+	a := st.Accounts[0]
+	st.Devices = append(st.Devices,
+		&Device{ID: NewID(), Account: a.ID, Name: "Desktop", TokenHash: [32]byte{1}, Addr: ip("10.77.0.4"), Created: t0},
+		&Device{ID: NewID(), Account: a.ID, Name: "desktop", TokenHash: [32]byte{2}, Addr: ip("10.77.0.5"), Created: t0})
+	st.Reserved = append(st.Reserved, &Reservation{ID: NewID(), Account: a.ID, Host: "desktop.alexei", Since: t0, Why: ReservedRevoked})
+	if err := st.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	reparse(t, st)
+}
+
+// TestRoomToRevoke: near the store's size limit, admissions stop while
+// there is still room to revoke every device admitted, by revocation,
+// rotation or account removal, each committed through the writer.
+func TestRoomToRevoke(t *testing.T) {
+	defer func(old int) { maxStateSize = old }(maxStateSize)
+	maxStateSize = 16 << 10
+	ctx := t.Context()
+	store := FileStore{Path: t.TempDir() + "/accounts"}
+	w := newWriter(t, store, "a", &clock{t: t0})
+	if err := w.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Commit(ctx, func(s *State) error {
+		for _, a := range []string{"alexei", "bob"} {
+			if _, err := AddAccount(s, a, false, MaxDevicesLimit); err != nil {
+				return err
+			}
+		}
+		_, err := Upgrade(s, net24)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for ; ; n++ {
+		err := w.Commit(ctx, func(s *State) error {
+			_, _, err := AddToken(s, []string{"alexei", "bob"}[n%2], strings.Repeat("d", 20)+fmt.Sprint(n), t0)
+			return err
+		})
+		if errors.Is(err, ErrStoreFull) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n < 4 {
+		t.Fatalf("admitted only %d devices", n)
+	}
+	if b, devices := w.State().Room(); b < 0 || devices != 0 {
+		t.Errorf("room after the refusal: %d bytes, %d devices", b, devices)
+	}
+	for _, step := range []struct {
+		name   string
+		change func(*State) error
+	}{
+		{"revoke", func(s *State) error {
+			_, err := Revoke(s, "alexei/"+s.DevicesOf(s.AccountByName("alexei").ID)[0].Name, t0, false)
+			return err
+		}},
+		{"rotate", func(s *State) error { _, err := Rotate(s, "alexei", t0); return err }},
+		{"remove", func(s *State) error { _, err := RemoveAccount(s, "bob", t0); return err }},
+	} {
+		if err := w.Commit(ctx, step.change); err != nil {
+			t.Fatalf("%s at the limit: %v", step.name, err)
+		}
+		if data := mustGet(t, store); len(data) > maxStateSize {
+			t.Fatalf("%s: %d bytes", step.name, len(data))
+		}
+	}
+	if len(w.State().Devices) != 0 || len(w.State().Reserved) != n {
+		t.Errorf("%d devices, %d reservations after revoking %d", len(w.State().Devices), len(w.State().Reserved), n)
+	}
+
+	// A reclamation, which adds an audit record, needs room too.
+	st := w.State().Clone()
+	r := st.Reserved[0]
+	maxStateSize = len(st.Marshal()) + slack
+	if _, err := Reclaim(st.Clone(), "address", r.Addr.String(), "op", false, t0); err != nil {
+		t.Errorf("dry run: %v", err)
+	}
+	if _, err := Reclaim(st, "address", r.Addr.String(), "op", true, t0); !errors.Is(err, ErrStoreFull) {
+		t.Errorf("reclaim with no room: %v", err)
+	}
+}
+
+// TestReclaimedKept: the store keeps the newest MaxReclaimed reclamations.
+func TestReclaimedKept(t *testing.T) {
+	st := v4(t)
+	for i := range MaxReclaimed + 3 {
+		st.Reserved = append(st.Reserved, &Reservation{ID: NewID(), Account: NewID(), Host: fmt.Sprintf("d%d.gone", i), Since: t0, Why: ReservedRemoved})
+		if _, err := Reclaim(st, "name", fmt.Sprintf("d%d.gone", i), "op", true, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(st.Reclaimed) != MaxReclaimed || st.Reclaimed[0].Host != "d3.gone" {
+		t.Errorf("%d kept, oldest %+v", len(st.Reclaimed), st.Reclaimed[0])
 	}
 }

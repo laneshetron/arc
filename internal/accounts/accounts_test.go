@@ -698,12 +698,13 @@ func TestStateSizeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func(old int) { maxStateSize = old }(maxStateSize)
-	// The limit: what adding y makes, with a little room for the lease's
-	// expiry to serialize differently.
+	// The limit: what adding y makes, with the slack an addition keeps
+	// for the header (room.go) and a little room for the lease's expiry
+	// to serialize differently.
 	next := w.State().Clone()
 	AddAccount(next, "y", false, 0)
 	next.Generation++
-	maxStateSize = len(next.Marshal()) + 16
+	maxStateSize = len(next.Marshal()) + slack + 16
 	if err := add("y"); err != nil {
 		t.Fatalf("at the limit: %v", err)
 	}

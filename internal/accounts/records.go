@@ -401,45 +401,65 @@ func (s *State) Marshal() []byte {
 		b.WriteByte('\n')
 	}
 	for _, t := range s.Revoked {
-		fmt.Fprintf(&b, "revoked %v until=%s", t.ID, stamp(t.Until))
-		if t.TokenHash != ([32]byte{}) {
-			fmt.Fprintf(&b, " token=%x", t.TokenHash)
-		}
-		if !t.By.IsZero() {
-			fmt.Fprintf(&b, " by=%v", t.By)
-		}
-		if !t.Request.IsZero() {
-			fmt.Fprintf(&b, " req=%v", t.Request)
-		}
-		if !t.Restored.IsZero() {
-			fmt.Fprintf(&b, " restored=%s", stamp(t.Restored))
-		}
-		if t.Rest != "" {
-			fmt.Fprintf(&b, " record=%s", t.Rest)
-		}
+		b.WriteString(t.line())
 		b.WriteByte('\n')
 	}
 	for _, r := range s.Reserved {
-		fmt.Fprintf(&b, "reserved %v account=%v", r.ID, r.Account)
-		if r.Addr.IsValid() {
-			fmt.Fprintf(&b, " addr=%v", r.Addr)
-		}
-		if r.Host != "" {
-			fmt.Fprintf(&b, " host=%s", r.Host)
-		}
-		fmt.Fprintf(&b, " since=%s why=%s\n", stamp(r.Since), r.Why)
+		b.WriteString(r.line())
+		b.WriteByte('\n')
 	}
 	for _, r := range s.Reclaimed {
-		fmt.Fprintf(&b, "reclaimed %v", r.ID)
-		if r.Addr.IsValid() {
-			fmt.Fprintf(&b, " addr=%v", r.Addr)
-		}
-		if r.Host != "" {
-			fmt.Fprintf(&b, " host=%s", r.Host)
-		}
-		fmt.Fprintf(&b, " by=%s at=%s\n", r.By, stamp(r.At))
+		b.WriteString(r.line())
+		b.WriteByte('\n')
 	}
 	return b.Bytes()
+}
+
+func (t *Tombstone) line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "revoked %v until=%s", t.ID, stamp(t.Until))
+	if t.TokenHash != ([32]byte{}) {
+		fmt.Fprintf(&b, " token=%x", t.TokenHash)
+	}
+	if !t.By.IsZero() {
+		fmt.Fprintf(&b, " by=%v", t.By)
+	}
+	if !t.Request.IsZero() {
+		fmt.Fprintf(&b, " req=%v", t.Request)
+	}
+	if !t.Restored.IsZero() {
+		fmt.Fprintf(&b, " restored=%s", stamp(t.Restored))
+	}
+	if t.Rest != "" {
+		fmt.Fprintf(&b, " record=%s", t.Rest)
+	}
+	return b.String()
+}
+
+func (r *Reservation) line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "reserved %v account=%v", r.ID, r.Account)
+	if r.Addr.IsValid() {
+		fmt.Fprintf(&b, " addr=%v", r.Addr)
+	}
+	if r.Host != "" {
+		fmt.Fprintf(&b, " host=%s", r.Host)
+	}
+	fmt.Fprintf(&b, " since=%s why=%s", stamp(r.Since), r.Why)
+	return b.String()
+}
+
+func (r *Reclamation) line() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "reclaimed %v", r.ID)
+	if r.Addr.IsValid() {
+		fmt.Fprintf(&b, " addr=%v", r.Addr)
+	}
+	if r.Host != "" {
+		fmt.Fprintf(&b, " host=%s", r.Host)
+	}
+	fmt.Fprintf(&b, " by=%s at=%s", r.By, stamp(r.At))
+	return b.String()
 }
 
 // Parse decodes an accounts file: the version-2 or version-4 format, or

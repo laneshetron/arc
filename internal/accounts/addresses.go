@@ -59,25 +59,35 @@ type Reclamation struct {
 }
 
 // ValidNetwork reports whether p can be a store's tunnel network: an
-// IPv4 relay address and prefix with room for the relay, the resolver
-// and a device.
+// IPv4 relay address and prefix with room for the relay and a device. A
+// /30 has no resolver address (private-dns.md), and so one device
+// address.
 func ValidNetwork(p netip.Prefix) error {
 	switch {
 	case !p.IsValid() || !p.Addr().Is4():
 		return fmt.Errorf("network %v is not an IPv4 prefix", p)
-	case p.Bits() > 29:
-		return fmt.Errorf("network %v is smaller than a /29", p)
+	case p.Bits() > 30:
+		return fmt.Errorf("network %v is smaller than a /30", p)
 	case p.Addr() == p.Masked().Addr() || p.Addr() == broadcast(p) || p.Addr() == resolver(p):
 		return fmt.Errorf("network %v: the relay's address is the network, broadcast or resolver address", p)
 	}
 	return nil
 }
 
+// resolver is the network's resolver address, which no device is given
+// whether or not private DNS is on; invalid for a /30, which has none.
 func resolver(p netip.Prefix) netip.Addr {
 	return wire.TunnelResolver(p.Addr().As4(), uint8(p.Bits()))
 }
 
-func broadcast(p netip.Prefix) netip.Addr { return resolver(p).Next() }
+func broadcast(p netip.Prefix) netip.Addr {
+	v := p.Masked().Addr().As4()
+	host := uint32(1)<<(32-p.Bits()) - 1
+	for i := range v {
+		v[i] |= byte(host >> (8 * (3 - i)))
+	}
+	return netip.AddrFrom4(v)
+}
 
 // Assignable reports whether a may be a device's address in the store's
 // network: in it, and not its network, broadcast, relay or resolver
@@ -88,12 +98,19 @@ func (s *State) Assignable(a netip.Addr) bool {
 		a != resolver(p) && a != broadcast(p)
 }
 
-// capacity is how many device addresses the store's network has.
+// capacity is how many device addresses the store's network has: all
+// but the network, broadcast and relay addresses and, but in a /30, the
+// resolver's.
 func (s *State) capacity() int {
-	if !s.Network.IsValid() {
+	p := s.Network
+	if !p.IsValid() {
 		return 0
 	}
-	return 1<<(32-s.Network.Bits()) - 4
+	n := 1<<(32-p.Bits()) - 3
+	if resolver(p).IsValid() {
+		n--
+	}
+	return n
 }
 
 // AddressUse counts the store's network: addresses assigned to devices,
@@ -160,7 +177,8 @@ func (s *State) assign(d *Device) error {
 // it (§5.2). A store already bound must be bound to network. Otherwise
 // every device gets an address, in order of creation and then ID, the
 // lowest free first, and the store becomes version 4. If the network
-// cannot hold every device, Upgrade changes nothing. It reports whether
+// cannot hold every device, or the store would leave too little room to
+// revoke them (CheckRoom), Upgrade changes nothing. It reports whether
 // it changed s.
 func Upgrade(s *State, network netip.Prefix) (bool, error) {
 	if err := ValidNetwork(network); err != nil {
@@ -192,6 +210,14 @@ func Upgrade(s *State, network netip.Prefix) (bool, error) {
 	s.Network = network
 	for _, d := range s.Devices {
 		d.Addr = addrs[d]
+	}
+	// Reservations make revoking cost more: there must be room for it.
+	if err := s.CheckRoom(); err != nil {
+		s.Network = netip.Prefix{}
+		for _, d := range s.Devices {
+			d.Addr = netip.Addr{}
+		}
+		return false, err
 	}
 	return true, nil
 }
@@ -269,7 +295,10 @@ func (s *State) restoreEndpoint(a *Account, d *Device) error {
 // Reclaim makes a reserved address, or every reservation of a host name
 // (DEVICE.ACCOUNT), available again (§6.4): what is "address" or "name".
 // Without confirm it only describes the reservations it would reclaim.
-// Each reclamation is recorded, by holder.
+// Each reclamation is recorded, by holder, and keeps at most
+// MaxReclaimed records. Reclaiming either half of a device's endpoint
+// makes its revocation final, as an operator's is: a device whose
+// endpoint was released is never restored (§6.3).
 func Reclaim(s *State, what, value, holder string, confirm bool, now time.Time) (string, error) {
 	if !s.Network.IsValid() {
 		return "", errors.New("the store has no tunnel network, so nothing is reserved")
@@ -310,6 +339,7 @@ func Reclaim(s *State, what, value, holder string, confirm bool, now time.Time) 
 			c := clear(r)
 			c.By, c.At = holder, now.UTC().Truncate(time.Second)
 			s.Reclaimed = append(s.Reclaimed, c)
+			s.finalize(r.ID)
 		}
 	}
 	if n == 0 {
@@ -320,7 +350,28 @@ func Reclaim(s *State, what, value, holder string, confirm bool, now time.Time) 
 		return b.String(), nil
 	}
 	s.Reserved = slices.DeleteFunc(s.Reserved, func(r *Reservation) bool { return !r.Addr.IsValid() && r.Host == "" })
-	return b.String(), s.Validate()
+	if n := len(s.Reclaimed) - MaxReclaimed; n > 0 {
+		s.Reclaimed = slices.Delete(s.Reclaimed, 0, n)
+	}
+	if err := s.Validate(); err != nil {
+		return "", err
+	}
+	return b.String(), s.CheckRoom()
+}
+
+// MaxReclaimed is how many reclamation records the store keeps, the
+// newest; the writer's log has every one.
+const MaxReclaimed = 256
+
+// finalize makes device id's revocation final: its tombstone no longer
+// holds the record Restore needs. The tombstone stays, with the request
+// that revoked it, to answer that request's repeats.
+func (s *State) finalize(id ID) {
+	for _, t := range s.Revoked {
+		if t.ID == id {
+			t.Rest = ""
+		}
+	}
 }
 
 func verb(confirm bool) string {
@@ -382,6 +433,10 @@ func (s *State) validateAddresses(ids map[ID]bool) error {
 	reserved := map[ID]bool{}
 	for _, r := range s.Reserved {
 		switch {
+		case r.ID.IsZero() || r.Account.IsZero() || r.Since.IsZero():
+			return fmt.Errorf("reservation %v: no ID, account or time", r.ID)
+		case r.Host != "" && !validHost(r.Host):
+			return fmt.Errorf("reservation %v: %q is not a canonical host name", r.ID, r.Host)
 		case ids[r.ID]:
 			return fmt.Errorf("reservation %v: the device is enrolled", r.ID)
 		case reserved[r.ID]:
@@ -400,5 +455,35 @@ func (s *State) validateAddresses(ids map[ID]bool) error {
 			held[r.Addr] = true
 		}
 	}
+	for _, r := range s.Reclaimed {
+		switch {
+		case r.ID.IsZero() || r.At.IsZero():
+			return fmt.Errorf("reclamation %v: no ID or time", r.ID)
+		case r.Addr.IsValid() == (r.Host != ""):
+			return fmt.Errorf("reclamation %v: want an address or a host name", r.ID)
+		case r.Addr.IsValid() && !r.Addr.Is4():
+			// An address reclaimed before a renumbering need not be in
+			// today's network.
+			return fmt.Errorf("reclamation %v: address %v is not IPv4", r.ID, r.Addr)
+		case r.Host != "" && !validHost(r.Host):
+			return fmt.Errorf("reclamation %v: %q is not a canonical host name", r.ID, r.Host)
+		case !validHolder(r.By):
+			return fmt.Errorf("reclamation %v: bad holder %q", r.ID, r.By)
+		}
+	}
 	return nil
+}
+
+// validHost reports whether h is a canonical host name, as
+// DeviceHostName makes them.
+func validHost(h string) bool {
+	device, account, ok := strings.Cut(h, ".")
+	got, isHost := DeviceHostName(account, device)
+	return ok && isHost && got == h
+}
+
+// validHolder reports whether h can name a lease holder in a record:
+// printable, with no spaces or commas.
+func validHolder(h string) bool {
+	return h != "" && !strings.ContainsFunc(h, func(c rune) bool { return c <= ' ' || c > '~' || c == ',' })
 }

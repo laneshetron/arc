@@ -129,7 +129,7 @@ func MintInvite(st *State, key []byte, device, request ID, now time.Time) (i *In
 	i = &Invite{ID: id, Account: a.ID, SecretHash: sha256.Sum256(secret[:]), Front: FrontVerifier(secret[:]),
 		Expires: now.Add(MintedInviteTTL).UTC().Truncate(time.Second), By: device, Request: request, Gen: gen}
 	st.Invites = append(st.Invites, i)
-	return i, secret, true, st.Validate()
+	return i, secret, true, st.validateGrowth()
 }
 
 // InviteByID returns the invite, or nil.
@@ -167,7 +167,7 @@ func AddInvite(st *State, account string, ttl time.Duration, now time.Time) (*In
 	i := &Invite{ID: NewID(), Account: a.ID, SecretHash: sha256.Sum256(secret[:]), Front: FrontVerifier(secret[:]),
 		Expires: now.Add(ttl).UTC().Truncate(time.Second)}
 	st.Invites = append(st.Invites, i)
-	return i, secret, st.Validate()
+	return i, secret, st.validateGrowth()
 }
 
 // CheckInvite finds the invite id whose secret is secret, comparing the
@@ -246,7 +246,7 @@ func Redeem(st *State, id ID, secret, token, key []byte, name string, now time.T
 	}
 	st.Devices = append(st.Devices, d)
 	i.Redeemed = d.ID
-	return d, st.Validate()
+	return d, st.validateGrowth()
 }
 
 // uniqueName makes a device name for the account from the client's
