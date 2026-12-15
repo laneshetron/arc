@@ -528,8 +528,9 @@ empty answer. A device is `DEVICE.ACCOUNT.arc.internal` too (its name
 lowercased), resolving to its tunnel address for the other devices of
 its account, which reach it there by IP already: `ssh
 desktop.alexei.arc.internal` with sshd running on the desktop. A
-service's name takes precedence, and a name two devices share resolves
-to neither. Other names go to the relay's `dns` resolver, if set, else
+service's name takes precedence, and a name two enrolled devices share
+(`Desktop` and `desktop`) resolves to neither, even while one is
+offline. Other names go to the relay's `dns` resolver, if set, else
 are refused. The relay caches nothing, so a revoked grant stops resolving
 at once, and every connection is still checked. `services.dns: false`
 turns the resolver off.
